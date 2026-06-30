@@ -22,7 +22,7 @@ func TestEventsByIDGet(t *testing.T) {
 	kv := testKVStore(t)
 	view := NewEventsByID(kv)
 
-	event := journal.NewEvent(uuid.New(), "node started", json.RawMessage(`{}`))
+	event := journal.NewEvent(uuid.New(), "node.started", json.RawMessage(`{}`))
 
 	if err := view.Apply(ctx, event); err != nil {
 		t.Fatalf("apply event: %v", err)
@@ -40,6 +40,9 @@ func TestEventsByIDGet(t *testing.T) {
 	}
 }
 
+// This function sits really awkwardly here, I have no options
+// in my mind to place it somewhere better. It is used for the
+// tests in the journalview package.
 func testKVStore(t *testing.T) *kvstore.KVStore {
 	t.Helper()
 
