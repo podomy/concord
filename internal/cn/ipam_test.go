@@ -39,7 +39,7 @@ func TestAllocateReleaseReallocatesSameIP(t *testing.T) {
 	}
 }
 
-// An adopted container's IP is skipped by the cursor, never handed out
+// A marked-used IP is skipped by the cursor, never handed out
 // twice. Unknown and out-of-subnet CIDRs are ignored.
 func TestAdoptedIPNotReallocated(t *testing.T) {
 	SetNodeSubnet(6)

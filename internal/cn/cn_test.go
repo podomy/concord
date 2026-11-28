@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-// Integration test for the container networking layer. Requires root.
+// Integration test for the bridge networking layer. Requires root.
 // Run with: sudo go test ./src/cn/ -v.
 package cn
 

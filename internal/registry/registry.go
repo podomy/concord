@@ -3,7 +3,7 @@
 
 // Package registry runs a blob-backed OCI distribution registry on loopback.
 //
-// Each Concord node serves container image layers and file artifacts
+// Each Concord node serves file artifacts
 // from localhost so workloads pull without external network access.
 // Content is content addressed by sha256 digest in a blob store under
 // ~/.config/concord/zot/blobs (historic name kept for data compat).

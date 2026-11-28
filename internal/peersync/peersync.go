@@ -4,8 +4,8 @@
 // Package peersync pulls journal state from peer nodes over the node
 // transport and applies it locally (data sync reconciler).
 //
-// This is distinct from the workload reconciler (src/reconciler/), which
-// reads local journal events and drives container lifecycle. peersync
+// This is distinct from the workload reconciler (internal/reconciler/), which
+// reads local journal events and drives host processes. peersync
 // feeds the journal; the workload reconciler consumes it.
 package peersync
 
