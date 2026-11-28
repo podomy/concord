@@ -5,11 +5,9 @@
 #
 #   docker build -t ghcr.io/podomy/concord .
 #
-# CGO stays enabled: container init joins namespaces through
-# libcontainer's nsexec C constructor, and CGO_ENABLED=0 builds grow
-# containers whose init can never join namespaces (see
-# .github/workflows/release.yml). The builder is Debian-based so the
-# same libc links at runtime.
+# CGO stays off: the tree has no cgo consumers since the libcontainer
+# nsexec shim was deleted, so every target builds pure Go with no C
+# toolchain. The builder stays Debian-based; the binary is static.
 
 FROM golang:1.26-bookworm AS builder
 WORKDIR /src
@@ -21,7 +19,7 @@ COPY . .
 # failing on missing CAP_NET_ADMIN in the unprivileged build.
 RUN mkdir -p /out && useradd -m builder && chown -R builder:builder /src /out
 USER builder
-RUN go vet ./... && go test ./... && CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o /out/concord ./cmd/concord
+RUN go vet ./... && go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/concord ./cmd/concord
 
 FROM debian:bookworm-slim
 COPY --from=builder /out/concord /concord

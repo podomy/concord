@@ -284,8 +284,8 @@ func (b *BlobSyncer) Run(ctx context.Context) {
 
 // Ensure records digests as wanted and fetches them now from alive
 // peers. It returns nil only when every digest is locally complete, so
-// the reconciler path gates container start on it: a missing blob fails
-// the start and the next tick retries, never a half-provisioned rootfs.
+// the reconciler path gates process start on it: a missing blob fails
+// the start and the next tick retries, never a half-staged binary.
 // Blobs are repo-independent on the wire, so one fetch via the sync
 // repo reaches bytes pushed to either concord-blobs or concord-files.
 // Call with file digests from WantedFromSpecs plus image config and

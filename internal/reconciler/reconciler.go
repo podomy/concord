@@ -868,15 +868,15 @@ func countRunning(running map[uuid.UUID]*WorkloadEntry) int {
 }
 
 // buildStartConfig renders the launcher start config from the spec and
-// the staged binary path. A spec command runs wholesale; an empty spec
-// command runs the binary bare with argv zero set to the binary path.
-// Host-process output flows into the
-// sampler's per-workload log rings; a nil sampler leaves writers unset
-// and output discards as before.
+// the staged binary path. A spec command runs minus its head: argv[0] is
+// always the staged binary path, so Command[1:] become the process
+// arguments. An empty spec command runs the binary bare. Host-process
+// output flows into the sampler's per-workload log rings; a nil sampler
+// leaves writers unset and output discards as before.
 func buildStartConfig(spec workload.Spec, binPath string, sampler *node.Sampler) proc.StartConfig {
 	args := spec.Command
-	if len(args) == 0 {
-		args = []string{binPath}
+	if len(args) > 0 {
+		args = args[1:]
 	}
 
 	env := make([]string, 0, len(spec.Env)+1)
