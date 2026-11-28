@@ -287,18 +287,6 @@ func parseHealthFlags(rf *runFlags) (sdk.HealthProbe, sdk.HealthAction, []string
 	return probe, action, strings.Fields(rf.healthCmd), nil
 }
 
-// placeholderImage returns a build-time image label for the SDK builder,
-// which still requires a non-empty image. Empty stays a placeholder here;
-// buildWorkloadSpec clears it back to empty after Build so the submitted
-// spec carries no label. The server accepts empty since the runtime
-// starts host processes from staged files, never from a fetch.
-func placeholderImage(image string) string {
-	if strings.TrimSpace(image) == "" {
-		return "placeholder:local"
-	}
-	return image
-}
-
 // parseQoSFlag maps the --qos flag to its SDK class, defaulting empty
 // to best effort.
 func parseQoSFlag(flag string) (sdk.QoS, error) {
@@ -336,7 +324,7 @@ func buildWorkloadSpec(rf *runFlags, image string, command []string) (sdk.Worklo
 	}
 
 	builder := sdk.NewWorkload().
-		Image(placeholderImage(image)).
+		Image(strings.TrimSpace(image)).
 		Command(command...).
 		Restart(sdk.RestartPolicy(strings.ToLower(strings.TrimSpace(rf.restart)))).
 		CPUShares(rf.cpu).
@@ -356,9 +344,6 @@ func buildWorkloadSpec(rf *runFlags, image string, command []string) (sdk.Worklo
 	workload, err := builder.Build()
 	if err != nil {
 		return sdk.Workload{}, fmt.Errorf("build workload spec: %w", err)
-	}
-	if strings.TrimSpace(image) == "" {
-		workload.Image = ""
 	}
 
 	return workload, nil
