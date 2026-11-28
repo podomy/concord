@@ -111,8 +111,8 @@ github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINE
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/podomy/concord-sdk v0.1.0 h1:g9389mjGRsvtCM1mVfiw7BJDomeQcwgBX8pVVTrrrsg=
-github.com/podomy/concord-sdk v0.1.0/go.mod h1:ZiBvbUgYvvBcI7iWrUAxYMQDPT/AhVZGGThtRTBC+GA=
+github.com/podomy/concord-sdk v1.2.0 h1:ah8GY1bz9dRcvvriQfh1yJbaO1pjEEcETcw/1KN2318=
+github.com/podomy/concord-sdk v1.2.0/go.mod h1:ZiBvbUgYvvBcI7iWrUAxYMQDPT/AhVZGGThtRTBC+GA=
 github.com/podomy/weld v0.1.2 h1:SSMAWaJfyTLdmG6xsghYroXB7x8InovI64QZbZAfnZA=
 github.com/podomy/weld v0.1.2/go.mod h1:yFm8LWWwpl7/VmoUGqateD5fBIntF1C81b4CSFVVy98=
 github.com/prometheus/client_golang v0.9.1/go.mod h1:7SWBe2y4D6OKWSNQJUaRYU/AaXPKyh/dDVn+NZz0KFw=
