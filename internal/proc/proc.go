@@ -46,7 +46,8 @@ type StartConfig struct {
 	// BinPath is the materialized executable path. It must exist and be
 	// executable; Start fails otherwise without spawning anything.
 	BinPath string
-	// Args is the process argv. Empty means run the binary with no args.
+	// Args are the process arguments, excluding argv[0]. The launcher
+	// always execs BinPath as argv[0]; empty Args runs the binary bare.
 	Args []string
 	// Env holds extra KEY=value entries appended to the daemon environment.
 	Env []string

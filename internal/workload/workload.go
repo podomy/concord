@@ -36,15 +36,15 @@ type Spec struct {
 	// HealthProbe selects the check type: http, tcp, or exec. Empty
 	// means http.
 	HealthProbe HealthProbe
-	// HealthCommand is the argv run inside the container for exec
+	// HealthCommand is the argv run on the host for exec
 	// probes. Required when HealthProbe is exec, ignored otherwise.
 	HealthCommand []string
 	// DependsOn lists workload IDs that must be running on the same node
 	// before this workload starts. Unknown, removed, or elsewhere-assigned
 	// IDs are ignored, never waited on. Empty means no ordering.
 	DependsOn []uuid.UUID
-	// Files lists content-addressed files materialized into the container
-	// filesystem before start. Blobs live in the registry under the
+	// Files lists content-addressed files staged for the workload
+	// before start. Blobs live in the registry under the
 	// concord-files repo; the journal carries only these pointers.
 	Files []FileRef
 	// QoS ranks the workload for placement order and preemption:
@@ -176,7 +176,7 @@ const (
 )
 
 // HealthProbe selects how the fast beat checks a workload: an HTTP
-// endpoint, a TCP connect, or a command run inside the container.
+// endpoint, a TCP connect, or a command run on the host.
 // Empty means HTTP, so specs written before probes existed behave
 // exactly as they always did.
 type HealthProbe string
@@ -194,7 +194,7 @@ type Resources struct {
 	MemoryMB int64 // max memory, 0 = unlimited.
 }
 
-// FileRef points at one file's content in the registry: the container
+// FileRef points at one file's content in the registry: the staged
 // path it materializes to, the blob digest holding its bytes, and the
 // file mode (0 means 0600).
 type FileRef struct {

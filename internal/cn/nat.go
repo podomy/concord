@@ -225,10 +225,10 @@ func buildPortRulespec(containerIPAndCIDR string, hostPort, containerPort uint16
 	}
 	addr, err := netip.ParseAddr(containerIP)
 	if err != nil {
-		return nil, fmt.Errorf("invalid container IP %q: %w", containerIP, err)
+		return nil, fmt.Errorf("invalid target IP %q: %w", containerIP, err)
 	}
 	if !addr.Is4() {
-		return nil, fmt.Errorf("invalid container IP %q: not IPv4", containerIP)
+		return nil, fmt.Errorf("invalid target IP %q: not IPv4", containerIP)
 	}
 	return []string{
 		"-p", "tcp",
@@ -239,15 +239,13 @@ func buildPortRulespec(containerIPAndCIDR string, hostPort, containerPort uint16
 }
 
 // PortMappingTarget scans the NAT PREROUTING chain for the DNAT rule
-// forwarding hostPort and returns its container IP as CIDR. The mask is
+// forwarding hostPort and returns its target IP as CIDR. The mask is
 // always /24, the only mask AllocateIP ever issues.
 //
-// It powers container IP rediscovery for adopted containers: a daemon
-// restart wipes the in-memory ipAndCIDRs map while the iptables rule
-// survives, so the adopted entry re-learns its IP instead of leaking the
-// rule on cleanup. No matching rule, or more than one sharing the host
-// port, is an error: callers log a warn and leave the mapping missing
-// rather than guess and remove the wrong rule.
+// It serves operator inspection of surviving DNAT rules. The reconciler
+// no longer programs port mappings: host processes bind host ports
+// directly, so no caller tracks these rules. No matching rule, or more
+// than one sharing the host port, is an error rather than a guess.
 func PortMappingTarget(ctx context.Context, hostPort uint16) (string, error) {
 	err := ctx.Err()
 	if err != nil {
@@ -278,7 +276,7 @@ func listPREROUTING(ctx context.Context) (string, error) {
 	return stdout.String(), nil
 }
 
-// parsePortMappingTarget extracts the container IP for hostPort from an
+// parsePortMappingTarget extracts the target IP for hostPort from an
 // iptables -S dump. Exactly one DNAT rule must reference the port.
 func parsePortMappingTarget(dump string, hostPort uint16) (string, error) {
 	want := strconv.FormatUint(uint64(hostPort), 10)

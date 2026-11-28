@@ -303,14 +303,14 @@ func TestRecordInstanceEventAppliesViews(t *testing.T) {
 	}
 }
 
-// Start config carries the spec command wholesale: no image fallback
-// exists on the host path.
+// Start config carries the spec command minus its head: argv zero is
+// always the staged binary, never the spec path.
 func TestBuildStartConfigUsesSpecCommand(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), Command: []string{"/bin/sh", "-c", "x"}}
 
 	cfg := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
-	if len(cfg.Args) != 3 || cfg.Args[0] != "/bin/sh" {
-		t.Fatalf("args = %v, want spec command", cfg.Args)
+	if len(cfg.Args) != 2 || cfg.Args[0] != "-c" || cfg.Args[1] != "x" {
+		t.Fatalf("args = %v, want command tail", cfg.Args)
 	}
 	if cfg.BinPath != "/stage/app/bin" {
 		t.Fatalf("bin = %q", cfg.BinPath)
@@ -322,13 +322,13 @@ func TestBuildStartConfigUsesSpecCommand(t *testing.T) {
 
 // A nil sampler leaves writers unset and output discards as before. The
 // scheduled memory request rides along as an env var. An empty command
-// runs the binary bare with argv zero set to the binary path.
+// runs the binary bare: no arguments at all.
 func TestBuildStartConfigWithoutSampler(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), Resources: workload.Resources{MemoryMB: 128}}
 
 	cfg := buildStartConfig(spec, "/stage/app/bin", nil)
-	if len(cfg.Args) != 1 || cfg.Args[0] != "/stage/app/bin" {
-		t.Fatalf("args = %v, want binary bare", cfg.Args)
+	if len(cfg.Args) != 0 {
+		t.Fatalf("args = %v, want empty", cfg.Args)
 	}
 	if cfg.Stdout != nil || cfg.Stderr != nil {
 		t.Fatal("expected unset writers without sampler")
@@ -347,13 +347,17 @@ func TestBuildStartConfigWithoutSampler(t *testing.T) {
 	}
 }
 
-// An empty command runs the binary bare: argv zero is the staged binary.
+// An empty command runs the binary bare: no arguments, argv zero is the
+// staged binary path.
 func TestBuildStartConfigEmptyCommandRunsBinaryBare(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New()}
 
 	cfg := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
-	if len(cfg.Args) != 1 || cfg.Args[0] != "/stage/app/bin" {
-		t.Fatalf("args = %v, want [/stage/app/bin]", cfg.Args)
+	if len(cfg.Args) != 0 {
+		t.Fatalf("args = %v, want empty", cfg.Args)
+	}
+	if cfg.BinPath != "/stage/app/bin" {
+		t.Fatalf("bin = %q, want staged binary", cfg.BinPath)
 	}
 }
 
