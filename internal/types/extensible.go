@@ -437,7 +437,7 @@ type pidHeader struct {
 // 0x7F01 (FLAG_M plus PID_EXTENDED with its own MUST_UNDERSTAND per
 // Table 31), and no other outer flag bits are used.
 func (e *Encoder) WritePIDMember(memberID uint32, mustUnderstand bool, content []byte) error {
-	if len(content) > 0xFFFFFFFF {
+	if uint64(len(content)) > 0xFFFFFFFF {
 		return fmt.Errorf("types: pid content %d overflows uint32", len(content))
 	}
 	size := uint32(len(content)) //nolint:gosec // G115: length guarded above
