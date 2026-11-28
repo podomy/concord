@@ -25,7 +25,7 @@ import (
 // A restart-action workload failing its probe is destroyed on the fast
 // beat: SIGTERM now, SIGKILL escalation on the detached timer.
 func TestRunFastTickRestartDestroysUnhealthy(t *testing.T) {
-	// TCP without a host port is unhealthy without touching a container.
+	// TCP without a host port is unhealthy without touching a process.
 	sick := workload.Spec{ID: uuid.New(), HealthAction: workload.HealthActionRestart, HealthProbe: workload.HealthProbeTCP}
 	handle := &mockHandle{exited: make(chan proc.ExitStatus, 1), pid: 1 << 30}
 	entry := &WorkloadEntry{Handle: handle, Spec: sick}
@@ -89,11 +89,11 @@ func countUnhealthy(t *testing.T, eventsByID *journalview.EventsByID) int {
 // The signal action is edge-triggered: one journal event per sickness, and
 // recovery clears the edge so the next sickness reports again. Driven
 // through runHealthChecks directly: runFastTick would proceed to sampling,
-// and Stats needs a real container.
+// and sampling needs a live pid.
 func TestRunHealthChecksSignalEdgeDedup(t *testing.T) {
 	j, eventsByID, views := openUnhealthyViews(t)
 
-	// TCP without a host port is unhealthy without touching a container;
+	// TCP without a host port is unhealthy without touching a process;
 	// plain HTTP without ports is healthy for the same reason.
 	sick := workload.Spec{ID: uuid.New(), HealthAction: workload.HealthActionSignal, HealthProbe: workload.HealthProbeTCP}
 	healthy := sick

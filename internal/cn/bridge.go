@@ -25,38 +25,38 @@ const (
 )
 
 var (
-	nextContainerIP = netip.MustParseAddr("10.0.0.0")
+	nextWorkloadIP = netip.MustParseAddr("10.0.0.0")
 	// nodeSubnet is the /24 this node may allocate from, set by
 	// SetNodeSubnet from the deterministic memberlist index. AllocateIP
 	// fails closed outside it so one node can never spill into another
-	// node's subnet and overlap container IPs.
+	// node's subnet and overlap workload IPs.
 	nodeSubnet = netip.MustParsePrefix("10.0.0.0/24")
 	// nodeSubnetIndex is the deterministic memberlist index SetNodeSubnet
 	// derived nodeSubnet from. The reconciler compares it against the
 	// live membership order every tick to detect subnet index drift.
 	nodeSubnetIndex int
 	ipMu            sync.Mutex
-	// freeIPs holds released container IPs ready for reuse. AllocateIP
-	// prefers them over advancing the cursor so destroy and recreate
+	// freeIPs holds released workload IPs ready for reuse. AllocateIP
+	// prefers them over advancing the cursor so attach and release
 	// cycles reuse addresses instead of marching toward exhaustion.
 	freeIPs []netip.Addr
-	// usedIPs tracks live container IPs: sequential allocations plus
-	// adopted ones. The cursor skips them so a daemon restart that
-	// resets the cursor never hands out an adopted container's IP twice.
+	// usedIPs tracks live workload IPs: sequential allocations plus
+	// previously learned ones. The cursor skips them so a daemon restart that
+	// resets the cursor never hands out a live IP twice.
 	usedIPs = map[netip.Addr]struct{}{}
 )
 
 // Invariants
 // 1. One bridge per node. cn0 exists as long as concord is running.
 // It has to be idempotent (create-if-not exists).
-// 2. One veth pair per container. Created on container start, destroyed on stopping.
+// 2. One veth pair per attachment. Created on attach, destroyed on release.
 // Bridge attachment though needs a manual cleanup.
-// 3. IP assignment is deterministic per workload. A
-// container gets 10.0.{index}.x from this node's /24.
+// 3. IP assignment is deterministic per workload. An
+// attachment gets 10.0.{index}.x from this node's /24.
 // Rely on the veth's host-side MAC as a persistent
 // identifier since workloads persist by identity.
 // 4. Port mapping is a one shot add/remove. A DNAT rule in iptables for each
-// HOSTPORT -> CONTAINERIP:CONTAINERPORT. Removed atomically on container stop.
+// HOSTPORT -> TARGETIP:TARGETPORT. Removed atomically on release.
 
 // CreateBridge ensures the cn0 bridge exists, is up, and
 // has 10.0.{nodeIndex}.1/24 assigned. It is idempotent,
@@ -109,7 +109,7 @@ func CreateBridge(ctx context.Context, nodeIndex int) error {
 	}
 
 	// NAT setup. Setup of the masquerade to rewrite source ip
-	// of the outgoing container packets to the ip of the host.
+	// of the outgoing bridge packets to the ip of the host.
 	err = SetupMasquerade(ctx)
 	if err != nil {
 		return fmt.Errorf("setup masquerade: %w", err)
@@ -225,15 +225,15 @@ func findOrCreateBridgeLinkDevice(ctx context.Context, bridge *netlink.Bridge) (
 	return linkDevice, nil
 }
 
-// BridgeExists reports whether the cn0 bridge device is present. The
-// reconciler probes it every tick so a missing bridge fails the tick with
-// a debug log and retries, instead of failing every container start.
+// BridgeExists reports whether the cn0 bridge device is present.
+// Host processes share host networking and never consult it; the tunnel
+// manager owns bridge lifecycle.
 func BridgeExists() bool {
 	link, err := netlink.LinkByName(bridgeName)
 	return err == nil && link != nil
 }
 
-// SetNodeSubnet configures the base container IP allocation pool for this node
+// SetNodeSubnet configures the base workload IP allocation pool for this node
 // using its deterministic cluster-wide subnet index (10.0.<index>.2 onwards).
 // It also records the index for drift detection and resets the free and
 // used sets: a new index owns a disjoint /24, so previous-pool state must
@@ -243,7 +243,7 @@ func SetNodeSubnet(index int) {
 	defer ipMu.Unlock()
 	nodeSubnetIndex = index
 	nodeSubnet = netip.MustParsePrefix(fmt.Sprintf("10.0.%d.0/24", index))
-	nextContainerIP = netip.MustParseAddr(fmt.Sprintf("10.0.%d.2", index))
+	nextWorkloadIP = netip.MustParseAddr(fmt.Sprintf("10.0.%d.2", index))
 	freeIPs = nil
 	usedIPs = map[netip.Addr]struct{}{}
 }
@@ -261,7 +261,7 @@ func NodeSubnetIndex() int {
 // It mirrors runtime's boot-time index so the reconciler can detect drift
 // without importing runtime (which would cycle: runtime imports cn).
 // Absence is an error, never a silent 0: two nodes on 10.0.0.0/24 would
-// hand out overlapping container IPs.
+// hand out overlapping workload IPs.
 func SubnetIndexFor(members []peerdiscovery.Node, nodeID uuid.UUID) (int, error) {
 	ordered := make([]peerdiscovery.Node, len(members))
 	copy(ordered, members)
@@ -280,7 +280,7 @@ func SubnetIndexFor(members []peerdiscovery.Node, nodeID uuid.UUID) (int, error)
 // Freed IPs reuse first, then the cursor advances past used (adopted)
 // addresses. It fails closed with an exhaustion error once the node's /24
 // is spent, instead of spilling Next() into the next node's subnet and
-// overlapping container IPs across the cluster.
+// overlapping workload IPs across the cluster.
 func AllocateIP() (string, error) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
@@ -296,22 +296,22 @@ func AllocateIP() (string, error) {
 		usedIPs[ip] = struct{}{}
 		return ip.String() + "/24", nil
 	}
-	for nodeSubnet.Contains(nextContainerIP) {
-		if _, dup := usedIPs[nextContainerIP]; dup {
-			nextContainerIP = nextContainerIP.Next()
+	for nodeSubnet.Contains(nextWorkloadIP) {
+		if _, dup := usedIPs[nextWorkloadIP]; dup {
+			nextWorkloadIP = nextWorkloadIP.Next()
 			continue
 		}
-		ip := nextContainerIP
-		nextContainerIP = nextContainerIP.Next()
+		ip := nextWorkloadIP
+		nextWorkloadIP = nextWorkloadIP.Next()
 		usedIPs[ip] = struct{}{}
 		return ip.String() + "/24", nil
 	}
-	return "", fmt.Errorf("node subnet %s exhausted, no free address left (cursor at %s): remove unused workloads or restart the node to reclaim addresses", nodeSubnet, nextContainerIP)
+	return "", fmt.Errorf("node subnet %s exhausted, no free address left (cursor at %s): remove unused workloads or restart the node to reclaim addresses", nodeSubnet, nextWorkloadIP)
 }
 
-// ReleaseIP returns a container CIDR to the free pool for reuse. Unknown,
+// ReleaseIP returns a workload CIDR to the free pool for reuse. Unknown,
 // unparsable, or out-of-subnet CIDRs are ignored: cleanup paths call this
-// best-effort and must never fail container teardown on an IP parse.
+// best-effort and must never fail teardown on an IP parse.
 func ReleaseIP(cidr string) {
 	ip, ok := parsePoolAddr(cidr)
 	if !ok {
@@ -328,9 +328,9 @@ func ReleaseIP(cidr string) {
 	}
 }
 
-// AdoptIP records an adopted container's CIDR as used so the cursor skips
+// AdoptIP records a known-live CIDR as used so the cursor skips
 // it instead of handing it out twice. Unknown or out-of-subnet CIDRs are
-// ignored; adoption already warns those paths may leak on cleanup.
+// ignored; callers already warn those paths may leak on cleanup.
 func AdoptIP(cidr string) {
 	ip, ok := parsePoolAddr(cidr)
 	if !ok {

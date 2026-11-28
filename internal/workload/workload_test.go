@@ -70,7 +70,7 @@ func TestCheckNoCycle(t *testing.T) {
 }
 
 // Absolute clean paths with valid digests pass; everything else fails
-// loudly at submit instead of landing wrong bytes in a container.
+// loudly at submit instead of landing wrong bytes in a stage dir.
 func TestFileRefValidate(t *testing.T) {
 	t.Parallel()
 

@@ -166,7 +166,7 @@ func (s *Sampler) DropWorkload(id uuid.UUID) {
 }
 
 // LogWriter returns the ring writer for one workload's stream, creating
-// the workload's rings on first use. Safe to hand to container IO
+// the workload's rings on first use. Safe to hand to workload IO
 // goroutines; lines land timestamped and bounded.
 func (s *Sampler) LogWriter(id uuid.UUID, stream string) io.Writer {
 	s.mu.Lock()

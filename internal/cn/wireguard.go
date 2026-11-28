@@ -346,7 +346,7 @@ func configureWGTunnelDevice(
 		Port: listenPort,
 	}
 
-	// Remote node's assigned /24 container subnet.
+	// Remote node's assigned /24 workload subnet.
 	_, peerSubnetNet, err := net.ParseCIDR(fmt.Sprintf("10.0.%d.0/24", peerIdx))
 	if err != nil {
 		return fmt.Errorf("parse peer cidr: %w", err)

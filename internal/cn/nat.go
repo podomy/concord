@@ -118,10 +118,10 @@ func deleteIfExists(ctx context.Context, table, chain string, rulespec ...string
 	return nil
 }
 
-// SetupMasquerade adds an iptables SNAT rule on the host so containers
-// in the bridge subnet can reach the internet. Outbound packets from
+// SetupMasquerade adds an iptables SNAT rule on the host so the bridge
+// subnet can reach the internet. Outbound packets from
 // 10.0.0.0/16 get their source address rewritten to the host's external
-// IP. Container-to-container traffic on cn0 is excluded. Idempotent,
+// IP. Bridge-internal traffic on cn0 is excluded. Idempotent,
 // safe to call on every startup.
 func SetupMasquerade(ctx context.Context) error {
 	err := ctx.Err()
@@ -133,8 +133,8 @@ func SetupMasquerade(ctx context.Context) error {
 	//
 	//   -t nat            NAT table.
 	//   POSTROUTING       After routing, before the packet leaves.
-	//   -s 10.0.0.0/16    Only packets with a container subnet source.
-	//   ! -o cn0          NOT leaving through the bridge (skip container-to-container).
+	//   -s 10.0.0.0/16    Only packets with a bridge subnet source.
+	//   ! -o cn0          NOT leaving through the bridge (skip bridge-internal).
 	//   -j MASQUERADE     Rewrite source address to the host's external IP.
 	//
 	// The rule is idempotent appendUnique skips it if it already exists.
@@ -170,16 +170,16 @@ func TeardownMasquerade() error {
 }
 
 // AddPortMapping adds an iptables DNAT rule that forwards traffic
-// arriving on the host's hostPort to the container at
-// containerIP:containerPort. Idempotent, safe to call on every
-// reconciliation tick. containerIPAndCIDR assumes the following format "10.0.0.0/16".
-func AddPortMapping(ctx context.Context, hostPort uint16, containerIPAndCIDR string, containerPort uint16) error {
+// arriving on the host's hostPort to the target at
+// targetIP:targetPort. Idempotent and safe to repeat.
+// targetIPAndCIDR assumes the following format "10.0.0.0/16".
+func AddPortMapping(ctx context.Context, hostPort uint16, targetIPAndCIDR string, targetPort uint16) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("context cancellation: %w", err)
 	}
 
-	ruleSpec, err := buildPortRulespec(containerIPAndCIDR, hostPort, containerPort)
+	ruleSpec, err := buildPortRulespec(targetIPAndCIDR, hostPort, targetPort)
 	if err != nil {
 		return fmt.Errorf("build port rulespec: %w", err)
 	}
@@ -193,15 +193,15 @@ func AddPortMapping(ctx context.Context, hostPort uint16, containerIPAndCIDR str
 }
 
 // RemovePortMapping removes the DNAT rule for hostPort. Safe to call
-// even if the rule does not exist. Call when the container stops.
-// containerIPAndCIDR assumes the following format "10.0.0.0/16".
-func RemovePortMapping(ctx context.Context, hostPort uint16, containerIPAndCIDR string, containerPort uint16) error {
+// even if the rule does not exist.
+// targetIPAndCIDR assumes the following format "10.0.0.0/16".
+func RemovePortMapping(ctx context.Context, hostPort uint16, targetIPAndCIDR string, targetPort uint16) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("context cancellation: %w", err)
 	}
 
-	ruleSpec, err := buildPortRulespec(containerIPAndCIDR, hostPort, containerPort)
+	ruleSpec, err := buildPortRulespec(targetIPAndCIDR, hostPort, targetPort)
 	if err != nil {
 		return fmt.Errorf("build port rulespec: %w", err)
 	}
@@ -214,27 +214,27 @@ func RemovePortMapping(ctx context.Context, hostPort uint16, containerIPAndCIDR 
 	return nil
 }
 
-// buildPortRulespec renders the DNAT rule for one host to container
-// port mapping. The container address must be IPv4.
-func buildPortRulespec(containerIPAndCIDR string, hostPort, containerPort uint16) ([]string, error) {
+// buildPortRulespec renders the DNAT rule for one host to target
+// port mapping. The target address must be IPv4.
+func buildPortRulespec(targetIPAndCIDR string, hostPort, targetPort uint16) ([]string, error) {
 	hostPortStr := strconv.FormatUint(uint64(hostPort), 10)
-	containerPortStr := strconv.FormatUint(uint64(containerPort), 10)
-	containerIP, _, found := strings.Cut(containerIPAndCIDR, "/")
+	targetPortStr := strconv.FormatUint(uint64(targetPort), 10)
+	targetIP, _, found := strings.Cut(targetIPAndCIDR, "/")
 	if !found {
-		return nil, fmt.Errorf("invalid CIDR format: %s", containerIPAndCIDR)
+		return nil, fmt.Errorf("invalid CIDR format: %s", targetIPAndCIDR)
 	}
-	addr, err := netip.ParseAddr(containerIP)
+	addr, err := netip.ParseAddr(targetIP)
 	if err != nil {
-		return nil, fmt.Errorf("invalid target IP %q: %w", containerIP, err)
+		return nil, fmt.Errorf("invalid target IP %q: %w", targetIP, err)
 	}
 	if !addr.Is4() {
-		return nil, fmt.Errorf("invalid target IP %q: not IPv4", containerIP)
+		return nil, fmt.Errorf("invalid target IP %q: not IPv4", targetIP)
 	}
 	return []string{
 		"-p", "tcp",
 		"--dport", hostPortStr,
 		"-j", "DNAT",
-		"--to-destination", containerIP + ":" + containerPortStr,
+		"--to-destination", targetIP + ":" + targetPortStr,
 	}, nil
 }
 

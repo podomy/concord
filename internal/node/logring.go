@@ -25,7 +25,7 @@ type LogLine struct {
 	Text   string
 }
 
-// Log streams name the container file descriptor a line arrived on.
+// Log streams name the host file descriptor a line arrived on.
 const (
 	LogStdout = "stdout"
 	LogStderr = "stderr"
@@ -39,7 +39,7 @@ type logBundle struct {
 }
 
 // LogRing is a fixed-size round-robin of output lines: appends overwrite
-// the oldest once full. Self-locked: container IO goroutines write while
+// the oldest once full. Self-locked: workload IO goroutines write while
 // the reconciler and IPC handlers read. Use lines() for snapshots;
 // follow-style polling compares At against the last printed line.
 type LogRing struct {

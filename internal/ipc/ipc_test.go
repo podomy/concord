@@ -278,7 +278,7 @@ func TestIPCSetPosition(t *testing.T) {
 	assertPositionedTrail(t, ctx, h.client, 1)
 }
 
-// Captured container output serves oldest-first with tail support; a
+// Captured workload output serves oldest-first with tail support; a
 // workload with no ring reports not found like stats.
 func TestIPCWorkloadLogs(t *testing.T) {
 	h := setupTestServer(t)

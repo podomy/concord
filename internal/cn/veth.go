@@ -11,19 +11,19 @@ import (
 )
 
 // Invariants
-// 1. One veth pair per container. Created on container start, cleaned up on stop.
-// 2. The host end attached to cn0. The container end moves into the workload's
+// 1. One veth pair per attachment. Created on attach, cleaned up on release.
+// 2. The host end attached to cn0. The peer end moves into the workload's
 // network namespace.
 // 3. Veth names are deterministic and short. veth-<first-8-of-workload-id>a
 // and veth-<first-8-of-workload-id>b fit the kernel's 15-character
-// IFNAMSIZ limit. a is the host side, b is the container side.
-// 4. IP assignment happens outside the container's namespace before veth is moved.
-// 5. Cleanup removes both ends. The kernel deletes the container end when its
+// IFNAMSIZ limit. a is the host side, b is the peer side.
+// 4. IP assignment happens outside the target namespace before veth is moved.
+// 5. Cleanup removes both ends. The kernel deletes the peer end when its
 // namespace dies, but the host end must be explicitly removed.
 
-// CreateVethPair creates a veth pair for a workload, moves the container
+// CreateVethPair creates a veth pair for a workload, moves the peer
 // end into the workload's network namespace, attaches the host end to cn0,
-// and brings the host end up. Returns a CIDR of the container network and an error.
+// and brings the host end up. Returns a CIDR of the workload network and an error.
 func CreateVethPair(ctx context.Context, containerID string, namespacePID int) (string, error) {
 	err := ctx.Err()
 	if err != nil {
@@ -95,7 +95,7 @@ func findOrCreateVethLinkDevice(ctx context.Context, veth *netlink.Veth) (netlin
 }
 
 // DeleteLink removes the host end of a veth pair from the system. The
-// container end is cleaned up by the kernel when the network namespace dies.
+// peer end is cleaned up by the kernel when the network namespace dies.
 func DeleteLink(linkName string) error {
 	linkDevice, err := netlink.LinkByName(linkName)
 	if err != nil {
@@ -111,7 +111,7 @@ func DeleteLink(linkName string) error {
 }
 
 // setupVethLink create the veth pairs. It returns end A, and an error.
-// The end A goes to the host, the end B goes to the other namespace (i.e. container).
+// The end A goes to the host, the end B goes to the other namespace.
 // Returns the interface, ipAndCIDR as string, and an error.
 // Interior failures delete vethA best-effort, mirroring the port-mapping
 // failure path, so no host end leaks when addressing or netns moves fail.
@@ -125,7 +125,7 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 		LinkAttrs: netlink.LinkAttrs{
 			Name: vethA, // host side.
 		},
-		PeerName: vethB, // container side.
+		PeerName: vethB, // peer side.
 	}
 
 	vethALink, err := findOrCreateVethLinkDevice(ctx, link)
@@ -133,7 +133,7 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 		return nil, "", fmt.Errorf("find or create veth link device: %w", err)
 	}
 
-	// Changing the namespace of the b end to the namespace of the container
+	// Changing the namespace of the b end to the target namespace.
 	// The link becomes unavailable after this change on host.
 	vethBLink, err := netlink.LinkByName(vethB)
 	if err != nil {
@@ -141,7 +141,7 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 	}
 
 	// Set the address for the link device / interface before putting it into the
-	// namespace of the container.
+	// target namespace.
 	ipAndCIDRString, err := AllocateIP()
 	if err != nil {
 		return nil, "", failVeth("allocate ip", vethA, err)

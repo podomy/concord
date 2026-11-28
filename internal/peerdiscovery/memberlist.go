@@ -29,7 +29,7 @@ import (
 	nodepackage "github.com/podomy/concord/internal/node"
 )
 
-// OverlayPrefix is the container and WireGuard mesh.
+// OverlayPrefix is the workload and WireGuard mesh.
 // Memberlist must not advertise or Join addresses in this
 // range. It must stay disjoint from the underlay NIC.
 var OverlayPrefix = netip.MustParsePrefix("10.0.0.0/16")
@@ -533,10 +533,10 @@ func ResolveAdvertise(
 	return firstRoutableAddrPort(bind.Port()), nil
 }
 
-// skipAdvertiseIface reports overlay and container NAT bridge interfaces.
+// skipAdvertiseIface reports overlay and NAT bridge interfaces.
 // cn0 and wg-* carry 10.0.0.0/16: advertising them makes Join hit the
-// local bridge instead of a peer. docker*, veth*, and br-* are container
-// NAT bridges: their IPs are unreachable from peers, so they never become
+// local bridge instead of a peer. docker*, veth*, and br-* are NAT
+// bridges: their IPs are unreachable from peers, so they never become
 // advertise or Join candidates either. Tradeoff: a node whose only
 // address lives behind such a bridge gets no auto-detect and must set
 // advertise_address explicitly. The 10.0.0.0/16 exclusion stays as a
