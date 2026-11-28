@@ -229,20 +229,20 @@ func hasStagedBinary(fileFlags, command []string) bool {
 		return false
 	}
 	type staged struct {
-		container string
-		exec      bool
+		path string
+		exec bool
 	}
 	stagedFiles := make([]staged, 0, len(fileFlags))
 	for _, flag := range fileFlags {
-		container, _, mode, err := parseFileFlag(flag)
+		stagedPath, _, mode, err := parseFileFlag(flag)
 		if err != nil {
 			return true
 		}
-		stagedFiles = append(stagedFiles, staged{container: container, exec: mode&0o111 != 0})
+		stagedFiles = append(stagedFiles, staged{path: stagedPath, exec: mode&0o111 != 0})
 	}
 	if len(command) > 0 {
 		for _, f := range stagedFiles {
-			if f.container == command[0] {
+			if f.path == command[0] {
 				return true
 			}
 		}
@@ -349,19 +349,19 @@ func buildWorkloadSpec(rf *runFlags, image string, command []string) (sdk.Worklo
 	return workload, nil
 }
 
-// parseFileFlag splits one --file flag into container path, local path,
+// parseFileFlag splits one --file flag into staged path, local path,
 // and mode without touching the network. Mode defaults to 0 (0600 at
 // materialize); anything above 0777 fails here. The local path is split
 // on the first colon, so local paths containing a colon are unsupported:
 // a trailing colon segment must parse as an octal mode or the whole
 // flag is rejected. Parsing stays as-is for compatibility.
-func parseFileFlag(flag string) (container, local string, mode uint32, err error) {
-	container, local, ok := strings.Cut(flag, "=")
-	if !ok || container == "" || local == "" {
-		return "", "", 0, fmt.Errorf("invalid --file %q; want /container/path=/local/path[:mode]", flag)
+func parseFileFlag(flag string) (staged, local string, mode uint32, err error) {
+	staged, local, ok := strings.Cut(flag, "=")
+	if !ok || staged == "" || local == "" {
+		return "", "", 0, fmt.Errorf("invalid --file %q; want /staged/path=/local/path[:mode]", flag)
 	}
-	if !filepath.IsAbs(container) || container != filepath.Clean(container) {
-		return "", "", 0, fmt.Errorf("invalid --file %q; container path must be absolute and clean", flag)
+	if !filepath.IsAbs(staged) || staged != filepath.Clean(staged) {
+		return "", "", 0, fmt.Errorf("invalid --file %q; staged path must be absolute and clean", flag)
 	}
 	if base, modeStr, ok := strings.Cut(local, ":"); ok {
 		parsed, perr := strconv.ParseUint(modeStr, 8, 32)
@@ -371,13 +371,13 @@ func parseFileFlag(flag string) (container, local string, mode uint32, err error
 		local = base
 		mode = uint32(parsed)
 	}
-	return container, local, mode, nil
+	return staged, local, mode, nil
 }
 
 // pushFileFlag parses one --file flag, pushes the local bytes as an
 // artifact, and returns the spec pointer.
 func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (sdk.FileRef, error) {
-	container, local, mode, err := parseFileFlag(flag)
+	staged, local, mode, err := parseFileFlag(flag)
 	if err != nil {
 		return sdk.FileRef{}, err
 	}
@@ -389,7 +389,7 @@ func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (
 	if err != nil {
 		return sdk.FileRef{}, fmt.Errorf("push artifact: %w", err)
 	}
-	return sdk.FileRef{Path: container, Digest: digest, Mode: mode}, nil
+	return sdk.FileRef{Path: staged, Digest: digest, Mode: mode}, nil
 }
 
 func handleWorkloadRun(ctx context.Context, stdout io.Writer, rf *runFlags, image string, command []string) error {

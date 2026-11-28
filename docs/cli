@@ -140,7 +140,7 @@ Update a Workload
   # and history. Rollback is another bump
   concord workload update id --image nginx:1.28
 
-The node stops the old process and starts the new image; only the
+The node stops the old process and starts on the new label; only the
 image changes, everything else in the spec continues. Other
 spec changes still mean stop plus run.
 
