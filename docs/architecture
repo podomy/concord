@@ -253,7 +253,7 @@ nothing.
 
 Scheduling
 
-In each connected segment, the node with the lowest UUID string is the leader. It assigns unassigned workloads highest class first to the alive peer with the lowest pressure that fits the workload's memory request, breaking ties by fewest active workloads. A request nothing fits waits unassigned for the next tick instead of landing where it cannot run, unless a higher class displaces a lower one (see docs/qos). When segments reunite, journals sync and state converges. Orphaned workloads are reassigned as described below. Pressure sampling and placement order are detailed in docs/metrics.
+In each connected segment, the alive node with the lowest UUID string is the leader. It assigns unassigned workloads highest class first to the alive peer with the lowest pressure that fits the workload's memory request, breaking ties by fewest active workloads. A request nothing fits waits unassigned for the next tick instead of landing where it cannot run, unless a higher class displaces a lower one (see docs/qos). When segments reunite, journals sync and state converges. Orphaned workloads are reassigned as described below. Pressure sampling and placement order are detailed in docs/metrics.
 
 The scheduler reads pressure only from gossip, never from the local
 sampler, and that indirection is intentional. The leader sees exactly
