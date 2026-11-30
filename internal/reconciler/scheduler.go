@@ -30,8 +30,15 @@ type MemberSource interface {
 // ErrNoMembers indicates that the cluster members list is empty.
 var ErrNoMembers = errors.New("not enough members in the members list")
 
-// getLeader determines the cluster leader by finding the member with the
-// lowest lexicographical UUID string.
+// getLeader determines the cluster leader by finding the alive member
+// with the lowest lexicographical UUID string. Only alive members are
+// eligible: suspect, dead, left, and unknown members never lead, matching
+// orphan detection and placement, which likewise consult only alive
+// members. A suspect-but-actually-dead lowest UUID therefore hands
+// leadership over immediately instead of stalling scheduling for the
+// suspicion window. No alive member is ErrNoMembers, and isLeader then
+// reports false so the tick skips scheduling rather than electing from
+// an all-unconfirmed view.
 func getLeader(peerService MemberSource) (uuid.UUID, error) {
 	if peerService == nil {
 		return uuid.Nil, ErrNoMembers //nolint:wrapcheck // sentinel error
@@ -40,15 +47,20 @@ func getLeader(peerService MemberSource) (uuid.UUID, error) {
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("member service: %w", err)
 	}
-	if len(members) == 0 {
-		return uuid.Nil, ErrNoMembers //nolint:wrapcheck // sentinel error
-	}
 
-	minID := members[0].ID.String()
-	for _, member := range members[1:] {
-		if member.ID.String() < minID {
-			minID = member.ID.String()
+	var minID string
+	found := false
+	for _, member := range members {
+		if member.State != peerdiscovery.NodeStateAlive {
+			continue
 		}
+		if !found || member.ID.String() < minID {
+			minID = member.ID.String()
+			found = true
+		}
+	}
+	if !found {
+		return uuid.Nil, ErrNoMembers //nolint:wrapcheck // sentinel error
 	}
 
 	leader, err := uuid.Parse(minID)

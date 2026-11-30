@@ -139,6 +139,57 @@ func TestLeaderElectionNilService(t *testing.T) {
 	}
 }
 
+// Only alive members can lead: suspect, dead, left, and unknown members
+// never win, even with the lowest UUID. A suspect-but-actually-dead
+// lowest UUID therefore hands leadership over immediately instead of
+// stalling scheduling for the suspicion window.
+func TestLeaderElectionSkipsNonAlive(t *testing.T) {
+	t.Parallel()
+
+	// Deliberately out of order with the lowest UUID suspect, so a
+	// state-blind minimum would elect the wrong node.
+	aliveLow := peerdiscovery.Node{ID: uuid.MustParse("11111111-1111-1111-1111-111111111111"), State: peerdiscovery.NodeStateAlive}
+	aliveHigh := peerdiscovery.Node{ID: uuid.MustParse("99999999-9999-9999-9999-999999999999"), State: peerdiscovery.NodeStateAlive}
+	suspect := peerdiscovery.Node{ID: uuid.MustParse("00000000-0000-0000-0000-000000000000"), State: peerdiscovery.NodeStateSuspect}
+	dead := peerdiscovery.Node{ID: uuid.MustParse("00000000-0000-0000-0000-000000000001"), State: peerdiscovery.NodeStateDead}
+	left := peerdiscovery.Node{ID: uuid.MustParse("00000000-0000-0000-0000-000000000002"), State: peerdiscovery.NodeStateLeft}
+	unknown := peerdiscovery.Node{ID: uuid.MustParse("00000000-0000-0000-0000-000000000003"), State: peerdiscovery.NodeStateUnknown}
+
+	src := fakeMemberSource{members: []peerdiscovery.Node{aliveHigh, suspect, dead, left, unknown, aliveLow}}
+	leader, err := getLeader(src)
+	if err != nil {
+		t.Fatalf("getLeader: %v", err)
+	}
+	if leader != aliveLow.ID {
+		t.Fatalf("leader = %v, want lowest alive %v", leader, aliveLow.ID)
+	}
+	if !isLeader(aliveLow.ID, src) {
+		t.Fatal("expected lowest alive node to be leader")
+	}
+	if isLeader(suspect.ID, src) {
+		t.Fatal("expected suspect node not to be leader")
+	}
+}
+
+// With no alive members, election fails instead of electing from an
+// all-unconfirmed view: isLeader reports false and the tick skips
+// scheduling.
+func TestLeaderElectionNoAliveMembers(t *testing.T) {
+	t.Parallel()
+
+	suspect := peerdiscovery.Node{ID: uuid.New(), State: peerdiscovery.NodeStateSuspect}
+	dead := peerdiscovery.Node{ID: uuid.New(), State: peerdiscovery.NodeStateDead}
+	src := fakeMemberSource{members: []peerdiscovery.Node{suspect, dead}}
+
+	leader, err := getLeader(src)
+	if err == nil || leader != uuid.Nil {
+		t.Fatalf("expected error and nil UUID with no alive members, got %v, %v", leader, err)
+	}
+	if isLeader(suspect.ID, src) {
+		t.Fatal("expected isLeader to return false with no alive members")
+	}
+}
+
 // Lower pressure beats fewer workloads: pressure places, counts tie-break.
 func TestPickNodePrefersLowerPressure(t *testing.T) {
 	t.Parallel()
