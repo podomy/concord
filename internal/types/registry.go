@@ -18,6 +18,8 @@ type fullKey struct {
 }
 
 // equivalencext6aKey identifies one stored description by name plus EQ14.
+// EQ is the hash, identical IDLs across distros share one entry,
+// different IDLs give different eqs in the same distro.
 type equivalencext6aKey struct {
 	name string
 	eq   Equivalencext6aHash
