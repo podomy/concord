@@ -14,18 +14,7 @@ Prerequisites
 
 Installation
 
-1. Download Pre-compiled Binary
-
-  # Example for Linux amd64:
-  curl -LO https://github.com/podomy/concord/releases/download/v1.0/concord-linux-amd64.zip
-  unzip concord-linux-amd64.zip
-  chmod +x concord-linux-amd64
-  sudo mv concord-linux-amd64 /usr/local/bin/concord
-  rm concord-linux-amd64.zip
-
-2. Build from Source
-
-  go install github.com/podomy/concord/cmd/concord@latest
+Build from source; no binaries are shipped. See docs/build.
 
 ---
 
