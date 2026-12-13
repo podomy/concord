@@ -82,8 +82,16 @@ func loadNotify() func(event journal.Event) {
 // Known-type payloads are shape-checked first so producer bugs fail loudly at
 // write time instead of diverging views silently. Unknown types always
 // record: the journal is a complete log regardless of reader version,
-// and typed views skip what they do not know.
+// and typed views skip what they do not know. Nil IDs and empty types
+// are rejected outright: every index keys on them, and a nameless event
+// can never be retrieved or deduplicated.
 func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, event journal.Event) error {
+	if event.ID == uuid.Nil {
+		return fmt.Errorf("record event with nil id") //nolint:perfsprint // plain error, no wrap target
+	}
+	if event.Type == "" {
+		return fmt.Errorf("record event with empty type") //nolint:perfsprint // plain error, no wrap target
+	}
 	if err := ValidatePayload(event.Type, event.Payload); err != nil {
 		return fmt.Errorf("validate event payload: %w", err)
 	}

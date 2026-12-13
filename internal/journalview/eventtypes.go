@@ -104,5 +104,27 @@ func ValidatePayload(eventType string, payload json.RawMessage) error {
 	if err := json.Unmarshal(payload, target); err != nil {
 		return fmt.Errorf("payload shape for %q: %w", eventType, err)
 	}
+	return validateDecoded(eventType, target)
+}
+
+// validateDecoded enforces the semantic properties honest producers
+// always satisfy, so a poison line fails loudly at write time instead
+// of wedging a rebuild. Only invariants with no legitimate exception
+// live here; version-skewed content still flows to the views, which
+// skip what they cannot apply.
+func validateDecoded(eventType string, target any) error {
+	switch typed := target.(type) {
+	case *KeyPin:
+		if typed.NodeID == uuid.Nil {
+			return fmt.Errorf("key pin names no node: %q", eventType)
+		}
+		if len(typed.PublicKey) != 32 {
+			return fmt.Errorf("key pin must be 32 bytes, got %d: %q", len(typed.PublicKey), eventType)
+		}
+	case *PeerEvent:
+		if typed.PeerID == uuid.Nil {
+			return fmt.Errorf("peer event names no peer: %q", eventType)
+		}
+	}
 	return nil
 }

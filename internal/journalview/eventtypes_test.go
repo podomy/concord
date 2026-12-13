@@ -48,7 +48,7 @@ func TestValidatePayload(t *testing.T) {
 		EventTypeWorkloadInstancePrefix + "x": json.RawMessage(`{"SpecID":"3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77"}`),
 		EventTypeNodeStarted:                  json.RawMessage(`{"memberlist_address":"0.0.0.0:7946"}`),
 		EventTypePeerSeen:                     json.RawMessage(`{"peer_id":"3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77"}`),
-		EventTypePeerKeyPinned:                json.RawMessage(`{"generation":3}`),
+		EventTypePeerKeyPinned:                json.RawMessage(`{"node_id":"3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","generation":3}`),
 		"future.type":                         json.RawMessage(`{"anything":true}`),
 	}
 	for typ, payload := range valid {
@@ -57,16 +57,21 @@ func TestValidatePayload(t *testing.T) {
 		}
 	}
 
-	invalid := map[string]json.RawMessage{
-		EventTypeWorkloadSpec:      json.RawMessage(`[1,2]`),
-		EventTypeWorkloadUnhealthy: json.RawMessage(`"nope"`),
-		EventTypePeerKeyPinned:     json.RawMessage(`{"generation":"three"}`),
-		EventTypeNodeStarted:       json.RawMessage(`{`),
-		"future.type":              json.RawMessage(`{`),
+	invalid := []struct {
+		typ     string
+		payload json.RawMessage
+	}{
+		{EventTypeWorkloadSpec, json.RawMessage(`[1,2]`)},
+		{EventTypeWorkloadUnhealthy, json.RawMessage(`"nope"`)},
+		{EventTypePeerKeyPinned, json.RawMessage(`{"generation":"three"}`)},
+		{EventTypePeerKeyPinned, json.RawMessage(`{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","generation":3}`)},
+		{EventTypePeerKeyPinned, json.RawMessage(`{"node_id":"3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77","public_key":"c2hvcnQ=","generation":3}`)},
+		{EventTypeNodeStarted, json.RawMessage(`{`)},
+		{"future.type", json.RawMessage(`{`)},
 	}
-	for typ, payload := range invalid {
-		if err := ValidatePayload(typ, payload); err == nil {
-			t.Errorf("ValidatePayload(%q) = nil, want error", typ)
+	for _, tc := range invalid {
+		if err := ValidatePayload(tc.typ, tc.payload); err == nil {
+			t.Errorf("ValidatePayload(%q, %s) = nil, want error", tc.typ, tc.payload)
 		}
 	}
 }

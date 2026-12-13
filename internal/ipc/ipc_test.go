@@ -800,3 +800,55 @@ func TestIPCSubmitRejectsBadFiles(t *testing.T) {
 		}
 	}
 }
+
+// Submitting twice with one ID conflicts: the second submit answers 409
+// instead of silently superseding the stored spec.
+func TestIPCSubmitDuplicateIDConflicts(t *testing.T) {
+	t.Parallel()
+
+	h := setupTestServer(t)
+	ctx := context.Background()
+
+	customID := uuid.New()
+	w := mustBuild(t, sdk.NewWorkload().Image("app:v1"))
+	w.ID = customID
+	if _, err := h.client.Submit(ctx, w); err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	w2 := mustBuild(t, sdk.NewWorkload().Image("app:v2"))
+	w2.ID = customID
+	if _, err := h.client.Submit(ctx, w2); err == nil {
+		t.Fatal("expected conflict for duplicate workload id")
+	}
+}
+
+// Deleting bumps the tombstone epoch so the removal outranks a
+// concurrent same-epoch update, and the ID stays reserved afterwards.
+func TestIPCDeleteBumpsEpochAndReservesID(t *testing.T) {
+	h := setupTestServer(t)
+	ctx := context.Background()
+
+	w := mustBuild(t, sdk.NewWorkload().Image("app:v1"))
+	id, err := h.client.Submit(ctx, w)
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if err := h.client.Stop(ctx, id); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	stored, err := h.workloads.Get(ctx, id)
+	if err != nil {
+		t.Fatalf("view get: %v", err)
+	}
+	if stored == nil || !stored.Removed {
+		t.Fatalf("stored = %+v, want removed tombstone", stored)
+	}
+	if stored.AssignmentEpoch != 1 {
+		t.Fatalf("tombstone epoch = %d, want 1", stored.AssignmentEpoch)
+	}
+	w2 := mustBuild(t, sdk.NewWorkload().Image("app:v2"))
+	w2.ID = id
+	if _, err := h.client.Submit(ctx, w2); err == nil {
+		t.Fatal("expected conflict for tombstoned workload id")
+	}
+}

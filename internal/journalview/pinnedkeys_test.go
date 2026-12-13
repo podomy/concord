@@ -137,12 +137,15 @@ func TestPinnedKeysIgnoresOtherTypes(t *testing.T) {
 	}
 }
 
-func TestPinnedKeysRejectsShortKey(t *testing.T) {
+func TestPinnedKeysSkipsShortKey(t *testing.T) {
 	t.Parallel()
 
 	view := NewPinnedKeys(testKVStore(t))
 
-	if err := view.Apply(context.Background(), pinEvent(uuid.New(), []byte("short"), 0)); err == nil {
-		t.Fatal("short key accepted")
+	if err := view.Apply(context.Background(), pinEvent(uuid.New(), []byte("short"), 0)); err != nil {
+		t.Fatalf("short key apply = %v, want skip without error", err)
+	}
+	if got, err := view.Get(context.Background(), uuid.New()); err != nil || got != nil {
+		t.Fatalf("get = %+v, %v after short key, want nothing stored", got, err)
 	}
 }

@@ -5,7 +5,9 @@ package workload
 
 import (
 	"fmt"
-	"slices"
+	"strings"
+
+	"github.com/google/uuid"
 )
 
 // Validate reports whether the spec is submittable. It is the single
@@ -29,18 +31,38 @@ import (
 // passed through. Negative values cannot arrive typed; raw JSON
 // negatives fail decoding before they get here.
 func (s Spec) Validate() error {
+	if s.ID == uuid.Nil {
+		return fmt.Errorf("workload id is required") //nolint:perfsprint // plain error, no wrap target
+	}
+
 	err := validateRestart(s.Restart)
 	if err != nil {
 		return err
 	}
 
-	if s.Resources.MemoryMB < 0 {
-		return fmt.Errorf("memory limit cannot be negative: %d", s.Resources.MemoryMB)
+	err = validateQuotas(s.Resources, s.Image, s.StopTimeoutSeconds)
+	if err != nil {
+		return err
 	}
 
 	err = validateHealth(s.HealthAction, s.HealthProbe, s.HealthCommand)
 	if err != nil {
 		return err
+	}
+
+	err = validateHealthPath(s.HealthPath)
+	if err != nil {
+		return err
+	}
+
+	err = validateCommand(s.Command)
+	if err != nil {
+		return fmt.Errorf("invalid command: %w", err)
+	}
+
+	err = validateEnv(s.Env)
+	if err != nil {
+		return fmt.Errorf("invalid env: %w", err)
 	}
 
 	err = validatePorts(s.HostPort, s.ContainerPort)
@@ -52,15 +74,14 @@ func (s Spec) Validate() error {
 		return fmt.Errorf("invalid QoS class: %q", string(s.QoS))
 	}
 
-	for _, file := range s.Files {
-		err := file.Validate()
-		if err != nil {
-			return fmt.Errorf("invalid file: %w", err)
-		}
+	err = validateFiles(s.Files)
+	if err != nil {
+		return err
 	}
 
-	if slices.Contains(s.DependsOn, s.ID) {
-		return fmt.Errorf("workload cannot depend on itself: %s", s.ID)
+	err = validateDependsOn(s.ID, s.DependsOn)
+	if err != nil {
+		return err
 	}
 
 	return nil
@@ -112,5 +133,170 @@ func validateHealth(action HealthAction, probe HealthProbe, command []string) er
 		return fmt.Errorf("invalid health probe %q; must be 'http', 'tcp', or 'exec'", string(probe))
 	}
 
+	return nil
+}
+
+// validateQuotas bounds the numeric and label fields that size scheduler
+// weight, journal bytes, and shutdown waits. Zero memory and CPU keep
+// their unlimited and kernel-default meanings; only negatives, absurd
+// shares, giant labels, and duration-overflowing timeouts fail.
+func validateQuotas(res Resources, image string, stopTimeout int) error {
+	if res.MemoryMB < 0 {
+		return fmt.Errorf("memory limit cannot be negative: %d", res.MemoryMB)
+	}
+	if res.CPUShares > 1<<20 {
+		return fmt.Errorf("cpu shares %d exceed maximum %d", res.CPUShares, uint64(1<<20))
+	}
+	if len(image) > 4096 {
+		return fmt.Errorf("image label exceeds 4096 bytes: %d", len(image))
+	}
+	if stopTimeout < 0 || stopTimeout > 86400 {
+		return fmt.Errorf("stop timeout %d out of range 0-86400 seconds", stopTimeout)
+	}
+	return nil
+}
+
+// validateHealthPath accepts the empty default and otherwise requires a
+// short absolute HTTP path. The consumer concatenates it onto
+// http://127.0.0.1:port, so query strings, fragments, and control
+// characters are rejected at the edge instead of smuggling into the
+// request line.
+func validateHealthPath(path string) error {
+	if path == "" {
+		return nil
+	}
+	if len(path) > 256 {
+		return fmt.Errorf("health path exceeds 256 bytes: %d", len(path))
+	}
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("health path must start with /: %q", path)
+	}
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("health path carries control characters: %q", path)
+		}
+		if !isHealthPathRune(r) {
+			return fmt.Errorf("health path carries bad character %q: %q", string(r), path)
+		}
+	}
+	return nil
+}
+
+// isHealthPathRune reports whether r may appear in a health path:
+// alphanumerics plus the path-safe punctuation set. Query strings,
+// fragments, and exotic punctuation are rejected at the edge.
+func isHealthPathRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return strings.ContainsRune("/-_.~", r)
+}
+
+// validateCommand caps argv count and size. The entrypoint itself is
+// unrestricted by design (any host binary may run), but unbounded argv
+// journals forever and execs fail obscurely on empty elements.
+func validateCommand(argv []string) error {
+	if len(argv) > 64 {
+		return fmt.Errorf("command exceeds 64 args: %d", len(argv))
+	}
+	for _, arg := range argv {
+		if len(arg) > 8192 {
+			return fmt.Errorf("command arg exceeds 8192 bytes: %d", len(arg))
+		}
+	}
+	return nil
+}
+
+// validateEnv caps the environment and rejects dynamic-loader
+// overrides. PATH stays allowed (workloads legitimately extend it),
+// but LD_* entries hijack the loader for the workload and its exec
+// health probes, which is never intended.
+func validateEnv(env map[string]string) error {
+	if len(env) > 64 {
+		return fmt.Errorf("env exceeds 64 entries: %d", len(env))
+	}
+	for k, v := range env {
+		if err := validateEnvEntry(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateEnvEntry checks one variable: a shell-safe name, no loader
+// override, and a bounded value.
+func validateEnvEntry(k, v string) error {
+	if len(k) == 0 || len(k) > 128 {
+		return fmt.Errorf("env key length out of range 1-128: %q", k)
+	}
+	if !isEnvKey(k) {
+		return fmt.Errorf("env key must match [A-Za-z_][A-Za-z0-9_]*: %q", k)
+	}
+	if strings.HasPrefix(k, "LD_") {
+		return fmt.Errorf("env key overrides the loader, rejected: %q", k)
+	}
+	if len(v) > 4096 {
+		return fmt.Errorf("env value for %q exceeds 4096 bytes: %d", k, len(v))
+	}
+	return nil
+}
+
+// isEnvKey reports whether k is a shell-safe variable name: ASCII
+// letters, digits (not first), and underscores only.
+func isEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := range len(k) {
+		c := k[i]
+		letter := c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if letter || i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// validateFiles caps the staged file count, rejects duplicate
+// destinations, and validates each pointer. Duplicates would make
+// stage and binary lookup disagree (first match wins one, last wins
+// the other), so submit rejects them instead of guessing.
+func validateFiles(files []FileRef) error {
+	if len(files) > 64 {
+		return fmt.Errorf("files exceed 64 entries: %d", len(files))
+	}
+	seen := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		if _, dup := seen[file.Path]; dup {
+			return fmt.Errorf("duplicate file path: %q", file.Path)
+		}
+		seen[file.Path] = struct{}{}
+		err := file.Validate()
+		if err != nil {
+			return fmt.Errorf("invalid file: %w", err)
+		}
+	}
+	return nil
+}
+
+// validateDependsOn caps the dependency list, rejects duplicates, and
+// rejects self edges. Unknown IDs stay allowed: they are ignored, never
+// waited on, and a hand-written line cannot stall on them.
+func validateDependsOn(self uuid.UUID, deps []uuid.UUID) error {
+	if len(deps) > 32 {
+		return fmt.Errorf("depends_on exceeds 32 entries: %d", len(deps))
+	}
+	seen := make(map[uuid.UUID]struct{}, len(deps))
+	for _, dep := range deps {
+		if dep == self {
+			return fmt.Errorf("workload cannot depend on itself: %s", self)
+		}
+		if _, dup := seen[dep]; dup {
+			return fmt.Errorf("duplicate dependency: %s", dep)
+		}
+		seen[dep] = struct{}{}
+	}
 	return nil
 }

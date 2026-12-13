@@ -51,10 +51,12 @@ func NewPinnedKeys(kv *kvstore.KVStore) *PinnedKeys {
 }
 
 // putPin stores pin unless a pin at an equal or higher generation is already
-// stored for the node.
+// stored for the node. A malformed pin skips with nil instead of failing:
+// rebuild and relay replay every line, and one bad line must never wedge
+// the views, matching the Workloads invalid-spec policy.
 func (v *PinnedKeys) putPin(b *bolt.Bucket, pin KeyPin) error {
-	if len(pin.PublicKey) != 32 {
-		return fmt.Errorf("pinned key must be 32 bytes, got %d", len(pin.PublicKey))
+	if len(pin.PublicKey) != 32 || pin.NodeID == uuid.Nil {
+		return nil
 	}
 
 	key, err := pin.NodeID.MarshalBinary()
