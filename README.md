@@ -18,11 +18,9 @@ To run your binaries, make sure each host has everything those binaries need. Th
 
 **Concord runs as a native binary you build from source. Deploy it directly on the host; do not run it in a container.** No binaries or container images are published. See `docs/build`.
 
-## Docs
+## Docs and SDK
 
 Full docs live in [docs/](/docs).
-
-## SDK
 
 The SDK lives in [podomy/concord-sdk](https://github.com/podomy/concord-sdk), licensed separately under Apache License 2.0; client reference and examples live there.
 
@@ -30,10 +28,8 @@ The SDK lives in [podomy/concord-sdk](https://github.com/podomy/concord-sdk), li
 
 Concord takes no pull requests or GitHub Issues. Propose first, patch second, both by email to [contact@podomy.com](mailto:contact@podomy.com): an RFC describing the problem, then a `git format-patch` series.
 
-## Commercial Licensing
+## License
 
 Commercial licenses are available. See [podomy.com/projects](https://podomy.com/projects/) for pricing, or contact [contact@podomy.com](mailto:contact@podomy.com).
-
-## License
 
 Business Source License 1.1, with Change License GNU Affero General Public License v3.0 or later. See [LICENSE](/LICENSE). Prior releases remain AGPLv3-or-later, see [LICENSE.AGPL](/LICENSE.AGPL). Production use requires a commercial license. See [podomy.com/projects](https://podomy.com/projects/) or contact [contact@podomy.com](mailto:contact@podomy.com).
