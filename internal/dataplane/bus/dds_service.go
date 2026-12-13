@@ -7,7 +7,7 @@ import (
 	"fmt"
 
 	"github.com/podomy/concord/internal/dataplane/dds"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // DDSServiceRole selects the DDS service direction for one call.

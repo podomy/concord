@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // TestParticipantExpiryGatesTake checks manual-by-participant gating on takes.
@@ -33,7 +33,7 @@ func TestParticipantExpiryGatesTake(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/pgate", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "x")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/pgate", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "x")})
 
 	recv.now = func() time.Time { return t0.Add(time.Hour) }
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrLivelinessExpired) {

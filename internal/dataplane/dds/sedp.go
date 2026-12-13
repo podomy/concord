@@ -44,7 +44,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/dataplane/core"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
 )
@@ -82,7 +82,7 @@ const (
 	sedpFlagDataPresent byte = 0x04
 	// sedpFlagKeyPresent marks a serialized key present in DATA.
 	sedpFlagKeyPresent byte = 0x08
-	// sedpMaxDomainID mirrors transports.MaxDomainID for validation.
+	// sedpMaxDomainID mirrors dataplane.MaxDomainID for validation.
 	sedpMaxDomainID uint32 = 101
 	// sedpUserEntityBase is the first 24 bit counter for user entities.
 	sedpUserEntityBase uint32 = 0x001000

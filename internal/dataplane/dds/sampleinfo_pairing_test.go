@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // sliceSource serves fixed frames oldest first for sampled take tests.
@@ -52,7 +52,7 @@ func TestTakeSampledConcurrentPairing(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 	for i := range n {
-		mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/pair", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, fmt.Sprintf("msg-%d", i))})
+		mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/pair", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, fmt.Sprintf("msg-%d", i))})
 	}
 
 	frames := make([][]byte, 0, n)
@@ -102,7 +102,7 @@ func TestTakeFromSampledConcurrentPairing(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
 	for i := range n {
-		mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/pairfrom", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, fmt.Sprintf("from-%d", i))})
+		mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/pairfrom", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, fmt.Sprintf("from-%d", i))})
 	}
 
 	src := &sliceSource{}

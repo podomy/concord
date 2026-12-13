@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/core"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Sentinel errors for permissions failures.

@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
-// _ asserts Backend implements transports.Backend.
-var _ transports.Backend = (*Backend)(nil)
+// _ asserts Backend implements dataplane.Backend.
+var _ dataplane.Backend = (*Backend)(nil)
 
 // ConnMessage is one wire sample exchanged with the broker.
 //
@@ -100,7 +100,7 @@ func (m *memoryConn) Publish(ctx context.Context, topic string, qos byte, retain
 	defer m.mu.Unlock()
 
 	if m.closed {
-		return fmt.Errorf("mqtt: publish after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if qos > maxQoS {
@@ -153,7 +153,7 @@ func (m *memoryConn) Receive(ctx context.Context) (ConnMessage, error) {
 		}
 
 		if m.closed {
-			return ConnMessage{}, fmt.Errorf("mqtt: receive after close: %w", transports.ErrBackendClosed)
+			return ConnMessage{}, fmt.Errorf("mqtt: receive after close: %w", dataplane.ErrBackendClosed)
 		}
 
 		if len(m.queue) > 0 {
@@ -224,7 +224,7 @@ func checkEnvelopeBounds(typeName string, payload []byte) error {
 	return nil
 }
 
-// Backend implements transports.Backend over an MQTT connection.
+// Backend implements dataplane.Backend over an MQTT connection.
 // Construct it with New or NewWithConn; the zero value is not usable
 // and its methods report that instead of panicking.
 //
@@ -268,7 +268,7 @@ type Backend struct {
 	// takeMu serializes the take paths over the shared inbox.
 	takeMu sync.Mutex
 	// dataPending buffers data samples taken by the service path.
-	dataPending []transports.IncomingMessage
+	dataPending []dataplane.IncomingMessage
 	// svcPending buffers service samples taken by the data path.
 	svcPending []serviceSample
 	// discovery caches retained endpoint announcements by participant.
@@ -394,11 +394,11 @@ func (b *Backend) snapshotPublish(ctx context.Context, topicName, typeName strin
 	b.mu.Unlock()
 
 	if closed {
-		return empty, fmt.Errorf("mqtt: %s after close: %w", op, transports.ErrBackendClosed)
+		return empty, fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return empty, fmt.Errorf("mqtt: %s before join: %w", op, transports.ErrNotJoined)
+		return empty, fmt.Errorf("mqtt: %s before join: %w", op, dataplane.ErrNotJoined)
 	}
 
 	if typeHash != "" && snap.version == Version311 && !warned {
@@ -419,7 +419,7 @@ func (b *Backend) snapshotPublish(ctx context.Context, topicName, typeName strin
 // loudly. Requires a prior JoinDiscovery; after Close it reports
 // ErrBackendClosed. Wrap errors preserve ctx.Err, ErrNotJoined, and
 // ErrBackendClosed for errors.Is.
-func (b *Backend) PublishBytes(ctx context.Context, msg transports.OutgoingMessage) error {
+func (b *Backend) PublishBytes(ctx context.Context, msg dataplane.OutgoingMessage) error {
 	snap, err := b.snapshotPublish(ctx, msg.TopicName, msg.TypeName, msg.Payload, msg.TypeHash, "publish")
 	if err != nil {
 		return err
@@ -440,8 +440,8 @@ func (b *Backend) PublishBytes(ctx context.Context, msg transports.OutgoingMessa
 
 	err = b.conn.Publish(ctx, mqttTopic, snap.qos, snap.retained, envelope, props)
 	if err != nil {
-		if errors.Is(err, transports.ErrBackendClosed) {
-			return fmt.Errorf("mqtt: publish after close: %w", transports.ErrBackendClosed)
+		if errors.Is(err, dataplane.ErrBackendClosed) {
+			return fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
 		}
 
 		return fmt.Errorf("mqtt: publish: %w", err)
@@ -472,11 +472,11 @@ func (b *Backend) takeSnapshot(ctx context.Context, op string) (string, uint32, 
 	b.mu.Unlock()
 
 	if closed {
-		return "", 0, fmt.Errorf("mqtt: %s after close: %w", op, transports.ErrBackendClosed)
+		return "", 0, fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return "", 0, fmt.Errorf("mqtt: %s before join: %w", op, transports.ErrNotJoined)
+		return "", 0, fmt.Errorf("mqtt: %s before join: %w", op, dataplane.ErrNotJoined)
 	}
 
 	return prefix, domain, nil
@@ -493,10 +493,10 @@ func (b *Backend) takeSnapshot(ctx context.Context, op string) (string, uint32, 
 // drained first. The sender type hash arrives in user properties and
 // populates IncomingMessage.TypeHash. Blocks until a sample arrives;
 // ctx cancellation reports ctx.Err, Close reports ErrBackendClosed.
-func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, error) {
+func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, error) {
 	err := ctx.Err()
 	if err != nil {
-		return transports.IncomingMessage{}, fmt.Errorf("mqtt: take context: %w", err)
+		return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take context: %w", err)
 	}
 
 	b.takeMu.Lock()
@@ -504,7 +504,7 @@ func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, er
 
 	prefix, domain, err := b.takeSnapshot(ctx, "take")
 	if err != nil {
-		return transports.IncomingMessage{}, err
+		return dataplane.IncomingMessage{}, err
 	}
 
 	for {
@@ -517,9 +517,9 @@ func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, er
 			b.mu.Unlock()
 
 			if closedAgain {
-				b.dataPending = append([]transports.IncomingMessage{msg}, b.dataPending...)
+				b.dataPending = append([]dataplane.IncomingMessage{msg}, b.dataPending...)
 
-				return transports.IncomingMessage{}, fmt.Errorf("mqtt: take after close: %w", transports.ErrBackendClosed)
+				return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take after close: %w", dataplane.ErrBackendClosed)
 			}
 
 			return msg, nil
@@ -529,9 +529,9 @@ func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, er
 		case <-ctx.Done():
 			err := ctx.Err()
 
-			return transports.IncomingMessage{}, fmt.Errorf("mqtt: take context: %w", err)
+			return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take context: %w", err)
 		case <-b.done:
-			return transports.IncomingMessage{}, fmt.Errorf("mqtt: take after close: %w", transports.ErrBackendClosed)
+			return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take after close: %w", dataplane.ErrBackendClosed)
 		case wire := <-b.inbox:
 			kind, svc, err := b.decodeWireMessage(prefix, domain, wire)
 			if err != nil {
@@ -542,7 +542,7 @@ func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, er
 				b.dropped++
 				b.mu.Unlock()
 
-				return transports.IncomingMessage{}, fmt.Errorf("mqtt: take decode: %w", err)
+				return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take decode: %w", err)
 			}
 
 			return incomingFromService(svc, kind), nil
@@ -636,13 +636,13 @@ func (b *Backend) Dropped() uint64 {
 }
 
 // legToKind maps one contract leg to its MQTT wire kind.
-func legToKind(leg transports.Leg) (Kind, error) {
+func legToKind(leg dataplane.Leg) (Kind, error) {
 	switch leg {
-	case "", transports.LegData:
+	case "", dataplane.LegData:
 		return KindData, nil
-	case transports.LegRequest:
+	case dataplane.LegRequest:
 		return KindRequest, nil
-	case transports.LegReply:
+	case dataplane.LegReply:
 		return KindReply, nil
 	default:
 		return "", fmt.Errorf("mqtt: unknown leg %q", string(leg))
@@ -650,16 +650,16 @@ func legToKind(leg transports.Leg) (Kind, error) {
 }
 
 // kindToLeg maps one MQTT wire kind to its contract leg.
-func kindToLeg(kind Kind) transports.Leg {
+func kindToLeg(kind Kind) dataplane.Leg {
 	switch kind {
 	case KindRequest:
-		return transports.LegRequest
+		return dataplane.LegRequest
 	case KindReply:
-		return transports.LegReply
+		return dataplane.LegReply
 	case KindData, KindDiscovery:
-		return transports.LegData
+		return dataplane.LegData
 	default:
-		return transports.LegData
+		return dataplane.LegData
 	}
 }
 
@@ -691,8 +691,8 @@ func (b *Backend) decodeWireMessage(prefix string, domain uint32, wire ConnMessa
 }
 
 // incomingFromService converts one decoded sample to a take message.
-func incomingFromService(svc serviceSample, kind Kind) transports.IncomingMessage {
-	return transports.IncomingMessage{
+func incomingFromService(svc serviceSample, kind Kind) dataplane.IncomingMessage {
+	return dataplane.IncomingMessage{
 		TopicName: svc.rosTopic,
 		TypeName:  svc.typeName,
 		Payload:   svc.payload,
@@ -724,7 +724,7 @@ type unsubscriber interface {
 // Live connections subscribe to the data wildcard plus the discovery
 // wildcard before returning, so retained announcements arrive before
 // the first take. In-memory connections need no subscription.
-func (b *Backend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryInfo) error {
+func (b *Backend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("mqtt: join discovery: %w", err)
@@ -738,7 +738,7 @@ func (b *Backend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryInfo)
 	if b.closed {
 		b.mu.Unlock()
 
-		return fmt.Errorf("mqtt: join discovery after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: join discovery after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	prefix := b.prefix
@@ -765,7 +765,7 @@ func (b *Backend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryInfo)
 	defer b.mu.Unlock()
 
 	if b.closed {
-		return fmt.Errorf("mqtt: join discovery after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: join discovery after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	b.joined = true
@@ -803,11 +803,11 @@ func (b *Backend) LeaveDiscovery(ctx context.Context) error {
 	b.mu.Unlock()
 
 	if closed {
-		return fmt.Errorf("mqtt: leave discovery after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: leave discovery after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return fmt.Errorf("mqtt: leave discovery before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("mqtt: leave discovery before join: %w", dataplane.ErrNotJoined)
 	}
 
 	sub, ok := conn.(unsubscriber)
@@ -857,7 +857,7 @@ func discoveryFilter(prefix string, domain uint32) string {
 // rejected with ErrStaleGeneration and changes nothing. Requires a
 // prior JoinDiscovery; after Close it reports ErrBackendClosed.
 // Participant names are caller owned and never validated.
-func (b *Backend) ReportLiveliness(ctx context.Context, report transports.LivelinessReport) error {
+func (b *Backend) ReportLiveliness(ctx context.Context, report dataplane.LivelinessReport) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("mqtt: report context: %w", err)
@@ -871,11 +871,11 @@ func (b *Backend) ReportLiveliness(ctx context.Context, report transports.Liveli
 	defer b.mu.Unlock()
 
 	if b.closed {
-		return fmt.Errorf("mqtt: report after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: report after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !b.joined {
-		return fmt.Errorf("mqtt: report before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("mqtt: report before join: %w", dataplane.ErrNotJoined)
 	}
 
 	last, seen := b.lastGen[report.ParticipantName]
@@ -897,7 +897,7 @@ func (b *Backend) ReportLiveliness(ctx context.Context, report transports.Liveli
 		return nil
 	}
 
-	return fmt.Errorf("mqtt: stale generation %d for %q: %w", report.Generation, report.ParticipantName, transports.ErrStaleGeneration)
+	return fmt.Errorf("mqtt: stale generation %d for %q: %w", report.Generation, report.ParticipantName, dataplane.ErrStaleGeneration)
 }
 
 // Close tears down the backend and its connection. It is idempotent.

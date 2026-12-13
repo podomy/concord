@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // TestEvictWriterClearsDeliveredForGuidReuse checks GUID reuse restarts clean.
@@ -22,8 +22,8 @@ func TestEvictWriterClearsDeliveredForGuidReuse(t *testing.T) {
 	guid := testWriterGUID()
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/evict", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "a")})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/evict", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "b")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/evict", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "a")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/evict", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "b")})
 
 	first := sink.frameAt(t, 0)
 	second := sink.frameAt(t, 1)

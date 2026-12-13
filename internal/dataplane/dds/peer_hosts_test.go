@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 
@@ -139,7 +139,7 @@ func TestUnroutablePeerPreservesLoopbackDiscovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err := a.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "peer-a"})
+	err := a.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "peer-a"})
 	if err != nil {
 		t.Fatalf("a join: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestUnroutablePeerPreservesLoopbackDiscovery(t *testing.T) {
 		}
 	}()
 
-	err = b.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "peer-b"})
+	err = b.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "peer-b"})
 	if err != nil {
 		t.Fatalf("b join: %v", err)
 	}

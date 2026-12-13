@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 
@@ -125,7 +125,7 @@ func fragSendWriterGUID() WriterGUID {
 // fragSendBuildPayload encodes one message and returns the RTPS payload.
 func fragSendBuildPayload(t *testing.T, guid WriterGUID, seq uint64, user []byte) []byte {
 	t.Helper()
-	frame, err := encodeNextFrame(guid, seq, transports.OutgoingMessage{
+	frame, err := encodeNextFrame(guid, seq, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,
@@ -151,7 +151,7 @@ func TestFragSendSmallSingle(t *testing.T) {
 	sink := &fragSendTestSink{}
 	ctx := t.Context()
 	user := []byte{1, 2, 3, 4}
-	err = pub.PublishTo(ctx, sink, transports.OutgoingMessage{
+	err = pub.PublishTo(ctx, sink, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,
@@ -183,7 +183,7 @@ func TestFragSendOrderedReassemble(t *testing.T) {
 	sink := &fragSendTestSink{}
 	ctx := t.Context()
 	user := bytes.Repeat([]byte{0xAB}, 80000)
-	err = pub.PublishTo(ctx, sink, transports.OutgoingMessage{
+	err = pub.PublishTo(ctx, sink, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,
@@ -288,7 +288,7 @@ func TestFragSendNeedsFragSink(t *testing.T) {
 	plain := &recordingFrameSinkForFragSend{}
 	ctx := t.Context()
 	user := bytes.Repeat([]byte{0xCD}, 80000)
-	err = pub.PublishTo(ctx, plain, transports.OutgoingMessage{
+	err = pub.PublishTo(ctx, plain, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,
@@ -330,7 +330,7 @@ func TestFragSendFailureKeepsSequence(t *testing.T) {
 	sink := &fragSendTestSink{failFragNum: 2}
 	ctx := t.Context()
 	user := bytes.Repeat([]byte{0xEF}, 80000)
-	err = pub.PublishTo(ctx, sink, transports.OutgoingMessage{
+	err = pub.PublishTo(ctx, sink, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,

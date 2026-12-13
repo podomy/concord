@@ -7,7 +7,7 @@ import (
 	"context"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
@@ -98,7 +98,7 @@ func newAnnounceBackend(t *testing.T, ctx context.Context) *mqtt.Backend {
 		}
 	})
 
-	err = backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "p", DomainID: 0})
+	err = backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 0})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestDiscoverySkipsTakePath(t *testing.T) {
 
 	announceChatter(t, ctx, backend, "")
 
-	err := backend.PublishBytes(ctx, transports.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{1}})
+	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{1}})
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}

@@ -6,7 +6,7 @@ package dds
 import (
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // TestReadThenTakeKeepsStoredState pins non-destructive read marking.
@@ -20,7 +20,7 @@ func TestReadThenTakeKeepsStoredState(t *testing.T) {
 	st := recv.readerStateFor()
 
 	sample := SampledMessage{
-		Msg: transports.IncomingMessage{TopicName: "/q", TypeName: "t", Payload: []byte{0x01}},
+		Msg: dataplane.IncomingMessage{TopicName: "/q", TypeName: "t", Payload: []byte{0x01}},
 	}
 	sample.Info.SampleState = SampleStateNotRead
 	sample.Info.ViewState = ViewStateNew

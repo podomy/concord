@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Kind names the ROS traffic class carried on one MQTT topic.
@@ -51,8 +51,8 @@ func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (stri
 		return "", err
 	}
 
-	if domain > transports.MaxDomainID {
-		return "", fmt.Errorf("mqtt: domain id %d above maximum %d", domain, transports.MaxDomainID)
+	if domain > dataplane.MaxDomainID {
+		return "", fmt.Errorf("mqtt: domain id %d above maximum %d", domain, dataplane.MaxDomainID)
 	}
 
 	if !isDataKind(kind) {
@@ -295,8 +295,8 @@ func EncodeDiscoveryTopic(prefix string, domain uint32, participant string, kind
 		return "", err
 	}
 
-	if domain > transports.MaxDomainID {
-		return "", fmt.Errorf("mqtt: domain id %d above maximum %d", domain, transports.MaxDomainID)
+	if domain > dataplane.MaxDomainID {
+		return "", fmt.Errorf("mqtt: domain id %d above maximum %d", domain, dataplane.MaxDomainID)
 	}
 
 	err = checkParticipant(participant)
@@ -371,8 +371,8 @@ func parseDomainPart(text string) (uint32, error) {
 	}
 
 	domain := uint32(parsed)
-	if domain > transports.MaxDomainID {
-		return 0, fmt.Errorf("mqtt: domain id %d above maximum %d", domain, transports.MaxDomainID)
+	if domain > dataplane.MaxDomainID {
+		return 0, fmt.Errorf("mqtt: domain id %d above maximum %d", domain, dataplane.MaxDomainID)
 	}
 
 	return domain, nil

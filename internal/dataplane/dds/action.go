@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // DDS action wire mapping for ROS 2 actions.

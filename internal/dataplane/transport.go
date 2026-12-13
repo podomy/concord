@@ -11,7 +11,7 @@
 // Backends arrive as mailed patch series implementing Backend with interop
 // tests, never as plugins. There is no plugin registry and no dynamic
 // loading, so version skew has nowhere to hide.
-package transports
+package dataplane
 
 import (
 	"context"

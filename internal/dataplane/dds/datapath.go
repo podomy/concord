@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Data path for first contact over loopback bootstrap.
@@ -143,7 +143,7 @@ type WriterGUID [16]byte
 //
 // The backend wires this later to the live transport. WriteFrame must not
 // retain the frame beyond the call without copying, per copy once alignment
-// with transports.Backend. Implementations must be safe for concurrent use.
+// with dataplane.Backend. Implementations must be safe for concurrent use.
 type Writer interface {
 	// WriteFrame accepts one encoded DATA frame.
 	WriteFrame(frame []byte) error
@@ -262,7 +262,7 @@ func (p *Publisher) setGUID(guid WriterGUID) {
 // PublishTo so both paths emit identical bytes. Sequence zero and over
 // cap lengths report ErrInvalidFrame. The op names the caller for error
 // prefixes, either publish or publish to, so error strings stay distinct.
-func encodeNextFrame(guid WriterGUID, seq uint64, msg transports.OutgoingMessage, op string) ([]byte, error) {
+func encodeNextFrame(guid WriterGUID, seq uint64, msg dataplane.OutgoingMessage, op string) ([]byte, error) {
 	ddsTopic, userLen, envelope, err := preparePublishPayload(msg, op)
 	if err != nil {
 		return nil, err
@@ -281,7 +281,7 @@ func encodeNextFrame(guid WriterGUID, seq uint64, msg transports.OutgoingMessage
 // It shares topic mapping, payload cap checks, and envelope wrapping used
 // by Publish and PublishTo. The returned user length and envelope are
 // ready for encodeFrame. The op names the caller for error prefixes.
-func preparePublishPayload(msg transports.OutgoingMessage, op string) (string, uint32, []byte, error) {
+func preparePublishPayload(msg dataplane.OutgoingMessage, op string) (string, uint32, []byte, error) {
 	ddsTopic, err := TopicName(msg.TopicName, false)
 	if err != nil {
 		return "", 0, nil, fmt.Errorf("dds: %s topic %q: %w", op, msg.TopicName, err)
@@ -321,7 +321,7 @@ func preparePublishPayload(msg transports.OutgoingMessage, op string) (string, u
 // advances only on successful write, so a failed Publish may be retried with
 // the same sequence. Sequence zero is never emitted. Overflow past the
 // maximum uint64 reports ErrInvalidFrame instead of wrapping.
-func (p *Publisher) Publish(msg transports.OutgoingMessage) error {
+func (p *Publisher) Publish(msg dataplane.OutgoingMessage) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -363,7 +363,7 @@ func (p *Publisher) Publish(msg transports.OutgoingMessage) error {
 // counter advances only after all fragments succeed, so a failed publish
 // may be retried with the same sequence. Samples above maxPayloadLen or
 // with fragment totals above fragMaxCount report an error without advancing.
-func (p *Publisher) PublishTo(ctx context.Context, s FrameSink, msg transports.OutgoingMessage) error {
+func (p *Publisher) PublishTo(ctx context.Context, s FrameSink, msg dataplane.OutgoingMessage) error {
 	if s == nil {
 		return fmt.Errorf("dds: publish to nil sink: %w", ErrInvalidFrame)
 	}
@@ -972,8 +972,8 @@ func (r *DataReceiver) ensureProvisionalAt(guid WriterGUID, qos ProvisionalQoS, 
 // fails, the IDL is not String, or the payload is not a valid String. It
 // skips Weld sequence tracking. The String-only scope stays here and the
 // generic path stays in decodePlainCDR.
-func (r *DataReceiver) decodeCycloneChatter(guid WriterGUID, payload []byte) (transports.IncomingMessage, bool) {
-	var empty transports.IncomingMessage
+func (r *DataReceiver) decodeCycloneChatter(guid WriterGUID, payload []byte) (dataplane.IncomingMessage, bool) {
+	var empty dataplane.IncomingMessage
 
 	if len(payload) == 0 {
 		return empty, false
@@ -1019,7 +1019,7 @@ func (r *DataReceiver) decodeCycloneChatter(guid WriterGUID, payload []byte) (tr
 
 	cp := append([]byte(nil), payload...)
 
-	return transports.IncomingMessage{
+	return dataplane.IncomingMessage{
 		TopicName: rosTopic,
 		TypeName:  idl,
 		Payload:   cp,
@@ -1245,13 +1245,13 @@ func isPlainCDRSample(payload []byte, typeName string) bool {
 // payload is empty or oversize, when mapping fails, or when the payload is
 // not valid for the IDL. The returned payload is an owned copy. It skips
 // Weld sequence tracking.
-func (r *DataReceiver) decodePlainCDR(guid WriterGUID, payload []byte) (transports.IncomingMessage, bool) {
+func (r *DataReceiver) decodePlainCDR(guid WriterGUID, payload []byte) (dataplane.IncomingMessage, bool) {
 	return r.decodePlainCDRWithQoS(guid, payload, ProvisionalQoS{}, false)
 }
 
 // decodeConfirmedPlainCDR validates a plain sample against a confirmed endpoint.
-func decodeConfirmedPlainCDR(ep SEDPEndpoint, payload []byte) (transports.IncomingMessage, bool) {
-	var empty transports.IncomingMessage
+func decodeConfirmedPlainCDR(ep SEDPEndpoint, payload []byte) (dataplane.IncomingMessage, bool) {
+	var empty dataplane.IncomingMessage
 	rosTopic, _, err := ParseTopicName(ep.DDSTopic)
 	if err != nil {
 		return empty, false
@@ -1264,7 +1264,7 @@ func decodeConfirmedPlainCDR(ep SEDPEndpoint, payload []byte) (transports.Incomi
 		return empty, false
 	}
 	cp := append([]byte(nil), payload...)
-	return transports.IncomingMessage{
+	return dataplane.IncomingMessage{
 		TopicName: rosTopic,
 		TypeName:  idl,
 		Payload:   cp,
@@ -1272,8 +1272,8 @@ func decodeConfirmedPlainCDR(ep SEDPEndpoint, payload []byte) (transports.Incomi
 }
 
 // decodeProvisionalPlainCDR validates a plain sample against a provisional endpoint.
-func decodeProvisionalPlainCDR(prov ProvisionalEndpoint, payload []byte) (transports.IncomingMessage, bool) {
-	var empty transports.IncomingMessage
+func decodeProvisionalPlainCDR(prov ProvisionalEndpoint, payload []byte) (dataplane.IncomingMessage, bool) {
+	var empty dataplane.IncomingMessage
 	if prov.DDSTopic == "" || prov.TypeDDS == "" {
 		return empty, false
 	}
@@ -1293,7 +1293,7 @@ func decodeProvisionalPlainCDR(prov ProvisionalEndpoint, payload []byte) (transp
 		return empty, false
 	}
 	cp := append([]byte(nil), payload...)
-	return transports.IncomingMessage{
+	return dataplane.IncomingMessage{
 		TopicName: rosTopic,
 		TypeName:  idl,
 		Payload:   cp,
@@ -1309,8 +1309,8 @@ func decodeProvisionalPlainCDR(prov ProvisionalEndpoint, payload []byte) (transp
 // through the normal validatePlainPayload path. Empty topic or type with no
 // confirmed record means undecodable and returns false so the caller counts
 // a provisional-decode-fail drop. It never panics.
-func (r *DataReceiver) decodePlainCDRWithQoS(guid WriterGUID, payload []byte, qos ProvisionalQoS, hasQoS bool) (transports.IncomingMessage, bool) {
-	var empty transports.IncomingMessage
+func (r *DataReceiver) decodePlainCDRWithQoS(guid WriterGUID, payload []byte, qos ProvisionalQoS, hasQoS bool) (dataplane.IncomingMessage, bool) {
+	var empty dataplane.IncomingMessage
 
 	if len(payload) == 0 {
 		return empty, false
@@ -1346,8 +1346,8 @@ func (r *DataReceiver) takeDecoded(
 	decoded decodedFrame,
 	payloadView []byte,
 	rosTopic string,
-) (transports.IncomingMessage, SampleInfo, error) {
-	var empty transports.IncomingMessage
+) (dataplane.IncomingMessage, SampleInfo, error) {
+	var empty dataplane.IncomingMessage
 	var emptyInfo SampleInfo
 
 	r.rekeyRetentionForWriter(decoded.guid)
@@ -1393,7 +1393,7 @@ func (r *DataReceiver) takeDecoded(
 		return empty, emptyInfo, r.countTakeHookReject(rej)
 	}
 
-	msg := transports.IncomingMessage{
+	msg := dataplane.IncomingMessage{
 		TopicName: rosTopic,
 		TypeName:  decoded.typeName,
 		Payload:   outPayload,
@@ -1455,7 +1455,7 @@ func (r *DataReceiver) noteWriterDeliveredLife5(topic string, guid WriterGUID) {
 // frames and plain samples carry no source stamp and fall back to
 // reception. Time-filtered takes count filtered and drop; ownership
 // filtered takes drop without counting.
-func (r *DataReceiver) deliverableLife5Take(msg transports.IncomingMessage, info SampleInfo) bool {
+func (r *DataReceiver) deliverableLife5Take(msg dataplane.IncomingMessage, info SampleInfo) bool {
 	st := r.readerStateFor()
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -1900,8 +1900,8 @@ func (r *DataReceiver) noteTakeReject(topic, typeIDL string, guid WriterGUID, pa
 //
 // Ownership is copy once. Take never retains the input frame. The returned
 // Payload is uniquely owned by the caller.
-func (r *DataReceiver) Take(frame []byte) (transports.IncomingMessage, error) {
-	var empty transports.IncomingMessage
+func (r *DataReceiver) Take(frame []byte) (dataplane.IncomingMessage, error) {
+	var empty dataplane.IncomingMessage
 
 	decoded, err := decodeFrame(frame)
 	if err != nil {
@@ -1942,8 +1942,8 @@ func (r *DataReceiver) Take(frame []byte) (transports.IncomingMessage, error) {
 // zero means the queue predates sequence tracking, so those samples deliver
 // without tracking: they can neither dedupe nor advance NACK contiguity,
 // which keeps unknown seqs from poisoning loss accounting.
-func (r *DataReceiver) tryPlainFallbacks(ctx context.Context, guid WriterGUID, seq uint64, payload []byte, qos ProvisionalQoS, hasQoS bool) (transports.IncomingMessage, SampleInfo, *takeHookReject, bool) {
-	var empty transports.IncomingMessage
+func (r *DataReceiver) tryPlainFallbacks(ctx context.Context, guid WriterGUID, seq uint64, payload []byte, qos ProvisionalQoS, hasQoS bool) (dataplane.IncomingMessage, SampleInfo, *takeHookReject, bool) {
+	var empty dataplane.IncomingMessage
 	var emptyInfo SampleInfo
 
 	msg, ok := r.decodePlainFallbackMessage(guid, payload, qos, hasQoS)
@@ -1984,7 +1984,7 @@ func (r *DataReceiver) tryPlainFallbacks(ctx context.Context, guid WriterGUID, s
 }
 
 // decodePlainFallbackMessage tries QoS-aware CDR then Cyclone chatter.
-func (r *DataReceiver) decodePlainFallbackMessage(guid WriterGUID, payload []byte, qos ProvisionalQoS, hasQoS bool) (transports.IncomingMessage, bool) {
+func (r *DataReceiver) decodePlainFallbackMessage(guid WriterGUID, payload []byte, qos ProvisionalQoS, hasQoS bool) (dataplane.IncomingMessage, bool) {
 	msg, ok := r.decodePlainCDRWithQoS(guid, payload, qos, hasQoS)
 	if ok {
 		return msg, true
@@ -2007,7 +2007,7 @@ func (r *DataReceiver) trackPlainFallbackSeq(ctx context.Context, guid WriterGUI
 }
 
 // observePlainFallback observes data and maps errors to rejects.
-func (r *DataReceiver) observePlainFallback(msg transports.IncomingMessage, guid WriterGUID, seq uint64) (SampleInfo, *takeHookReject, bool) {
+func (r *DataReceiver) observePlainFallback(msg dataplane.IncomingMessage, guid WriterGUID, seq uint64) (SampleInfo, *takeHookReject, bool) {
 	var emptyInfo SampleInfo
 	info, err := r.observeData(msg.TopicName, msg.TypeName, guid, seq, msg.Payload, r.receiverNow()())
 	if err != nil {
@@ -2021,7 +2021,7 @@ func (r *DataReceiver) observePlainFallback(msg transports.IncomingMessage, guid
 }
 
 // checkPlainFallbackDeliverable enforces lifespan and deliverability.
-func (r *DataReceiver) checkPlainFallbackDeliverable(msg transports.IncomingMessage, info SampleInfo) *takeHookReject {
+func (r *DataReceiver) checkPlainFallbackDeliverable(msg dataplane.IncomingMessage, info SampleInfo) *takeHookReject {
 	sourceNanos := info.ReceptionTimestamp.UnixNano()
 	if !info.SourceTimestamp.IsZero() {
 		sourceNanos = info.SourceTimestamp.UnixNano()
@@ -2040,7 +2040,7 @@ func (r *DataReceiver) checkPlainFallbackDeliverable(msg transports.IncomingMess
 }
 
 // finishPlainFallbackDelivery records delivery and notifies.
-func (r *DataReceiver) finishPlainFallbackDelivery(msg transports.IncomingMessage, info SampleInfo, guid WriterGUID) {
+func (r *DataReceiver) finishPlainFallbackDelivery(msg dataplane.IncomingMessage, info SampleInfo, guid WriterGUID) {
 	plainState := r.readerStateFor()
 	plainState.mu.Lock()
 	plainState.flipLife5DeliveredTakeLocked(info)
@@ -2071,8 +2071,8 @@ func (r *DataReceiver) trackPlainSequence(guid WriterGUID, seq uint64) error {
 }
 
 // takeValidatedFrame finishes TakeFrom for one validated Weld frame.
-func (r *DataReceiver) takeValidatedFrame(decoded decodedFrame) (transports.IncomingMessage, SampleInfo, error) {
-	var empty transports.IncomingMessage
+func (r *DataReceiver) takeValidatedFrame(decoded decodedFrame) (dataplane.IncomingMessage, SampleInfo, error) {
+	var empty dataplane.IncomingMessage
 	var emptyInfo SampleInfo
 	payloadView, err := validateEnvelopePayload(decoded.envelope, decoded.userLen)
 	if err != nil {
@@ -2106,10 +2106,10 @@ func (r *DataReceiver) takeValidatedFrame(decoded decodedFrame) (transports.Inco
 // reports ctx.Err. When the source also implements ReadFrameWithQoS the
 // inline QoS supplies the provisional topic, type, and hash where present,
 // else the provisional marks hash-unset.
-func (r *DataReceiver) TakeFrom(ctx context.Context, s FrameSource) (transports.IncomingMessage, error) {
+func (r *DataReceiver) TakeFrom(ctx context.Context, s FrameSource) (dataplane.IncomingMessage, error) {
 	msg, _, err := r.takeFromWithInfo(ctx, s)
 	if err != nil {
-		var empty transports.IncomingMessage
+		var empty dataplane.IncomingMessage
 
 		return empty, err
 	}
@@ -2122,8 +2122,8 @@ func (r *DataReceiver) TakeFrom(ctx context.Context, s FrameSource) (transports.
 // It shares TakeFrom decoding and recording exactly so TakeFromSampled
 // pairing is atomic with no separate lookup. Drops note statuses like
 // the framed path.
-func (r *DataReceiver) takeFromWithInfo(ctx context.Context, s FrameSource) (transports.IncomingMessage, SampleInfo, error) {
-	var empty transports.IncomingMessage
+func (r *DataReceiver) takeFromWithInfo(ctx context.Context, s FrameSource) (dataplane.IncomingMessage, SampleInfo, error) {
+	var empty dataplane.IncomingMessage
 	var emptyInfo SampleInfo
 
 	if s == nil {

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // frameWithSeq builds one valid DATA frame for guid at seq.

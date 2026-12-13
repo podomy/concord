@@ -6,7 +6,7 @@ package dds
 import (
 	"sync"
 
-	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // Deadline and liveliness statuses with counters, DDS 1.4 section 2.2.4.

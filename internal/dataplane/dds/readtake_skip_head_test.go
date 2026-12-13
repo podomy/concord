@@ -6,7 +6,7 @@ package dds
 import (
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // TestDrainControlsSkipsNonMatchingHead checks head-of-line blocking removal.
@@ -54,5 +54,5 @@ func TestDrainControlsSkipsNonMatchingHead(t *testing.T) {
 		t.Fatalf("state = %v, want no_writers", got[0].Info.InstanceState)
 	}
 
-	_ = transports.OutgoingMessage{}
+	_ = dataplane.OutgoingMessage{}
 }

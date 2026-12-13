@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // mustTakeStrings publishes and takes one sample per text on one receiver.
@@ -22,7 +22,7 @@ func mustTakeStrings(t *testing.T, recv *DataReceiver, topic, typeName string, t
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
 	for _, text := range texts {
-		mustPublish(t, pub, transports.OutgoingMessage{TopicName: topic, TypeName: typeName, Payload: encodeTestString(t, text)})
+		mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: topic, TypeName: typeName, Payload: encodeTestString(t, text)})
 	}
 
 	for i := range texts {
@@ -448,7 +448,7 @@ func TestLife5ListenerOncePerDelivery(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5n", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5n", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
 
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take: %v", err)
@@ -462,7 +462,7 @@ func TestLife5ListenerOncePerDelivery(t *testing.T) {
 		t.Fatalf("alive calls = %d, want 1 per edge", got)
 	}
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5n", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi2")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5n", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi2")})
 
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("second take: %v", err)
@@ -634,13 +634,13 @@ func TestLife5ImmediateTakeFilteredDrops(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/imm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/imm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
 
 	recv.now = func() time.Time { return base.Add(100 * time.Millisecond) }
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/imm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/imm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrNoSample) {
 		t.Fatalf("filtered take = %v, want ErrNoSample", err)
 	}
@@ -668,13 +668,13 @@ func TestLife5TakeSampledFilteredDrops(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/imms", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/imms", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.TakeSampled(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
 
 	recv.now = func() time.Time { return base.Add(100 * time.Millisecond) }
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/imms", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/imms", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.TakeSampled(sink.lastFrame(t)); !errors.Is(err, ErrNoSample) {
 		t.Fatalf("filtered take sampled = %v, want ErrNoSample", err)
 	}
@@ -699,8 +699,8 @@ func TestLife5TakeFromFilteredDrops(t *testing.T) {
 	guid := testWriterGUID()
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/immf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/immf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/immf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/immf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 
 	payloadOne, err := MarshalRTPSPayload(sink.frameAt(t, 0))
 	if err != nil {
@@ -760,7 +760,7 @@ func TestLife5OwnershipSuppressesBeforeFirstAccess(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, w1, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/ownfirst", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "mine")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/ownfirst", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "mine")})
 
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrNoSample) {
 		t.Fatalf("suppressed take = %v, want ErrNoSample", err)
@@ -836,19 +836,19 @@ func TestLife5WatermarkStaysOnFilteredTake(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/wm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/wm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
 
 	recv.now = func() time.Time { return base.Add(100 * time.Millisecond) }
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/wm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/wm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrNoSample) {
 		t.Fatalf("filtered take = %v, want ErrNoSample", err)
 	}
 
 	recv.now = func() time.Time { return base.Add(time.Second) }
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/wm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "three")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/wm", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "three")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("third take after separation: %v", err)
 	}
@@ -907,12 +907,12 @@ func TestLife5ReliableKeepAllBlocksPerInstance(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5rel1", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5rel1", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5rel1", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5rel1", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrOwnershipRefused) {
 		t.Fatalf("second take = %v, want resource block", err)
 	}
@@ -928,7 +928,7 @@ func autopurgeDisposedHandle(t *testing.T, recv *DataReceiver, topic, payload st
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: topic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, payload)})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: topic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, payload)})
 
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take disposed topic: %v", err)
@@ -1023,7 +1023,7 @@ func TestLife5AutopurgeDropsControls(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/purgectl", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/purgectl", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take data: %v", err)
 	}
@@ -1068,7 +1068,7 @@ func TestLife5AutopurgeNeedsEmptyHistory(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5purge", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5purge", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take data: %v", err)
 	}
@@ -1124,12 +1124,12 @@ func TestLife5ReliableKeepAllBlocks(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5rel", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5rel", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/life5rel", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/life5rel", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrOwnershipRefused) {
 		t.Fatalf("second take = %v, want resource block", err)
 	}
@@ -1146,12 +1146,12 @@ func TestLife5ReliableKeepAllBlocks(t *testing.T) {
 
 	sink2 := &recordingWriter{}
 	pub2 := mustNewPublisher(t, testWriterGUID(), sink2)
-	mustPublish(t, pub2, transports.OutgoingMessage{TopicName: "/life5rel2", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub2, dataplane.OutgoingMessage{TopicName: "/life5rel2", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv2.Take(sink2.lastFrame(t)); err != nil {
 		t.Fatalf("first take2: %v", err)
 	}
 
-	mustPublish(t, pub2, transports.OutgoingMessage{TopicName: "/life5rel2", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub2, dataplane.OutgoingMessage{TopicName: "/life5rel2", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv2.Take(sink2.lastFrame(t)); err != nil {
 		t.Fatalf("second take2 best-effort: %v", err)
 	}
@@ -1261,11 +1261,11 @@ func TestLife5ReliableBlocksHistoryFull(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/blk", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/blk", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/blk", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/blk", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrOwnershipRefused) {
 		t.Fatalf("reliable full = %v, want ErrOwnershipRefused block", err)
 	}
@@ -1289,11 +1289,11 @@ func TestLife5HistoryDepthBoundsCollect(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/depth", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/depth", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("first take: %v", err)
 	}
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/depth", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/depth", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("second take: %v", err)
 	}

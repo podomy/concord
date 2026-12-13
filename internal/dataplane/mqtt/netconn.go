@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Real MQTT v5 broker connection over TCP with TLS and reconnect.
@@ -538,7 +538,7 @@ func (c *netConn) Publish(ctx context.Context, topic string, qos byte, retained 
 	}
 
 	if c.snapshotClosed() {
-		return fmt.Errorf("mqtt: publish after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if qos > maxQoS {
@@ -662,7 +662,7 @@ func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained b
 	defer c.mu.Unlock()
 
 	if c.closed {
-		return nil, nil, fmt.Errorf("mqtt: publish after close: %w", transports.ErrBackendClosed)
+		return nil, nil, fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if len(c.inflight) >= maxInflight {
@@ -721,7 +721,7 @@ func (c *netConn) writePacketLocked(packet []byte, op string) error {
 
 	if err := c.writeBounded(packet); err != nil {
 		if c.snapshotClosed() {
-			return fmt.Errorf("mqtt: %s after close: %w", op, transports.ErrBackendClosed)
+			return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
 		}
 
 		// One retry on the same socket: the write holds writeMu, so no
@@ -768,7 +768,7 @@ func (c *netConn) Subscribe(ctx context.Context, filter string, qos byte) error 
 	}
 
 	if c.snapshotClosed() {
-		return fmt.Errorf("mqtt: subscribe after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: subscribe after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if qos > maxQoS {
@@ -801,7 +801,7 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 	if c.closed {
 		c.mu.Unlock()
 
-		return fmt.Errorf("mqtt: subscribe after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: subscribe after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if _, ok := c.waiters[id]; ok {
@@ -851,7 +851,7 @@ func (c *netConn) Unsubscribe(ctx context.Context, filter string) error {
 	}
 
 	if c.snapshotClosed() {
-		return fmt.Errorf("mqtt: unsubscribe after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: unsubscribe after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	c.mu.Lock()
@@ -876,7 +876,7 @@ func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 	if c.closed {
 		c.mu.Unlock()
 
-		return fmt.Errorf("mqtt: unsubscribe after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: unsubscribe after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if _, ok := c.waiters[id]; ok {
@@ -943,7 +943,7 @@ func (c *netConn) Receive(ctx context.Context) (ConnMessage, error) {
 		}
 
 		if c.closed {
-			return ConnMessage{}, fmt.Errorf("mqtt: receive after close: %w", transports.ErrBackendClosed)
+			return ConnMessage{}, fmt.Errorf("mqtt: receive after close: %w", dataplane.ErrBackendClosed)
 		}
 
 		if c.readErr != nil {
@@ -972,7 +972,7 @@ func (c *netConn) Close() error {
 	}
 
 	c.closed = true
-	c.failWaitersLocked(fmt.Errorf("mqtt: close: %w", transports.ErrBackendClosed))
+	c.failWaitersLocked(fmt.Errorf("mqtt: close: %w", dataplane.ErrBackendClosed))
 	c.mu.Unlock()
 
 	c.stop()

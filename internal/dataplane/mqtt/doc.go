@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-// Package mqtt implements an MQTT backend for transports.Backend.
+// Package mqtt implements an MQTT backend for dataplane.Backend.
 //
 // The package hides the real broker behind the small Conn interface. The
 // default in-memory channel implementation carries traffic without a broker

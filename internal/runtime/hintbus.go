@@ -11,7 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/podomy/concord/bus"
+	"github.com/podomy/concord/internal/dataplane/bus"
 	"github.com/podomy/concord/internal/hints"
 	"github.com/podomy/concord/internal/journal"
 	"github.com/podomy/concord/internal/journalview"

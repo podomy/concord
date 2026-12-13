@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/dataplane/core"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 

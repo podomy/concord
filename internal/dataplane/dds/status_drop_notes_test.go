@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // TestTakeDropNotesRequestedDeadline checks deadline drops update status.
@@ -25,7 +25,7 @@ func TestTakeDropNotesRequestedDeadline(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/d", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "late")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/d", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "late")})
 
 	recv.now = func() time.Time { return t0.Add(2 * time.Second) }
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrDeadlineMissed) {
@@ -53,7 +53,7 @@ func TestTakeDropNotesLivelinessLost(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/e", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "ancient")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/e", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "ancient")})
 
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrLivelinessExpired) {
 		t.Fatalf("take = %v, want ErrLivelinessExpired", err)
@@ -85,7 +85,7 @@ func TestCheckRequestedDeadlineAttributesTopicInstance(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/h", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/h", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
 
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take: %v", err)
@@ -115,7 +115,7 @@ func TestTakeSuccessNotesWriterAlive(t *testing.T) {
 	sink := &recordingWriter{}
 	guid := testWriterGUID()
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/alive", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/alive", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
 
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take: %v", err)

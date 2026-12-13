@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
 )
@@ -26,12 +26,12 @@ import (
 func clearBackendEnv(t *testing.T) {
 	t.Helper()
 
-	old, had := os.LookupEnv(transports.DomainEnvVar)
+	old, had := os.LookupEnv(dataplane.DomainEnvVar)
 	if had {
-		t.Setenv(transports.DomainEnvVar, old)
+		t.Setenv(dataplane.DomainEnvVar, old)
 	}
 
-	err := os.Unsetenv(transports.DomainEnvVar)
+	err := os.Unsetenv(dataplane.DomainEnvVar)
 	if err != nil {
 		t.Fatalf("unset env: %v", err)
 	}
@@ -108,11 +108,11 @@ func (p *countingPeer) Close() error {
 	return nil
 }
 
-// TestBackendImplementsContract checks Backend satisfies transports.Backend.
+// TestBackendImplementsContract checks Backend satisfies dataplane.Backend.
 func TestBackendImplementsContract(t *testing.T) {
 	t.Parallel()
 
-	var _ transports.Backend = (*Backend)(nil)
+	var _ dataplane.Backend = (*Backend)(nil)
 }
 
 // TestNewBackendRejectsBadConfig checks validation follows the shared config rules.
@@ -122,7 +122,7 @@ func TestNewBackendRejectsBadConfig(t *testing.T) {
 	cases := []PeerConfig{
 		{DomainID: 999, PeerAddress: "127.0.0.1"},
 		{DomainID: 0, PeerAddress: "   "},
-		{DomainID: 0, PeerAddress: "127.0.0.1", Range: transports.DiscoveryRange(99)},
+		{DomainID: 0, PeerAddress: "127.0.0.1", Range: dataplane.DiscoveryRange(99)},
 	}
 
 	for _, cfg := range cases {
@@ -145,7 +145,7 @@ func TestNewBackendNormalizes(t *testing.T) {
 	backend, err := NewBackend(PeerConfig{
 		DomainID:    0,
 		PeerAddress: "  127.0.0.1  ",
-		Range:       transports.DiscoveryRangeNotSet,
+		Range:       dataplane.DiscoveryRangeNotSet,
 	})
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
@@ -156,7 +156,7 @@ func TestNewBackendNormalizes(t *testing.T) {
 		t.Fatalf("peer = %q, want 127.0.0.1", cfg.PeerAddress)
 	}
 
-	if cfg.Range != transports.DiscoveryRangeSystemDefault {
+	if cfg.Range != dataplane.DiscoveryRangeSystemDefault {
 		t.Fatalf("range = %v, want system_default", cfg.Range)
 	}
 
@@ -180,7 +180,7 @@ func TestNewBackendNormalizes(t *testing.T) {
 
 // TestNewBackendResolvesDomain checks DomainConfig resolution through env.
 func TestNewBackendResolvesDomain(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "42")
+	t.Setenv(dataplane.DomainEnvVar, "42")
 
 	backend, err := NewBackend(PeerConfig{DomainID: 7, PeerAddress: "127.0.0.1"})
 	if err != nil {
@@ -217,24 +217,24 @@ func TestBackendRequiresJoin(t *testing.T) {
 		}
 	}()
 
-	err = backend.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
+	err = backend.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if !errors.Is(
 		err,
-		transports.ErrNotJoined,
+		dataplane.ErrNotJoined,
 	) {
 		t.Fatalf("publish before join = %v, want ErrNotJoined", err)
 	}
 
 	_, err = backend.TakeBytes(context.Background())
-	if !errors.Is(err, transports.ErrNotJoined) {
+	if !errors.Is(err, dataplane.ErrNotJoined) {
 		t.Fatalf("take before join = %v, want ErrNotJoined", err)
 	}
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "p", Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "p", Alive: true},
 	)
-	if !errors.Is(err, transports.ErrNotJoined) {
+	if !errors.Is(err, dataplane.ErrNotJoined) {
 		t.Fatalf("report before join = %v, want ErrNotJoined", err)
 	}
 }
@@ -258,7 +258,7 @@ func TestBackendJoinCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err = backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "p"})
+	err = backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("join canceled = %v, want context.Canceled", err)
 	}
@@ -283,17 +283,17 @@ func TestBackendDataPathNotWired(t *testing.T) {
 		return &countingPeer{}, nil
 	}
 
-	err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
-	err = backend.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
+	err = backend.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if !errors.Is(err, ErrDataPathNotWired) {
 		t.Fatalf("publish = %v, want ErrDataPathNotWired", err)
 	}
 
-	if errors.Is(err, transports.ErrNotJoined) {
+	if errors.Is(err, dataplane.ErrNotJoined) {
 		t.Fatalf("publish = %v, must not be ErrNotJoined after join", err)
 	}
 
@@ -335,7 +335,7 @@ func TestBackendCloseIdempotent(t *testing.T) {
 func TestBackendPostCloseErrors(t *testing.T) {
 	backend := newTestBackend(t, DefaultPeerConfig())
 
-	err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -350,26 +350,26 @@ func TestBackendPostCloseErrors(t *testing.T) {
 		t.Fatalf("second close: %v", err)
 	}
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("join after close = %v, want ErrBackendClosed", err)
 	}
 
-	err = backend.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = backend.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("publish after close = %v, want ErrBackendClosed", err)
 	}
 
 	_, err = backend.TakeBytes(context.Background())
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("take after close = %v, want ErrBackendClosed", err)
 	}
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "p", Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "p", Alive: true},
 	)
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("report after close = %v, want ErrBackendClosed", err)
 	}
 }
@@ -385,14 +385,14 @@ func TestBackendReportGenerationMatrix(t *testing.T) {
 		}
 	}()
 
-	err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true},
 	)
 	if err != nil {
 		t.Fatalf("gen 7 live: %v", err)
@@ -400,7 +400,7 @@ func TestBackendReportGenerationMatrix(t *testing.T) {
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true},
 	)
 	if err != nil {
 		t.Fatalf("repeat same gen same alive is not idempotent: %v", err)
@@ -408,23 +408,23 @@ func TestBackendReportGenerationMatrix(t *testing.T) {
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: false},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: false},
 	)
-	if !errors.Is(err, transports.ErrStaleGeneration) {
+	if !errors.Is(err, dataplane.ErrStaleGeneration) {
 		t.Fatalf("same gen different alive = %v, want ErrStaleGeneration", err)
 	}
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 6, Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 6, Alive: true},
 	)
-	if !errors.Is(err, transports.ErrStaleGeneration) {
+	if !errors.Is(err, dataplane.ErrStaleGeneration) {
 		t.Fatalf("backward gen = %v, want ErrStaleGeneration", err)
 	}
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false},
 	)
 	if err != nil {
 		t.Fatalf("gen 8 dispose: %v", err)
@@ -432,7 +432,7 @@ func TestBackendReportGenerationMatrix(t *testing.T) {
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false},
 	)
 	if err != nil {
 		t.Fatalf("repeat dispose is not idempotent: %v", err)
@@ -440,7 +440,7 @@ func TestBackendReportGenerationMatrix(t *testing.T) {
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "other", Generation: 1, Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "other", Generation: 1, Alive: true},
 	)
 	if err != nil {
 		t.Fatalf("other participant gen 1: %v", err)
@@ -466,14 +466,14 @@ func TestBackendLeaseClock(t *testing.T) {
 		}
 	}()
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
 	err = backend.ReportLiveliness(
 		context.Background(),
-		transports.LivelinessReport{ParticipantName: "talker", Generation: 1, Alive: true},
+		dataplane.LivelinessReport{ParticipantName: "talker", Generation: 1, Alive: true},
 	)
 	if err != nil {
 		t.Fatalf("report: %v", err)
@@ -512,7 +512,7 @@ func TestBackendDialError(t *testing.T) {
 		return nil, errors.New("dds: dial boom")
 	}
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err == nil {
 		t.Fatalf("join with failing dial succeeded, want error")
 	}
@@ -548,7 +548,7 @@ func TestBackendJoinDialsPeer(t *testing.T) {
 		return peer, nil
 	}
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -596,7 +596,7 @@ func TestBackendAnnouncementLoopsTick(t *testing.T) {
 		}
 	}()
 
-	err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestBackendAnnouncementLoopsTick(t *testing.T) {
 func TestBackendCloseStopsLoops(t *testing.T) {
 	backend := newTestBackend(t, DefaultPeerConfig())
 
-	err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -662,7 +662,7 @@ func TestBackendContextCancelStopsJoin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("join canceled = %v, want context.Canceled", err)
 	}
@@ -691,8 +691,8 @@ func TestBackendConcurrentJoinCloseRace(t *testing.T) {
 
 	for range 8 {
 		wg.Go(func() {
-			err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
-			if err != nil && !errors.Is(err, transports.ErrBackendClosed) {
+			err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
+			if err != nil && !errors.Is(err, dataplane.ErrBackendClosed) {
 				t.Errorf("join: %v", err)
 			}
 		})
@@ -716,8 +716,8 @@ func TestBackendConcurrentJoinCloseRace(t *testing.T) {
 		t.Fatalf("closed is false after concurrent join and close")
 	}
 
-	err = backend.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = backend.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("publish after concurrent close = %v, want ErrBackendClosed", err)
 	}
 }
@@ -743,7 +743,7 @@ func checkAllowedErr(t *testing.T, err error, op string, allowed ...error) {
 func TestBackendConcurrentUse(t *testing.T) {
 	backend := newTestBackend(t, DefaultPeerConfig())
 
-	err := backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -752,17 +752,17 @@ func TestBackendConcurrentUse(t *testing.T) {
 
 	for range 8 {
 		wg.Go(func() {
-			err := backend.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
-			checkAllowedErr(t, err, "publish", transports.ErrBackendClosed, ErrDataPathNotWired, ErrNoRoute)
+			err := backend.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
+			checkAllowedErr(t, err, "publish", dataplane.ErrBackendClosed, ErrDataPathNotWired, ErrNoRoute)
 
 			_, err = backend.TakeBytes(context.Background())
-			checkAllowedErr(t, err, "take", transports.ErrBackendClosed, ErrDataPathNotWired)
+			checkAllowedErr(t, err, "take", dataplane.ErrBackendClosed, ErrDataPathNotWired)
 
 			err = backend.ReportLiveliness(
 				context.Background(),
-				transports.LivelinessReport{ParticipantName: "p", Generation: 1, Alive: true},
+				dataplane.LivelinessReport{ParticipantName: "p", Generation: 1, Alive: true},
 			)
-			checkAllowedErr(t, err, "report", transports.ErrBackendClosed, transports.ErrStaleGeneration)
+			checkAllowedErr(t, err, "report", dataplane.ErrBackendClosed, dataplane.ErrStaleGeneration)
 		})
 	}
 
@@ -815,7 +815,7 @@ func newLiveBackend(t *testing.T, domain uint32, name string) *Backend {
 	backend, err := NewBackend(PeerConfig{
 		DomainID:    domain,
 		PeerAddress: DefaultPeerAddress,
-		Range:       transports.DiscoveryRangeSystemDefault,
+		Range:       dataplane.DiscoveryRangeSystemDefault,
 	})
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
@@ -824,7 +824,7 @@ func newLiveBackend(t *testing.T, domain uint32, name string) *Backend {
 	backend.spdpInterval = 10 * time.Millisecond
 	backend.sedpInterval = 10 * time.Millisecond
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: name})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: name})
 	if err != nil {
 		cerr := backend.Close()
 		if cerr != nil {
@@ -865,7 +865,7 @@ func TestBackendLivePairStringRoundTrip(t *testing.T) {
 
 	payload := []byte("hello")
 
-	err := first.PublishBytes(context.Background(), transports.OutgoingMessage{
+	err := first.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   payload,
@@ -911,7 +911,7 @@ func TestBackendPublishRouteUnknown(t *testing.T) {
 		}
 	}()
 
-	err := backend.PublishBytes(context.Background(), transports.OutgoingMessage{
+	err := backend.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   []byte("hello"),
@@ -969,7 +969,7 @@ func TestBackendPublishCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := backend.PublishBytes(ctx, transports.OutgoingMessage{
+	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   []byte("hello"),
@@ -1023,7 +1023,7 @@ func TestBackendUnicastOnlyDiscovery(t *testing.T) {
 
 	waitForRoutes(t, first, second)
 
-	err = first.PublishBytes(context.Background(), transports.OutgoingMessage{
+	err = first.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   []byte("hello"),
@@ -2032,7 +2032,7 @@ func TestBackendPublishPlainSkipsPauseWithMatchingReader(t *testing.T) {
 
 	payload := encodeTestString(t, "hello fast")
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: topic,
 		TypeName:  "std_msgs__msg__String",
 		TypeHash:  StringTypeHash,
@@ -2102,7 +2102,7 @@ func TestBackendPublishPlainFirstPublishPausesForPeerSettle(t *testing.T) {
 
 	payload := encodeTestString(t, "hello first")
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: topic,
 		TypeName:  "std_msgs__msg__String",
 		TypeHash:  StringTypeHash,
@@ -2148,7 +2148,7 @@ func TestBackendPublishPlainNoMatchFailsLoudly(t *testing.T) {
 
 	payload := encodeTestString(t, "hello nowhere")
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: topic,
 		TypeName:  "std_msgs__msg__String",
 		TypeHash:  StringTypeHash,

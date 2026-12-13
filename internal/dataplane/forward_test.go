@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-package transports_test
+package dataplane_test
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
@@ -22,7 +22,7 @@ func newJoinedMQTT(t *testing.T) *mqtt.Backend {
 		t.Fatalf("new mqtt backend: %v", err)
 	}
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "fwd", DomainID: 0})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "fwd", DomainID: 0})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -50,18 +50,18 @@ func TestForwardOncePreservesLeg(t *testing.T) {
 		}
 	}()
 
-	err := src.PublishBytes(context.Background(), transports.OutgoingMessage{
+	err := src.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 		TopicName: "/svc",
 		TypeName:  "my_pkg__srv__Trigger",
 		Payload:   []byte{0x07},
 		TypeHash:  "RIHS01_leg",
-		Leg:       transports.LegRequest,
+		Leg:       dataplane.LegRequest,
 	})
 	if err != nil {
 		t.Fatalf("publish to src: %v", err)
 	}
 
-	_, err = transports.ForwardOnce(context.Background(), src, dst)
+	_, err = dataplane.ForwardOnce(context.Background(), src, dst)
 	if err != nil {
 		t.Fatalf("forward once: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestForwardOncePreservesLeg(t *testing.T) {
 		t.Fatalf("take from dst: %v", err)
 	}
 
-	if delivered.TopicName != "/svc" || delivered.Leg != transports.LegRequest {
+	if delivered.TopicName != "/svc" || delivered.Leg != dataplane.LegRequest {
 		t.Fatalf("dst = %+v, want /svc request leg", delivered)
 	}
 
@@ -102,7 +102,7 @@ func TestForwardOnceDeliversDDSIncomingToMQTT(t *testing.T) {
 
 	payload := []byte{0, 1, 2, 3}
 
-	err := src.PublishBytes(context.Background(), transports.OutgoingMessage{
+	err := src.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   payload,
@@ -111,7 +111,7 @@ func TestForwardOnceDeliversDDSIncomingToMQTT(t *testing.T) {
 		t.Fatalf("publish to src: %v", err)
 	}
 
-	got, err := transports.ForwardOnce(context.Background(), src, dst)
+	got, err := dataplane.ForwardOnce(context.Background(), src, dst)
 	if err != nil {
 		t.Fatalf("forward once: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestForwardOnceContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := transports.ForwardOnce(ctx, src, dst)
+	_, err := dataplane.ForwardOnce(ctx, src, dst)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("forward canceled = %v, want context.Canceled", err)
 	}
@@ -179,7 +179,7 @@ func TestForwardOnceNilBackend(t *testing.T) {
 		}
 	}()
 
-	_, err := transports.ForwardOnce(context.Background(), nil, dst)
+	_, err := dataplane.ForwardOnce(context.Background(), nil, dst)
 	if err == nil {
 		t.Fatalf("nil source succeeded, want error")
 	}
@@ -192,7 +192,7 @@ func TestForwardOnceNilBackend(t *testing.T) {
 		}
 	}()
 
-	_, err = transports.ForwardOnce(context.Background(), src, nil)
+	_, err = dataplane.ForwardOnce(context.Background(), src, nil)
 	if err == nil {
 		t.Fatalf("nil destination succeeded, want error")
 	}
@@ -203,7 +203,7 @@ func publishLoopSamples(t *testing.T, src *mqtt.Backend, total int) {
 	t.Helper()
 
 	for i := range total {
-		err := src.PublishBytes(context.Background(), transports.OutgoingMessage{
+		err := src.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 			TopicName: "/loop",
 			TypeName:  "t",
 			Payload:   []byte{byte(i)},
@@ -271,7 +271,7 @@ func TestForwardLoopRelaysUntilCancel(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		done <- transports.ForwardLoop(ctx, src, dst)
+		done <- dataplane.ForwardLoop(ctx, src, dst)
 	}()
 
 	const total = 3

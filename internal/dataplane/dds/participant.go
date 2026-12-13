@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // Manual-by-participant liveliness with assert paths, DDS 1.4 section 2.2.3.8.

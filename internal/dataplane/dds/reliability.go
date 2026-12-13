@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 
@@ -2517,7 +2517,7 @@ func (b *Backend) repairFromAck(
 	}
 
 	if closed {
-		return fmt.Errorf("dds: repair after close base %d: %w", base, transports.ErrBackendClosed)
+		return fmt.Errorf("dds: repair after close base %d: %w", base, dataplane.ErrBackendClosed)
 	}
 
 	if q == nil {
@@ -2559,7 +2559,7 @@ func (b *Backend) queueFragRepair(writer rtps.EntityID, seq uint64, fragNums []u
 	}
 
 	if closed {
-		return fmt.Errorf("dds: frag repair after close seq %d: %w", seq, transports.ErrBackendClosed)
+		return fmt.Errorf("dds: frag repair after close seq %d: %w", seq, dataplane.ErrBackendClosed)
 	}
 
 	if q == nil {
@@ -2601,7 +2601,7 @@ func (b *Backend) queueUserAck(remote WriterGUID, reader rtps.EntityID, base uin
 	b.mu.RUnlock()
 
 	if closed {
-		return fmt.Errorf("dds: user ack after close base %d: %w", base, transports.ErrBackendClosed)
+		return fmt.Errorf("dds: user ack after close base %d: %w", base, dataplane.ErrBackendClosed)
 	}
 
 	if q == nil {
@@ -2830,7 +2830,7 @@ func (b *Backend) sendSelectiveHeartbeatAck(remote WriterGUID, beat rtps.Heartbe
 
 	err := b.queueUserAck(remote, b.readerEntityForWriter(remote), base, numBits, bitmap)
 	if err != nil {
-		if errors.Is(err, transports.ErrBackendClosed) {
+		if errors.Is(err, dataplane.ErrBackendClosed) {
 			return
 		}
 
@@ -2902,7 +2902,7 @@ func (b *Backend) sendPromptNack(
 
 	err := b.queueUserAck(remote, b.readerEntityForWriter(remote), base, 0, nil)
 	if err != nil {
-		if errors.Is(err, ErrDataPathNotWired) || errors.Is(err, transports.ErrBackendClosed) || errors.Is(err, ErrNoRoute) {
+		if errors.Is(err, ErrDataPathNotWired) || errors.Is(err, dataplane.ErrBackendClosed) || errors.Is(err, ErrNoRoute) {
 			return
 		}
 		if errors.Is(err, ErrRepairBackpressure) {

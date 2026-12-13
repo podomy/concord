@@ -12,8 +12,8 @@ import (
 	"hash/fnv"
 	"strings"
 
-	transports "github.com/podomy/concord/internal/dataplane"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Service wire mapping for DDS request plus reply topics.
@@ -676,8 +676,8 @@ func (idx *SEDPIndex) findLocalServiceWriter(ddsTopic, ddsType, idlName, typeHas
 // name is the IDL request or response form for plain sample selection.
 // The wire topic and type ride on the declared writer GUID, not on this
 // view.
-func outgoingForService(service, idlName string, payload []byte) transports.OutgoingMessage {
-	return transports.OutgoingMessage{TopicName: service, TypeName: idlName, Payload: payload}
+func outgoingForService(service, idlName string, payload []byte) dataplane.OutgoingMessage {
+	return dataplane.OutgoingMessage{TopicName: service, TypeName: idlName, Payload: payload}
 }
 
 // DeclareServiceWriter pre-declares a local service writer without sending DATA.
@@ -703,10 +703,10 @@ func (b *Backend) DeclareServiceWriter(ctx context.Context, service, idlBase str
 	sedpIdx := b.sedp
 	b.mu.RUnlock()
 	if closed {
-		return fmt.Errorf("dds: declare service writer after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("dds: declare service writer after close: %w", dataplane.ErrBackendClosed)
 	}
 	if !joined {
-		return fmt.Errorf("dds: declare service writer before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("dds: declare service writer before join: %w", dataplane.ErrNotJoined)
 	}
 	if sedpIdx == nil {
 		return fmt.Errorf("dds: declare service writer data path not wired yet: %w", ErrDataPathNotWired)
@@ -778,10 +778,10 @@ func (b *Backend) SubscribeService(ctx context.Context, service, idlBase string,
 	sedpIdx := b.sedp
 	b.mu.RUnlock()
 	if closed {
-		return fmt.Errorf("dds: subscribe service after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("dds: subscribe service after close: %w", dataplane.ErrBackendClosed)
 	}
 	if !joined {
-		return fmt.Errorf("dds: subscribe service before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("dds: subscribe service before join: %w", dataplane.ErrNotJoined)
 	}
 	if sedpIdx == nil {
 		return fmt.Errorf("dds: subscribe service data path not wired yet: %w", ErrDataPathNotWired)
@@ -860,26 +860,26 @@ func resolveServicePublishEndpoint(snap publishSnapshot, service, ddsTopic, ddsT
 // routes, announces once, and aligns the shared publisher. The caller must
 // hold b.publishMu for write and must unlock on return. Route misses map to
 // routeError so callers retry with backoff.
-func servicePreparePublishLocked(ctx context.Context, b *Backend, snap publishSnapshot, service, ddsTopic, ddsType string, isRequest bool, typeHash string, payload []byte) (SEDPEndpoint, WriterGUID, transports.OutgoingMessage, error) {
+func servicePreparePublishLocked(ctx context.Context, b *Backend, snap publishSnapshot, service, ddsTopic, ddsType string, isRequest bool, typeHash string, payload []byte) (SEDPEndpoint, WriterGUID, dataplane.OutgoingMessage, error) {
 	ep, idlName, err := resolveServicePublishEndpoint(snap, service, ddsTopic, ddsType, isRequest, typeHash)
 	if err != nil {
-		return SEDPEndpoint{}, WriterGUID{}, transports.OutgoingMessage{}, err
+		return SEDPEndpoint{}, WriterGUID{}, dataplane.OutgoingMessage{}, err
 	}
 	if !isPlainCDRSample(payload, idlName) {
-		return SEDPEndpoint{}, WriterGUID{}, transports.OutgoingMessage{}, fmt.Errorf("dds: publish service payload not plain for %q: %w", idlName, ErrServiceInvalidPacket)
+		return SEDPEndpoint{}, WriterGUID{}, dataplane.OutgoingMessage{}, fmt.Errorf("dds: publish service payload not plain for %q: %w", idlName, ErrServiceInvalidPacket)
 	}
 	ports := b.snapshotRoutes()
 	if len(ports) == 0 {
-		return SEDPEndpoint{}, WriterGUID{}, transports.OutgoingMessage{}, routeError(service, snap.domain, ErrNoRoute)
+		return SEDPEndpoint{}, WriterGUID{}, dataplane.OutgoingMessage{}, routeError(service, snap.domain, ErrNoRoute)
 	}
 	writer := b.writerForPublish(snap, ep)
 	if ep.ID != (SEDPGUID{}) {
 		err = b.announceWriterOnce(ctx, ep)
 		if err != nil {
 			if errors.Is(err, ErrNoRoute) {
-				return SEDPEndpoint{}, WriterGUID{}, transports.OutgoingMessage{}, routeError(service, snap.domain, err)
+				return SEDPEndpoint{}, WriterGUID{}, dataplane.OutgoingMessage{}, routeError(service, snap.domain, err)
 			}
-			return SEDPEndpoint{}, WriterGUID{}, transports.OutgoingMessage{}, err
+			return SEDPEndpoint{}, WriterGUID{}, dataplane.OutgoingMessage{}, err
 		}
 		b.alignPublisherGUID(snap.publisher, writer)
 	}
@@ -892,7 +892,7 @@ func servicePreparePublishLocked(ctx context.Context, b *Backend, snap publishSn
 // It runs without publishMu across waits, then re-locks to re-snapshot
 // routes and re-align before sending so concurrent publishes cannot flap
 // the shared GUID while waits never block them.
-func publishServiceAfterWait(ctx context.Context, b *Backend, snap publishSnapshot, service string, ep SEDPEndpoint, writer WriterGUID, msg transports.OutgoingMessage) error {
+func publishServiceAfterWait(ctx context.Context, b *Backend, snap publishSnapshot, service string, ep SEDPEndpoint, writer WriterGUID, msg dataplane.OutgoingMessage) error {
 	b.waitForMatchingReader(ctx, ep)
 	err := b.pauseForPeerProcessing(ctx)
 	if err != nil {
