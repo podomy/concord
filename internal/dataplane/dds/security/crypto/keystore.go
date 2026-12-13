@@ -178,10 +178,18 @@ func (s *KeyStore) Store(record MasterRecord) error {
 	}
 
 	key := keyIndex(record.Sender, record.KeyID, record.Revision)
-	if old, ok := s.masters[key]; ok && old.Session > cloned.Session {
-		cloned.Session = old.Session
-		cloned.NextSuffix = 0
-		cloned.Blocks = 0
+	if old, ok := s.masters[key]; ok {
+		if old.Session > cloned.Session {
+			cloned.Session = old.Session
+			cloned.NextSuffix = 0
+			cloned.Blocks = 0
+		} else if old.Session == cloned.Session {
+			// Equal sessions share one nonce space: carry the high-water
+			// suffix and block counts forward so a re-store never rewinds
+			// to a suffix already handed out by AllocateSuffix.
+			cloned.NextSuffix = max(old.NextSuffix, cloned.NextSuffix)
+			cloned.Blocks = max(old.Blocks, cloned.Blocks)
+		}
 	}
 	s.masters[key] = &cloned
 

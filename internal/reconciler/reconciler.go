@@ -207,16 +207,29 @@ func RunLoop(
 	}
 }
 
-// stopAllProcesses SIGTERMs every live entry on shutdown. The armed
-// SIGKILL timers escalate stragglers even as teardown proceeds, so no
-// child survives the daemon by ignoring SIGTERM. Already exited entries
-// are left alone.
+// stopAllProcesses SIGTERMs every live entry on shutdown. SIGKILL
+// escalation is capped to the drain bound so it can fire before the
+// daemon exits: the steady-state stopTimeout (60s default) would
+// otherwise outlive drainExitEvents and never escalate. Already exited
+// entries are left alone.
 func stopAllProcesses(logger *logs.Logger, running map[uuid.UUID]*WorkloadEntry) {
 	for _, entry := range running {
 		if entry == nil || entry.ExitStatus != nil {
 			continue
 		}
-		stopWorkloadProcess(logger, entry.Spec, running)
+		if entry.Stopping {
+			continue
+		}
+		entry.Stopping = true
+		if entry.done == nil {
+			entry.done = make(chan struct{})
+		}
+		logger.Debug("stopping process", logs.String("id", entry.Spec.ID.String()))
+		if err := entry.Signal(syscall.SIGTERM); err != nil {
+			logger.Error("SIGTERM failed", logs.String("id", entry.Spec.ID.String()), logs.Error(err))
+		}
+		timeout := min(stopTimeout(entry.Spec), shutdownDrainBound)
+		armSigkill(logger, entry.Spec.ID, entry.Handle, entry.done, timeout)
 	}
 }
 
@@ -668,11 +681,6 @@ func evaluateRestart(entry *WorkloadEntry, spec workload.Spec, running map[uuid.
 	return true
 }
 
-// logDeviceSummary records the device rules about to be programmed: how
-// many, and whether null is allowed. The eBPF program's content lives
-// and dies inside one Start call, unobservable from outside, so this
-// line pins our exact input in every run's logs: same input through the
-// deterministic compiler means the same program.
 // registryAddr returns the embedded registry address for file pulls.
 // Loopback only: artifacts never cross the network except through the
 // registry's own peer sync.
@@ -688,13 +696,7 @@ var stageFetch = func(ctx context.Context, digest, dest string) error {
 	return artifacts.PullTo(ctx, digest, dest)
 }
 
-// startProcess stages the spec files, resolves the binary, and starts it
-// on the host. Files stage before the process exists: the process can
-// never observe a half-written set, and a missing blob (sync has not
-// arrived) fails the start so the next tick retries. A required blob
-// that never arrives blocks this workload forever by design; it must
-// not start without its files. See docs/files.
-// stageWorkloadBinary stages file artifacts and returns the binary path.
+// stageWorkloadBinary stages the file tree and returns the binary path.
 // An empty Files list means no binary to run, so it fails closed without
 // touching the fetcher. Stage failures nudge a blob fetch and report
 // not-ok so the tick retries instead of launching a half-staged tree.
@@ -720,7 +722,7 @@ func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher pr
 	logger.Info("start workload process", logs.String("workload_id", spec.ID.String()), logs.Strings("args", cfg.Args), logs.Int("mem_mb", int(spec.Resources.MemoryMB)))
 	handle, err := launcher.Start(ctx, cfg)
 	if err != nil {
-		logger.Error("start process", logs.Error(err))
+		logger.Error("start process", logs.Error(err), logs.String("workload_id", spec.ID.String()))
 		return
 	}
 
@@ -740,6 +742,12 @@ func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher pr
 	recordInstanceEvent(ctx, logger, j, views, spec, nodeID, workload.StateRunning, handle.PID())
 }
 
+// startProcess stages the spec files, resolves the binary, and starts it
+// on the host. Files stage before the process exists: the process can
+// never observe a half-written set, and a missing blob (sync has not
+// arrived) fails the start so the next tick retries. A required blob
+// that never arrives blocks this workload forever by design; it must
+// not start without its files.
 func startProcess(
 	ctx context.Context,
 	logger *logs.Logger,

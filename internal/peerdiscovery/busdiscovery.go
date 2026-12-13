@@ -346,9 +346,10 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 	if err != nil {
 		return
 	}
-	// Undialable announcements never enter the table: no loopback,
-	// link-local, multicast, overlay, zero-port, or self endpoints,
-	// so a hostile bus cannot plant join targets.
+	// Undialable announcements never enter the table: no link-local,
+	// unspecified, multicast, overlay, zero-port, or self endpoints, so
+	// a hostile bus cannot plant join targets. Loopback stays allowed
+	// for a remote node ID so two nodes may share one host.
 	if !dialableAnnounced(addr, bd.selfAddr) {
 		return
 	}

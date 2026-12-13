@@ -81,6 +81,8 @@ func runFastTick(ctx context.Context, logger *logs.Logger, sampler *node.Sampler
 	}
 }
 
+// runHealthChecks probes targets in parallel then applies restart and
+// signal decisions in map order, preserving sequential semantics.
 func runHealthChecks(ctx context.Context, logger *logs.Logger, running map[uuid.UUID]*WorkloadEntry, j journal.Journal, views []journalview.View, nodeID uuid.UUID) {
 	targets := collectProbeTargets(running)
 	if len(targets) == 0 {

@@ -856,8 +856,7 @@ func joinCollected(logger *logs.Logger, peerService *peerdiscovery.MemberService
 // discoverAndJoin performs one discovery round: mDNS LAN candidates plus
 // configured anchors ordered nearest-first plus dataplane announcements,
 // filtered, and Join. Anchors reload from config every round; position
-// arrives over IPC instead, so the file is never polled for it. See
-// docs/trail.
+// arrives over IPC instead, so the file is never polled for it.
 func discoverAndJoin(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -930,10 +929,10 @@ func logMemberlist(
 
 // dedupeAddrs drops duplicate candidates from merged sources: mDNS and
 // anchors overlap on LAN, and redialing the same address every round
-// wastes the Join.
+// wastes the Join. It allocates a new slice and never mutates the input.
 func dedupeAddrs(addrs []netip.AddrPort) []netip.AddrPort {
 	seen := make(map[netip.AddrPort]struct{}, len(addrs))
-	out := addrs[:0]
+	out := make([]netip.AddrPort, 0, len(addrs))
 	for _, addr := range addrs {
 		if _, ok := seen[addr]; ok {
 			continue
@@ -956,10 +955,8 @@ func filterJoinCandidates(
 	skip := make(map[netip.AddrPort]bool, len(members)+1)
 	skip[localAddress] = true
 
-	// We must not skip members of the list unless,
-	// the node is alive or the node is suspect.
-	// If we skip all of them regardless of status,
-	// reconnection doesn't happen when a node dies.
+	// Skip only alive or suspect members; dead, failed, or left members
+	// stay joinable so a dead node can rejoin and heal the mesh.
 	for _, m := range members {
 		if m.State == peerdiscovery.NodeStateAlive ||
 			m.State == peerdiscovery.NodeStateSuspect {

@@ -30,8 +30,8 @@ import (
 	nodepackage "github.com/podomy/concord/internal/node"
 )
 
-// OverlayPrefix is the workload and WireGuard mesh.
-// Memberlist must not advertise or Join addresses in this
+// OverlayPrefix is the workload overlay and WireGuard mesh subnet
+// (10.0.0.0/16). Memberlist must not advertise or Join addresses in this
 // range. It must stay disjoint from the underlay NIC. It is a var
 // because netip.Prefix has no const form; treat it as frozen and do
 // not reassign: dialability checks across peerdiscovery compare
@@ -177,6 +177,7 @@ func (w *MemberlistLogWriter) Write(p []byte) (int, error) {
 // identity is this node's Noise identity for gossip. An empty identity (nil
 // Pub) advertises no Noise key; peers then cannot open Noise sessions to this
 // node until it restarts with an identity.
+
 // baseMemberlistConfig returns the tuned local config for node. Probe
 // intervals relax toward LAN values so jitter stops false-suspecting
 // healthy peers; TCPTimeout stays 1s so dead anchors fail fast.
@@ -876,7 +877,9 @@ func sanitizeCapacity(meta NodeMetadata) NodeMetadata {
 	if math.IsNaN(meta.CPUMHz) || meta.CPUMHz < 0 || meta.CPUMHz > 100000 {
 		meta.CPUMHz = 0
 	}
-	if meta.MemoryMB > 1<<40 {
+	// 16 TiB in MiB: datacenter hosts top out in low TB, so anything
+	// above cannot be honest capacity and would steer placement.
+	if meta.MemoryMB > 1<<24 {
 		meta.MemoryMB = 0
 	}
 	return meta

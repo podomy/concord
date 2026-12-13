@@ -114,7 +114,7 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 }
 
 // RecordEvent appends an event like RecordEventSilent, then observes it
-// through the Notify observer for hint publication. Relay apply must use
+// through the hint observer for hint publication. Relay apply must use
 // RecordEventSilent instead so one event hints once, at its origin.
 func RecordEvent(ctx context.Context, j journal.Journal, views []View, event journal.Event) error {
 	err := RecordEventSilent(ctx, j, views, event)

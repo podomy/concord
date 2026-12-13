@@ -190,11 +190,15 @@ func (m *memoryConn) Receive(ctx context.Context) (ConnMessage, error) {
 	}
 }
 
-// Close marks the connection closed and wakes all receivers.
+// Close marks the connection closed and wakes all receivers. Queued
+// samples are counted as dropped so close-after-publish never loses
+// bytes silently.
 func (m *memoryConn) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.dropped += uint64(len(m.queue))
+	m.queue = nil
 	m.closed = true
 	m.cond.Broadcast()
 
@@ -996,6 +1000,15 @@ func decodeEnvelope(buf []byte) (string, []byte, error) {
 
 	if uint64(nameLen) > uint64(len(buf)-4) { //nolint:gosec // G115: widening conversions only, no truncation
 		return "", nil, fmt.Errorf("mqtt: envelope name length %d exceeds %d", nameLen, len(buf)-4)
+	}
+
+	// Enforce bounds before allocating: a hostile peer names a 40 MiB
+	// type or payload and the copy below would spike before rejecting.
+	if nameLen > uint32(maxEnvelopeTypeLen) {
+		return "", nil, fmt.Errorf("mqtt: type name %d bytes above maximum %d", nameLen, maxEnvelopeTypeLen)
+	}
+	if uint64(len(buf))-4-uint64(nameLen) > uint64(maxEnvelopePayload) {
+		return "", nil, fmt.Errorf("mqtt: payload %d bytes above maximum %d", uint64(len(buf))-4-uint64(nameLen), maxEnvelopePayload)
 	}
 
 	nameBytes := buf[4 : 4+nameLen]

@@ -224,6 +224,25 @@ func decodeStringMapKey(dec *Decoder, kind RosTypeID) (any, error) {
 	return dec.ReadString()
 }
 
+// mapKeyElemSize returns the minimum wire bytes for one map key of
+// kind, for allocation caps. Integer widths use their size; strings
+// use their 4-byte length prefix as the floor.
+func mapKeyElemSize(kind RosTypeID) int {
+	if kind == RosTypeInt64 || kind == RosTypeUint64 || kind == RosTypeDouble {
+		return 8
+	}
+	if kind == RosTypeInt32 || kind == RosTypeUint32 || kind == RosTypeFloat {
+		return 4
+	}
+	if kind == RosTypeInt16 || kind == RosTypeUint16 {
+		return 2
+	}
+	if kind == RosTypeString || kind == RosTypeWString {
+		return 4
+	}
+	return 1
+}
+
 // CheckMapEntriesxt6bOrdered enforces numeric order on decoded map keys.
 //
 // Call after reading map entries: it rejects unsorted or duplicate keys
@@ -251,10 +270,10 @@ func (d *Decoder) ReadMapKeysOrdered(kind RosTypeID, n int) ([]any, error) {
 		d.drops++
 		return nil, fmt.Errorf("types: map keys count %d exceeds cap %d: %w", n, maxSequenceElements, ErrInvalid)
 	}
-	// Cap the allocation, not just the count: each key occupies at least
-	// one wire byte, so a huge count on a short buffer fails here
-	// instead of allocating hundreds of megabytes of empty interfaces.
-	if err := d.CheckSequenceAllocation(n, 1); err != nil {
+	// Cap the allocation with a width-accurate floor: 64-bit keys need
+	// 8 wire bytes each, so a huge count on a short buffer fails here
+	// instead of allocating hundreds of megabytes of interfaces.
+	if err := d.CheckSequenceAllocation(n, mapKeyElemSize(kind)); err != nil {
 		return nil, err
 	}
 	keys := make([]any, 0, n)

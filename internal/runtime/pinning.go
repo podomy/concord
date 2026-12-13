@@ -77,7 +77,7 @@ func newKeyPinner(
 // key is never pinned, then the pin table.
 func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64, pub, sig []byte) error {
 	if err := p.verify(id, generation, pub, sig); err != nil {
-		return err
+		return fmt.Errorf("verify peer %s generation %d: %w", id, generation, err)
 	}
 
 	pinned, err := p.pins.Get(ctx, id)

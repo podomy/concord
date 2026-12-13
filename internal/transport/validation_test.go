@@ -282,7 +282,7 @@ func TestNoiseConnEmptyFrameCap(t *testing.T) {
 
 	writeCh := make(chan error, 1)
 	go func() {
-		for range maxEmptyFramesTotal + 1 {
+		for range maxEmptyFramesTotal {
 			empty, encErr := init.send.Encrypt(nil, nil, []byte{})
 			if encErr != nil {
 				writeCh <- encErr

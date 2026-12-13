@@ -73,7 +73,7 @@ func GetCPUFreqMHz() (float64, error) {
 func readCPUFreqMHz() (float64, error) {
 	file, err := os.Open("/proc/cpuinfo")
 	if err != nil {
-		return 0, fmt.Errorf("open file: %w", err)
+		return 0, fmt.Errorf("open /proc/cpuinfo: %w", err)
 	}
 	defer file.Close() //nolint:errcheck // best-effort file cleanup on read
 
@@ -112,7 +112,7 @@ func parseProcCPUFreq(r io.Reader) (float64, error) {
 
 	err := scanner.Err()
 	if err != nil {
-		return 0, fmt.Errorf("scanner error: %w", err)
+		return 0, fmt.Errorf("scan /proc/cpuinfo: %w", err)
 	}
 
 	if coreCount == 0 {

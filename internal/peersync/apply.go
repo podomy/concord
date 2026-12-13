@@ -38,6 +38,13 @@ func ApplyEvents(
 		if existing != nil {
 			continue
 		}
+		// Shape-invalid known payloads skip instead of wedging the
+		// cursor: the envelope filter checks identity only, so a
+		// well-formed envelope with a bad payload would otherwise abort
+		// every tick on the same page without advancing.
+		if err := journalview.ValidatePayload(event.Type, event.Payload); err != nil {
+			continue
+		}
 		if err := journalview.RecordEventSilent(ctx, j, views, event); err != nil {
 			return applied, fmt.Errorf("record event %s: %w", event.ID, err)
 		}
