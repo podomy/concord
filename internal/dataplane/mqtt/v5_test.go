@@ -405,3 +405,33 @@ func TestPublishStillRejectsTableIDs(t *testing.T) {
 		}
 	}
 }
+
+// Oversize property sections and pair floods fail closed instead of
+// allocating unbounded maps from one malicious section.
+func TestDecodePropertiesRejectsOversizeSection(t *testing.T) {
+	t.Parallel()
+
+	section, err := encodeVarint(maxPropSectionBytes + 1)
+	if err != nil {
+		t.Fatalf("encode section length: %v", err)
+	}
+	if _, _, err := decodeProperties(section); err == nil {
+		t.Fatal("oversize section accepted")
+	}
+
+	pair := []byte{0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v'}
+	var many []byte
+	for range maxPropPairs + 1 {
+		many = append(many, pair...)
+	}
+	prefix, err := encodeVarint(uint32(len(many))) //nolint:gosec // test fixture: 1799 bytes, no overflow
+	if err != nil {
+		t.Fatalf("encode section length: %v", err)
+	}
+	flood := make([]byte, 0, len(prefix)+len(many))
+	flood = append(flood, prefix...)
+	flood = append(flood, many...)
+	if _, _, err := decodeProperties(flood); err == nil {
+		t.Fatal("pair flood accepted")
+	}
+}

@@ -422,6 +422,12 @@ func (c *netConn) dispatchPublish(packet []byte) {
 	c.pushPublish(decoded)
 }
 
+// maxQoS2Recv caps tracked inbound QoS 2 ids. A broker that publishes
+// forever without PUBREL would otherwise grow the set without bound;
+// over-cap ids are still acked (at-least-once is preserved) but not
+// tracked for dedup, so a redelivery may enqueue twice.
+const maxQoS2Recv = 1024
+
 // receiveQoS2 records one inbound QoS 2 sample and answers PUBREC.
 //
 // An unseen id is stored, acked, then enqueued once through the same
@@ -437,7 +443,9 @@ func (c *netConn) receiveQoS2(packet PublishPacket) {
 		return
 	}
 
-	c.qos2recv[packet.PacketID] = struct{}{}
+	if len(c.qos2recv) < maxQoS2Recv {
+		c.qos2recv[packet.PacketID] = struct{}{}
+	}
 	c.mu.Unlock()
 
 	c.sendPubRec(packet.PacketID)
