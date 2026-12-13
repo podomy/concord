@@ -183,7 +183,10 @@ has to stop pretending WLAN does 50 km.
   docs/scaling.
 * mDNS browses every 5s on every node for first-contact discovery.
   That steady-state multicast is part of the airtime budget; the 5s
-  pull bursts above stay the heaviest periodic traffic.
+  pull bursts above stay the heaviest periodic traffic. Dataplane
+  announcements ride the same 5s cadence on /concord/discovery where
+  those planes are up, so enabling DDS or MQTT discovery adds one
+  small multicast or brokered publish per node per tick.
 * Journal deltas are small when calm (a few events per tick fleet-wide)
   and images/models move over the wired backhaul between anchors, never
   over the field WLAN if operations stages them at the depot first.

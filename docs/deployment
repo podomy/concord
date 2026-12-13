@@ -110,14 +110,20 @@ no configuration. Beyond broadcast reach, rendezvous anchors do: stable
 reachable members the whole swarm knows in advance. Nodes that share a
 DDS domain or an MQTT broker also learn each other over the dataplane:
 each node announces its memberlist endpoint on /concord/discovery and
-joins what it hears. Provision the broker with concord --mqtt-broker;
-DDS needs no configuration. See
+joins what it hears. Provision the broker with concord --mqtt-broker,
+which persists mqtt_broker into config.json; empty (the default)
+leaves the MQTT source off. DDS needs no broker: it scopes to
+localhost, plus anchor unicast when anchors exist, and shares the
+domain with hints, overridable per process with CONCORD_DOMAIN_ID
+(0 through 101, unset keeps the compiled default). See
 Discovery in docs/architecture for the doctrine.
 
 When a node starts:
 1. It initializes its Noise identity from ~/.config/concord/noise/ and ~/.config/concord/certs/.
-2. It listens for gossip announcements on the local network and dials
-   its configured anchors nearest-first.
+2. It gathers join candidates every round from mDNS, from its
+   configured anchors nearest-first, and from DDS plus MQTT
+   announcements on /concord/discovery; each source fails
+   independently and the merged set dedupes before Join.
 3. Once any single member is reached, gossip hands it the whole mesh;
    nodes establish an encrypted WireGuard mesh and sync journal events over Noise.
 
@@ -158,6 +164,7 @@ Anchors live in ~/.config/concord/config.json next to the node id:
 
   {
     "position": {"lat": 47.6, "lon": 8.9},
+    "mqtt_broker": "",
     "anchors": [
       {"name": "depot", "address": "192.168.100.10:7946", "lat": 47.61, "lon": 8.91},
       {"name": "rim-mast", "address": "192.168.100.11:7946", "lat": 47.0, "lon": 8.0}
@@ -187,6 +194,9 @@ belong; mark the node itself an anchor from the command line:
   concord --anchor
 
 The flag persists anchor into config.json and the node gossips the
-role from its next start. No addresses on the command line: off-LAN
-anchor addresses live in the file only, keeping swarm addressing out of
-process invocations.
+role from its next start. No memberlist addresses on the command
+line: off-LAN anchor addresses live in the file only, keeping swarm
+addressing out of process invocations. The MQTT broker URL is the one
+exception: provision it with concord --mqtt-broker, which persists
+mqtt_broker into the same file (empty clears it and turns the MQTT
+source off).
