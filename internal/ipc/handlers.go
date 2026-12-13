@@ -119,6 +119,15 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, errorResponse{Error: message})
 }
 
+// writeInternal logs the cause server-side and writes a generic 500
+// body: socket callers are local but storage internals still must not
+// oracle paths or backend state.
+func writeInternal(w http.ResponseWriter, logger *logs.Logger, err error, public string, fields ...logs.Attr) {
+	fields = append(fields, logs.Error(err))
+	logger.Error(public, fields...)
+	writeError(w, http.StatusInternalServerError, public)
+}
+
 // HTTP Handlers
 // handleSubmitWorkload processes incoming workload submissions:
 // 1. Decodes and validates the public SDK workload specification.
@@ -134,11 +143,12 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 
 	input.Image = strings.TrimSpace(input.Image)
 
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
 	if input.ID == uuid.Nil {
 		input.ID = uuid.New()
 	} else if existing, err := s.workloads.Get(r.Context(), input.ID); err != nil {
-		s.logger.Error("failed to check workload id", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to check workload id: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to check workload id")
 		return
 	} else if existing != nil {
 		writeError(w, http.StatusConflict, "workload id already exists")
@@ -154,8 +164,7 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 	}
 	live, err := s.workloads.List(r.Context())
 	if err != nil {
-		s.logger.Error("failed to list workloads for dependency check", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to check dependencies: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to check dependencies")
 		return
 	}
 	if err := workload.CheckNoCycle(live, spec); err != nil {
@@ -173,8 +182,7 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 	event := journal.NewEvent(s.nodeID, journalview.EventTypeWorkloadSpec, payload)
 	err = journalview.RecordEvent(r.Context(), s.journal, s.views, event)
 	if err != nil {
-		s.logger.Error("failed to commit workload event to journal", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to commit workload: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to commit workload")
 		return
 	}
 
@@ -185,8 +193,7 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	specs, err := s.workloads.List(r.Context())
 	if err != nil {
-		s.logger.Error("failed to list workloads from view", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to list workloads: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to list workloads from view")
 		return
 	}
 
@@ -219,8 +226,7 @@ func (s *Server) handleGetWorkload(w http.ResponseWriter, r *http.Request) {
 
 	spec, err := s.workloads.Get(r.Context(), id)
 	if err != nil {
-		s.logger.Error("failed to get workload from view", logs.Error(err), logs.String("id", idStr))
-		writeError(w, http.StatusInternalServerError, "failed to get workload: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to get workload from view", logs.String("id", idStr))
 		return
 	}
 
@@ -352,8 +358,7 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 
 	spec, err := s.workloads.Get(r.Context(), id)
 	if err != nil {
-		s.logger.Error("failed to get workload for update", logs.Error(err), logs.String("id", idStr))
-		writeError(w, http.StatusInternalServerError, "failed to get workload: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to get workload for update", logs.String("id", idStr))
 		return
 	}
 	if spec == nil || spec.Removed {
@@ -390,8 +395,7 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 		logs.String("image", updated.Image),
 	)
 	if err != nil {
-		s.logger.Error("failed to commit update event to journal", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to commit update: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to commit update event to journal")
 		return
 	}
 
@@ -413,8 +417,7 @@ func (s *Server) handleDeleteWorkload(w http.ResponseWriter, r *http.Request) {
 
 	spec, err := s.workloads.Get(r.Context(), id)
 	if err != nil {
-		s.logger.Error("failed to get workload for deletion", logs.Error(err), logs.String("id", idStr))
-		writeError(w, http.StatusInternalServerError, "failed to get workload: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to get workload for deletion", logs.String("id", idStr))
 		return
 	}
 
@@ -439,8 +442,7 @@ func (s *Server) handleDeleteWorkload(w http.ResponseWriter, r *http.Request) {
 	event := journal.NewEvent(s.nodeID, journalview.EventTypeWorkloadSpec, payload)
 	err = journalview.RecordEvent(r.Context(), s.journal, s.views, event)
 	if err != nil {
-		s.logger.Error("failed to commit tombstone event to journal", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to commit tombstone: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to commit tombstone event to journal")
 		return
 	}
 
@@ -487,8 +489,7 @@ func (s *Server) handleSetPosition(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := node.PersistPosition(pos.Lat, pos.Lon); err != nil {
-		s.logger.Error("persist position", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "persist position: "+err.Error())
+		writeInternal(w, s.logger, err, "persist position")
 		return
 	}
 
@@ -510,8 +511,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, _ *http.Request) {
 
 	members, err := s.peerService.Members()
 	if err != nil {
-		s.logger.Error("failed to query peer members", logs.Error(err))
-		writeError(w, http.StatusInternalServerError, "failed to list nodes: "+err.Error())
+		writeInternal(w, s.logger, err, "failed to query peer members")
 		return
 	}
 

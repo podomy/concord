@@ -477,24 +477,21 @@ func TestValidateSyncResponseLegacyEcho(t *testing.T) {
 
 // A replay (request cursor echoed back on a non-empty page) keeps the
 // current cursor with a warn instead of failing or rewinding.
-func TestClampRegressiveCursor(t *testing.T) {
+func TestNoteRegressiveCursor(t *testing.T) {
 	cur := uuid.New().String()
 	replay := SyncResponse{Events: []journal.Event{testEvent("r")}, NextCursor: cur}
-	out, regressed := clampRegressiveCursor(cur, replay, logs.NewTest(t))
+	regressed := noteRegressiveCursor(cur, replay, logs.NewTest(t))
 	if !regressed {
 		t.Fatal("replay not flagged")
-	}
-	if out.NextCursor != cur {
-		t.Fatalf("next = %q, want kept %q", out.NextCursor, cur)
 	}
 
 	e := testEvent("h")
 	honest := SyncResponse{Events: []journal.Event{e}, NextCursor: e.ID.String()}
-	if _, regressed := clampRegressiveCursor(cur, honest, logs.NewNop()); regressed {
+	if regressed := noteRegressiveCursor(cur, honest, logs.NewNop()); regressed {
 		t.Fatal("honest page flagged as replay")
 	}
 	echo := SyncResponse{NextCursor: cur}
-	if _, regressed := clampRegressiveCursor(cur, echo, logs.NewNop()); regressed {
+	if regressed := noteRegressiveCursor(cur, echo, logs.NewNop()); regressed {
 		t.Fatal("empty echo flagged as replay")
 	}
 }

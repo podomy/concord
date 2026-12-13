@@ -170,6 +170,18 @@ func (c *netConn) completeWaiter(id uint16, err error) {
 // bound. A full queue evicts the oldest sample and counts one drop.
 const maxNetQueue = 1024
 
+// maxQueuedBytes caps queued PUBLISH bytes per connection at 256 MiB.
+// The 1024-sample count cap alone allows gigabytes from max-size
+// samples; the byte cap evicts oldest-first so memory stays bounded
+// while loss stays counted.
+const maxQueuedBytes = 256 << 20
+
+// queuedSize estimates one queued sample in bytes for the byte cap:
+// topic plus payload plus a fixed overhead for props and headers.
+func queuedSize(topic string, payload []byte) uint64 {
+	return uint64(len(topic) + len(payload) + 256)
+}
+
 // pushPublish queues one decoded publish and acks QoS 1.
 func (c *netConn) pushPublish(packet PublishPacket) {
 	if packet.QoS == 1 {
@@ -183,18 +195,19 @@ func (c *netConn) pushPublish(packet PublishPacket) {
 		return
 	}
 
-	if len(c.queue) >= maxNetQueue {
+	incoming := queuedSize(packet.Topic, packet.Payload)
+	for len(c.queue) > 0 && (len(c.queue) >= maxNetQueue || c.queuedBytes+incoming > maxQueuedBytes) {
+		c.queuedBytes -= queuedSize(c.queue[0].Topic, c.queue[0].Payload)
 		copy(c.queue, c.queue[1:])
-		c.queue[len(c.queue)-1] = ConnMessage{
-			Topic:    packet.Topic,
-			Payload:  packet.Payload,
-			QoS:      packet.QoS,
-			Retained: packet.Retained,
-			Props:    packet.Props,
-		}
+		c.queue = c.queue[:len(c.queue)-1]
 		c.dropped++
 		c.wake.Broadcast()
-
+	}
+	if len(c.queue) >= maxNetQueue || c.queuedBytes+incoming > maxQueuedBytes {
+		// Single sample larger than the whole budget: count and drop
+		// it instead of evicting everything for one giant.
+		c.dropped++
+		c.wake.Broadcast()
 		return
 	}
 
@@ -205,6 +218,7 @@ func (c *netConn) pushPublish(packet PublishPacket) {
 		Retained: packet.Retained,
 		Props:    packet.Props,
 	})
+	c.queuedBytes += incoming
 	c.wake.Broadcast()
 }
 

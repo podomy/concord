@@ -81,6 +81,9 @@ type memoryConn struct {
 	cond *sync.Cond
 	// queue holds envelopes in publish order.
 	queue []ConnMessage
+	// queuedBytes tracks queued payload bytes under the same byte cap
+	// as the live connection.
+	queuedBytes uint64
 	// closed marks teardown. After Close all data calls fail.
 	closed bool
 	// dropped counts full-queue evictions.
@@ -122,8 +125,24 @@ func (m *memoryConn) Publish(ctx context.Context, topic string, qos byte, retain
 	}
 
 	if len(m.queue) >= maxNetQueue {
+		m.queuedBytes -= queuedSize(m.queue[0].Topic, m.queue[0].Payload)
 		copy(m.queue, m.queue[1:])
 		m.queue[len(m.queue)-1] = stored
+		m.queuedBytes += queuedSize(stored.Topic, stored.Payload)
+		m.dropped++
+		m.cond.Broadcast()
+
+		return nil
+	}
+
+	incoming := queuedSize(stored.Topic, stored.Payload)
+	for len(m.queue) > 0 && m.queuedBytes+incoming > maxQueuedBytes {
+		m.queuedBytes -= queuedSize(m.queue[0].Topic, m.queue[0].Payload)
+		copy(m.queue, m.queue[1:])
+		m.queue = m.queue[:len(m.queue)-1]
+		m.dropped++
+	}
+	if m.queuedBytes+incoming > maxQueuedBytes {
 		m.dropped++
 		m.cond.Broadcast()
 
@@ -131,6 +150,7 @@ func (m *memoryConn) Publish(ctx context.Context, topic string, qos byte, retain
 	}
 
 	m.queue = append(m.queue, stored)
+	m.queuedBytes += incoming
 	m.cond.Broadcast()
 
 	return nil
@@ -173,6 +193,7 @@ func (m *memoryConn) Receive(ctx context.Context) (ConnMessage, error) {
 
 		if len(m.queue) > 0 {
 			head := m.queue[0]
+			m.queuedBytes -= queuedSize(head.Topic, head.Payload)
 			m.queue = append(m.queue[:0], m.queue[1:]...)
 
 			out := ConnMessage{
@@ -199,6 +220,7 @@ func (m *memoryConn) Close() error {
 
 	m.dropped += uint64(len(m.queue))
 	m.queue = nil
+	m.queuedBytes = 0
 	m.closed = true
 	m.cond.Broadcast()
 
@@ -288,13 +310,20 @@ type Backend struct {
 	takeMu sync.Mutex
 	// dataPending buffers data samples taken by the service path.
 	dataPending []dataplane.IncomingMessage
+	// dataPendingBytes tracks buffered data-leg bytes under the byte cap.
+	dataPendingBytes uint64
 	// svcPending buffers service samples taken by the data path.
 	svcPending []serviceSample
+	// svcPendingBytes tracks buffered service-leg bytes under the byte cap.
+	svcPendingBytes uint64
 	// discovery caches retained endpoint announcements by participant.
 	discovery *endpointCache
 	// inbox carries wire samples from the pump to the take paths.
 	// Discovery never lands here; the pump routes it to the cache.
 	inbox chan ConnMessage
+	// inboxBytes tracks queued inbox payload bytes under the same byte
+	// cap as the connection queues. Guarded by mu.
+	inboxBytes uint64
 	// done closes on Close to unblock take paths waiting on the inbox.
 	done chan struct{}
 	// pumpRunning marks the started pump so joins stay idempotent.
@@ -530,6 +559,7 @@ func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, err
 		if len(b.dataPending) > 0 {
 			msg := b.dataPending[0]
 			b.dataPending = append(b.dataPending[:0], b.dataPending[1:]...)
+			b.dataPendingBytes -= uint64(len(msg.TopicName) + len(msg.TypeName) + len(msg.Payload) + 256)
 
 			b.mu.Lock()
 			closedAgain := b.closed
@@ -537,6 +567,7 @@ func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, err
 
 			if closedAgain {
 				b.dataPending = append([]dataplane.IncomingMessage{msg}, b.dataPending...)
+				b.dataPendingBytes += uint64(len(msg.TopicName) + len(msg.TypeName) + len(msg.Payload) + 256)
 
 				return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take after close: %w", dataplane.ErrBackendClosed)
 			}
@@ -552,6 +583,9 @@ func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, err
 		case <-b.done:
 			return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take after close: %w", dataplane.ErrBackendClosed)
 		case wire := <-b.inbox:
+			b.mu.Lock()
+			b.inboxBytes -= queuedSize(wire.Topic, wire.Payload)
+			b.mu.Unlock()
 			kind, svc, err := b.decodeWireMessage(prefix, domain, wire)
 			if err != nil {
 				// Already consumed from the inbox, so count the
@@ -610,22 +644,48 @@ func (b *Backend) isClosed() bool {
 //
 // Discovery topics feed the endpoint cache. Data legs queue for the
 // take paths; a full inbox evicts the oldest sample and counts one
-// drop so delivery stays fresh instead of growing without bound.
+// drop so delivery stays fresh instead of growing without bound. The
+// byte cap mirrors the connection queues: count alone allows 256 *
+// 32MiB, so over-budget inboxes evict oldest-first with every loss
+// counted.
 func (b *Backend) stageWire(wire ConnMessage) {
 	if b.noteDiscoveryMessage(wire) {
 		return
 	}
 
+	size := queuedSize(wire.Topic, wire.Payload)
+
 	select {
 	case b.inbox <- wire:
+		b.mu.Lock()
+		b.inboxBytes += size
+		b.mu.Unlock()
 	default:
 		select {
-		case <-b.inbox:
+		case evicted := <-b.inbox:
+			b.mu.Lock()
+			b.inboxBytes -= queuedSize(evicted.Topic, evicted.Payload)
+			b.mu.Unlock()
 		default:
+		}
+
+		// Re-check the byte cap after the count eviction: one giant
+		// sample must not evict the whole inbox for itself.
+		b.mu.Lock()
+		overBytes := b.inboxBytes+size > maxQueuedBytes
+		b.mu.Unlock()
+		if overBytes {
+			b.mu.Lock()
+			b.dropped++
+			b.mu.Unlock()
+			return
 		}
 
 		select {
 		case b.inbox <- wire:
+			b.mu.Lock()
+			b.inboxBytes += size
+			b.mu.Unlock()
 		default:
 		}
 

@@ -420,13 +420,27 @@ func checkPublishArgs(version Version, topic string, packetID uint16, qos byte, 
 // front: unknown versions, QoS above 2, empty topics, zero packet ids
 // on QoS 1 and 2, DUP on QoS 0, and extra user properties on 3.1.1
 // (which has nowhere to carry them).
+// checkPublish311 rejects property-carrying publishes on v3.1.1, which
+// has no property section on the wire. TypeHash is exempt: v3.1.1
+// silently drops it with a backend log (see snapshotPublish), pinned by
+// TestPublishV311RoundTrip, so only Extra fails here.
+func checkPublish311(version Version, props Properties) error {
+	if version != Version311 {
+		return nil
+	}
+	if len(props.Extra) > 0 {
+		return fmt.Errorf("mqtt: publish carries %d properties on 3.1.1 without properties", len(props.Extra))
+	}
+	return nil
+}
+
 func EncodePublishDup(version Version, topic string, packetID uint16, qos byte, retained, dup bool, props Properties, payload []byte) ([]byte, error) {
 	if err := checkPublishArgs(version, topic, packetID, qos, dup); err != nil {
 		return nil, err
 	}
 
-	if version == Version311 && len(props.Extra) > 0 {
-		return nil, fmt.Errorf("mqtt: publish carries %d properties on 3.1.1 without properties", len(props.Extra))
+	if err := checkPublish311(version, props); err != nil {
+		return nil, err
 	}
 
 	name, err := encodeString(topic)
