@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // fakeBackend is a test Backend with canned responses.

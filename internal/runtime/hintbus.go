@@ -11,8 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/podomy/weld/bus"
-
+	"github.com/podomy/concord/bus"
 	"github.com/podomy/concord/internal/hints"
 	"github.com/podomy/concord/internal/journal"
 	"github.com/podomy/concord/internal/journalview"
@@ -27,7 +26,7 @@ const hintPublishQueue = 64
 // hintPublishTimeout bounds one hint publish on the bus.
 const hintPublishTimeout = 2 * time.Second
 
-// openHintBackend joins the weld bus for pull hints. It reports an
+// openHintBackend joins the Concord bus for pull hints. It reports an
 // error when discovery cannot join, and the caller falls back to the
 // ticker alone. Discovery is scoped to localhost when no anchors exist.
 // With anchors the first anchor IP becomes the DDS unicast peer so SPDP

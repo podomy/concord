@@ -6,7 +6,7 @@ package dds
 import (
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // TestSedpTypeHashNavSatStatus checks the rest fallback for NavSatStatus.

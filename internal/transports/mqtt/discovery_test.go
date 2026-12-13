@@ -7,8 +7,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/mqtt"
 )
 
 // TestDiscoveryTopicRoundTrip checks announce topics survive the trip.

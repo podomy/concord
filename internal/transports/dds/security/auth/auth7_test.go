@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // mustMarshalECauth7 marshals one EC key for identity installation.

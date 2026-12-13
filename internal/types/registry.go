@@ -411,7 +411,7 @@ func individualToCompleteTypeObject(ind IndividualTypeDescription) CompleteTypeO
 // regardless of the littleEndian hint. The hint is retained for
 // compatibility but ignored for hashing so LE and BE wires hash
 // identically. Minimal selects the minimal arm, complete the complete arm.
-func wireHashForIndividual(ind IndividualTypeDescription, minimal bool, littleEndian bool) (EquivalenceHash, error) {
+func wireHashForIndividual(ind IndividualTypeDescription, minimal, littleEndian bool) (EquivalenceHash, error) {
 	_ = littleEndian
 	var raw []byte
 	var err error

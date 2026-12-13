@@ -24,7 +24,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/types"
 )
 
 // Parameter type codes from rcl_interfaces/msg/ParameterType.

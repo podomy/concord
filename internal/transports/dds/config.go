@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 type PeerConfig struct {
@@ -86,7 +86,7 @@ func (c PeerConfig) ResolveDiscoveryRange() transports.DiscoveryRange {
 
 // NormalizePeerConfig validates the configuration and returns it normalized.
 //
-// It resolves the domain through transports.ResolveDomainID so ROS_DOMAIN_ID
+// It resolves the domain through transports.ResolveDomainID so CONCORD_DOMAIN_ID
 // overrides the caller value, trims the peer, and normalizes
 // DiscoveryRangeNotSet to DiscoveryRangeSystemDefault. A caller DomainID
 // above transports.MaxDomainID is rejected even when the environment is

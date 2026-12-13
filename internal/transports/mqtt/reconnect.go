@@ -11,7 +11,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // Reconnect for the live MQTT session.

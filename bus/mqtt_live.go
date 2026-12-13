@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/transports/mqtt"
 )
 
 // DialMQTT dials a live MQTT broker and wraps the session in a backend.

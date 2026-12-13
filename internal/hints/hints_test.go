@@ -11,8 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/podomy/weld/bus"
-
+	"github.com/podomy/concord/bus"
 	"github.com/podomy/concord/internal/hints"
 	"github.com/podomy/concord/internal/logs"
 )

@@ -14,9 +14,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds"
-	"github.com/podomy/weld/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds"
+	"github.com/podomy/concord/internal/transports/mqtt"
 )
 
 // Backend carries serialized messages across one transport.
@@ -183,7 +183,7 @@ func OpenMQTT(ctx context.Context, cfg MQTTConfig, info DiscoveryInfo) (Backend,
 	return backend, nil
 }
 
-// ResolveDomain resolves the caller domain id through ROS_DOMAIN_ID.
+// ResolveDomain resolves the caller domain id through CONCORD_DOMAIN_ID.
 func ResolveDomain(caller uint32) (uint32, error) {
 	id, err := transports.ResolveDomainID(caller)
 	if err != nil {

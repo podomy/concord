@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/bus"
+	"github.com/podomy/concord/bus"
 )
 
 // joinInfo returns a discovery participant for tests.

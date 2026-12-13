@@ -6,7 +6,7 @@ package bus
 import (
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/dds"
+	"github.com/podomy/concord/internal/transports/dds"
 )
 
 // TopicKind names the reverse mapped kind of a DDS topic.

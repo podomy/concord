@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/core"
+	"github.com/podomy/concord/internal/core"
 )
 
 // TestParseWireLivelinessKindNames checks all three wire kinds parse.

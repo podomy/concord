@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/access"
-	"github.com/podomy/weld/internal/transports/dds/security/auth"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/auth"
 )
 
 // auditCA generates one self-signed CA for suite tests.

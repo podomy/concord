@@ -195,7 +195,7 @@ func TestPropertiesKeepsFirstHash(t *testing.T) {
 }
 
 // checkPropConstant fails when one property constant drifts.
-func checkPropConstant(t *testing.T, name string, got byte, want byte) {
+func checkPropConstant(t *testing.T, name string, got, want byte) {
 	t.Helper()
 
 	if got != want {

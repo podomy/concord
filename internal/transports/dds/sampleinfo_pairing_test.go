@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // sliceSource serves fixed frames oldest first for sampled take tests.

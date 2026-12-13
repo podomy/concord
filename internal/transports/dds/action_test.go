@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds"
+	"github.com/podomy/concord/internal/transports/dds"
 )
 
 // mustActionTopics returns the DDS topics for an action or fails the test.

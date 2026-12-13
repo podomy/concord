@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // DefaultTopicPrefix is the MQTT root used when no prefix is configured.
@@ -108,7 +108,7 @@ type MqttConfig struct {
 	// Retained selects retained publishes when true.
 	Retained bool
 	// DomainID is the caller supplied DDS domain id before env override.
-	// ROS_DOMAIN_ID overrides it at resolve time; Validate itself
+	// CONCORD_DOMAIN_ID overrides it at resolve time; Validate itself
 	// never reads the environment.
 	DomainID uint32
 	// Username is the MQTT username. Empty means anonymous.
@@ -150,7 +150,7 @@ func (c MqttConfig) NormalizedPrefix() string {
 
 // ResolveDomain returns the actual domain id for the config.
 //
-// It delegates to transports.ResolveDomainID so ROS_DOMAIN_ID overrides the
+// It delegates to transports.ResolveDomainID so CONCORD_DOMAIN_ID overrides the
 // caller value the same way as the core transports.
 func (c MqttConfig) ResolveDomain() (uint32, error) {
 	id, err := transports.ResolveDomainID(c.DomainID)
@@ -162,7 +162,7 @@ func (c MqttConfig) ResolveDomain() (uint32, error) {
 }
 
 // Validate checks the config without dialing a broker and without
-// reading the environment (ROS_DOMAIN_ID applies later, at resolve).
+// reading the environment (CONCORD_DOMAIN_ID applies later, at resolve).
 //
 // Whitespace is rejected in broker URLs, client IDs, usernames, and
 // will topics as weld policy: MQTT itself allows spaces in several of
@@ -291,7 +291,7 @@ func checkWill(will MqttWill) error {
 // checkNoWhitespace rejects embedded whitespace in a free form field.
 //
 // Empty input is valid so in-memory mode needs no broker url or client id.
-func checkNoWhitespace(field string, value string) error {
+func checkNoWhitespace(field, value string) error {
 	if value == "" {
 		return nil
 	}

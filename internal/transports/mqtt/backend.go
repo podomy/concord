@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // _ asserts Backend implements transports.Backend.
@@ -365,7 +365,7 @@ type publishSnapshot struct {
 // It checks the context, the join state, and the envelope bounds,
 // and logs the 3.1.1 hash drop once. Callers encode and send from
 // the snapshot without holding the lock.
-func (b *Backend) snapshotPublish(ctx context.Context, topicName, typeName string, payload []byte, typeHash string, op string) (publishSnapshot, error) {
+func (b *Backend) snapshotPublish(ctx context.Context, topicName, typeName string, payload []byte, typeHash, op string) (publishSnapshot, error) {
 	var empty publishSnapshot
 
 	err := ctx.Err()

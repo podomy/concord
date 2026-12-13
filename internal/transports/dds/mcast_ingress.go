@@ -8,7 +8,7 @@ import (
 	"context"
 	"log"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // datagramSource names the socket a datagram arrived on.

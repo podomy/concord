@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/types"
 )
 
 // Sentinel errors for permissions failures.

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // auditMaster returns deterministic key material for replay tests.

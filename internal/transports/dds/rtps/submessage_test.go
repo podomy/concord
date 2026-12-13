@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // testData returns a DATA sample with an XCDR1 little endian payload.

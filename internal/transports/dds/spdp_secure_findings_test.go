@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // spdpTestP256Cert returns a stub P-256 identity certificate for announce tests.

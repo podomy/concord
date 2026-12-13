@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // TestPartitionValidateName pins the allowed charset and length rules.

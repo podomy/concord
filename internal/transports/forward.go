@@ -19,7 +19,7 @@ import (
 // the sample is consumed and lost. Callers needing at-least-once
 // delivery must retry the take side themselves; the error names the
 // failed leg.
-func ForwardOnce(ctx context.Context, src Backend, dst Backend) (IncomingMessage, error) {
+func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error) {
 	err := ctx.Err()
 	if err != nil {
 		return IncomingMessage{}, fmt.Errorf("transports: forward context: %w", err)
@@ -55,7 +55,7 @@ func ForwardOnce(ctx context.Context, src Backend, dst Backend) (IncomingMessage
 // ends the loop and reports ctx.Err. Any other take or publish error
 // ends the loop with a wrapped error naming the failed leg. Close
 // either backend to shut down a loop that has no traffic.
-func ForwardLoop(ctx context.Context, src Backend, dst Backend) error {
+func ForwardLoop(ctx context.Context, src, dst Backend) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("transports: forward loop context: %w", err)

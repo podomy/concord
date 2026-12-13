@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // probeLargeSampleLen pins the 100KiB live sample scale.

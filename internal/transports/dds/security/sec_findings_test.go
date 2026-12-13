@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
 )
 
 // secRule builds one domain rule with topic protection kinds.

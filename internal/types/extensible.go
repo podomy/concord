@@ -114,7 +114,7 @@ func EncodePIDShort(memberID uint32, mustUnderstand bool) (uint16, error) {
 }
 
 // DecodePIDShort splits a 16 bit parameter id into member id and flags.
-func DecodePIDShort(pid uint16) (memberID uint32, mustUnderstand bool, implExtension bool) {
+func DecodePIDShort(pid uint16) (memberID uint32, mustUnderstand, implExtension bool) {
 	mustUnderstand = pid&flagMustUnderstandV1 != 0
 	implExtension = pid&flagImplExtensionV1 != 0
 	memberID = uint32(pid & pidMemberMask)
@@ -727,7 +727,7 @@ func ApplyTryConstructSequence(kind TryConstructKind, n, bound int) (int, bool, 
 //
 // bound 0 means unbounded. contentSize above a positive bound fails with
 // ErrInvalid so the caller drops the sample. Negative sizes fail.
-func CheckAppendableBound(contentSize uint32, bound uint32) error {
+func CheckAppendableBound(contentSize, bound uint32) error {
 	if bound == 0 {
 		return nil
 	}

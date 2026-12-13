@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // Instance handles plus explicit lifecycle for DDS 1.4 section 2.2.2.5.

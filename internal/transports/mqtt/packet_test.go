@@ -720,7 +720,7 @@ func encodeUnsubscribePair(t *testing.T) ([]byte, []byte) {
 }
 
 // checkUnsubscribeShapes checks the header flags and v3 length delta.
-func checkUnsubscribeShapes(t *testing.T, v5 []byte, v3 []byte) {
+func checkUnsubscribeShapes(t *testing.T, v5, v3 []byte) {
 	t.Helper()
 
 	if len(v3) != len(v5)-1 {
@@ -737,7 +737,7 @@ func checkUnsubscribeShapes(t *testing.T, v5 []byte, v3 []byte) {
 }
 
 // checkUnsubscribeDecode checks both versions decode to id 33.
-func checkUnsubscribeDecode(t *testing.T, v5 []byte, v3 []byte) {
+func checkUnsubscribeDecode(t *testing.T, v5, v3 []byte) {
 	t.Helper()
 
 	id, filter, err := DecodeUnsubscribe(Version5, v5)

@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
 )
 
 // testGUID returns a deterministic GUID with repeated fill byte.
@@ -434,7 +434,7 @@ func TestNewLocalParticipantRejectsBadDomain(t *testing.T) {
 	}
 }
 
-// TestNewLocalParticipantEnvOverride checks ROS_DOMAIN_ID wins.
+// TestNewLocalParticipantEnvOverride checks CONCORD_DOMAIN_ID wins.
 func TestNewLocalParticipantEnvOverride(t *testing.T) {
 	t.Setenv(transports.DomainEnvVar, "42")
 

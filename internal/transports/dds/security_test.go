@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // secTestPropList encodes a CDR little endian property list for tests.

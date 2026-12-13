@@ -10,7 +10,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/podomy/weld/internal/core"
+	"github.com/podomy/concord/internal/core"
 )
 
 // Ownership, destination order, time-based filter, and resource limits,

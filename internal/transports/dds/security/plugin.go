@@ -34,11 +34,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/access"
-	"github.com/podomy/weld/internal/transports/dds/security/auth"
-	"github.com/podomy/weld/internal/transports/dds/security/logging"
-	"github.com/podomy/weld/internal/transports/dds/security/tagging"
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/auth"
+	"github.com/podomy/concord/internal/transports/dds/security/logging"
+	"github.com/podomy/concord/internal/transports/dds/security/tagging"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // Sentinel errors for suite failures.

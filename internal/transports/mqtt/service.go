@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // Service legs for the MQTT backend.

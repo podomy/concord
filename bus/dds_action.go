@@ -6,7 +6,7 @@ package bus
 import (
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/dds"
+	"github.com/podomy/concord/internal/transports/dds"
 )
 
 // DDS action goal and request identities.

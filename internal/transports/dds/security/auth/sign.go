@@ -12,7 +12,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // ParseECPrivateKey decodes one PEM or DER EC private key.

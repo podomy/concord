@@ -6,7 +6,7 @@ package dds
 import (
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // TestDrainControlsSkipsNonMatchingHead checks head-of-line blocking removal.
