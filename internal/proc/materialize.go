@@ -94,6 +94,10 @@ func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, des
 	}
 	err = os.Rename(staging, dest)
 	if err != nil {
+		// Roll the retired tree back: callers retry the whole stage,
+		// and without this dest stays missing while old still holds
+		// the last good tree.
+		_ = os.Rename(old, dest) //nolint:errcheck // best-effort restore on failed publish
 		return "", fmt.Errorf("stage files publish: %w", err)
 	}
 	_ = os.RemoveAll(old) //nolint:errcheck // best-effort cleanup of the retired stage

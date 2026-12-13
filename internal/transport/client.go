@@ -363,6 +363,7 @@ func (c *Client) decodeResponse(peer netip.AddrPort, status int, body []byte, ex
 	if err := validateSyncResponse(peer, resp, expectedCursor); err != nil {
 		return SyncResponse{}, fmt.Errorf("sync %s: %w", peer, err)
 	}
+	resp.Events, _ = filterSyncEvents(peer, c.logger, resp.Events)
 	resp, _ = clampRegressiveCursor(expectedCursor, resp, c.logger)
 	c.noteDecodeSuccess()
 	return resp, nil
@@ -388,10 +389,10 @@ const syncMaxClockSkew = time.Hour
 // When expectedCursor is given, an empty page must echo the request cursor
 // (or carry an empty cursor); any other id is a foreign injection and is
 // rejected. Without it the legacy rule applies: any UUID echo passes, kept
-// for callers that bind the cursor elsewhere. Every event must carry a
-// usable identity and fresh-enough metadata: nil IDs, empty types, nil
-// node IDs, zero or far-future timestamps, missing or oversized payloads,
-// and duplicate IDs are all rejected rather than passed to the caller.
+// for callers that bind the cursor elsewhere. Per-event validity is not
+// checked here: filterSyncEvents drops invalid events with a count so one
+// bad line stalls neither the page nor the peer (mirroring the outbound
+// drop-and-rebind rule); only page-shape violations fail the round.
 //
 // peersync advances on echo, so the echo rule keeps honest servers working:
 // their empty pages carry exactly the requested cursor.
@@ -410,13 +411,35 @@ func validateSyncResponse(peer netip.AddrPort, resp SyncResponse, expectedCursor
 			return fmt.Errorf("sync %s: next cursor %q does not match last event %s", peer, resp.NextCursor, resp.Events[len(resp.Events)-1].ID)
 		}
 	}
-	seen := make(map[uuid.UUID]struct{}, len(resp.Events))
-	for i := range resp.Events {
-		if err := validateSyncEvent(peer, &resp.Events[i], i, seen); err != nil {
-			return err
-		}
-	}
 	return nil
+}
+
+// filterSyncEvents drops page events that fail validateSyncEvent and
+// returns the survivors plus the drop count. Dropped lines log once at
+// debug with the first reason: a poison line must never wedge a peer's
+// cursor, and the caller advances past it exactly like the outbound
+// path drops and rebinds.
+func filterSyncEvents(peer netip.AddrPort, logger *logs.Logger, events []journal.Event) ([]journal.Event, int) {
+	seen := make(map[uuid.UUID]struct{}, len(events))
+	kept := events[:0]
+	var first error
+	for i := range events {
+		if err := validateSyncEvent(peer, &events[i], i, seen); err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		kept = append(kept, events[i])
+	}
+	if dropped := len(events) - len(kept); dropped > 0 {
+		logger.Debug("sync dropped invalid events",
+			logs.String("peer", peer.String()),
+			logs.Int("dropped", dropped),
+			logs.Error(first),
+		)
+	}
+	return kept, len(events) - len(kept)
 }
 
 // checkEmptyEcho rejects a non-empty NextCursor on an empty page that does

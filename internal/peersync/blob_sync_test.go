@@ -396,3 +396,50 @@ func TestBlobCursorMonotonic(t *testing.T) {
 		t.Fatalf("save bogus digest succeeded")
 	}
 }
+
+// A saved cursor claiming a complete chunk set does not publish the tag
+// when the bytes are gone: disk loss, GC, or operator action between
+// fetch and publish must fail the fetch instead of tagging air.
+func TestBlobStaleCursorMissingChunksFails(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	data := testBlobData(600*1024 + 123)
+	root := publishChunked(t, storeA, data)
+	peer := testPeer(t, storeA)
+
+	syncer := New(storeB, nil, nil)
+	m := assertStoredManifest(t, storeA, root)
+	cursor := syncer.cursorStore()
+	if err := cursor.save(peer.id, root, uint64(len(m.Chunks))); err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+	if syncer.fetchOneRoot(ctx, root, []blobPeer{peer}) {
+		t.Fatal("fetchOneRoot succeeded with missing chunks and a stale complete cursor")
+	}
+	if _, ok := storeB.ResolveTag(blobSyncRepo, strings.TrimPrefix(root, "sha256:")); ok {
+		t.Fatal("tag published for missing chunks")
+	}
+}
+
+// A cancelled dispatch reports every unproven root as failed instead of
+// returning success with missing blobs.
+func TestBlobCancelledDispatchFailsUnproven(t *testing.T) {
+	t.Parallel()
+
+	storeB := testBlobStore(t)
+	storeA := testBlobStore(t)
+	data := testBlobData(1024)
+	root := publishChunked(t, storeA, data)
+	peer := testPeer(t, storeA)
+
+	syncer := New(storeB, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	failed := syncer.fetchWantedRoots(ctx, []string{root}, []blobPeer{peer})
+	if err, ok := failed[root]; !ok || err == nil {
+		t.Fatalf("failed = %v, want root marked failed on cancel", failed)
+	}
+}
