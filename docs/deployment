@@ -104,10 +104,14 @@ The file must hold 16, 24, or 32 raw bytes (AES-128/192/256); Concord refuses to
 
 Multi-Node Cluster Discovery
 
-Concord nodes discover each other two ways, and need exactly one of
+Concord nodes discover each other four ways, and need exactly one of
 them to make first contact. On a broadcast LAN, mDNS finds peers with
 no configuration. Beyond broadcast reach, rendezvous anchors do: stable
-reachable members the whole swarm knows in advance. See
+reachable members the whole swarm knows in advance. Nodes that share a
+DDS domain or an MQTT broker also learn each other over the dataplane:
+each node announces its memberlist endpoint on /concord/discovery and
+joins what it hears. Provision the broker with concord --mqtt-broker;
+DDS needs no configuration. See
 Discovery in docs/architecture for the doctrine.
 
 When a node starts:

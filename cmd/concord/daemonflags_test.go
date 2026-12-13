@@ -5,6 +5,8 @@ package main
 
 import (
 	"testing"
+
+	"github.com/podomy/concord/internal/node"
 )
 
 // Bare invocation means a plain daemon start at info level.
@@ -82,5 +84,81 @@ func TestParseDaemonFlagsForms(t *testing.T) {
 	}
 	if !got.anchor || got.logLevel != "error" {
 		t.Fatalf("expected anchor plus error level, got %+v", got)
+	}
+}
+
+// --mqtt-broker provisions the MQTT broker URL and defaults to empty,
+// which leaves the MQTT discovery source off.
+func TestParseDaemonFlagsMQTTBroker(t *testing.T) {
+	t.Parallel()
+
+	got, err := parseDaemonFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.mqttBroker != "" {
+		t.Fatalf("expected empty broker default, got %q", got.mqttBroker)
+	}
+
+	got, err = parseDaemonFlags([]string{"--mqtt-broker", "mqtt://broker:1883"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.mqttBroker != "mqtt://broker:1883" {
+		t.Fatalf("expected broker URL, got %q", got.mqttBroker)
+	}
+
+	got, err = parseDaemonFlags([]string{"--mqtt-broker=mqtt://broker:1883"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.mqttBroker != "mqtt://broker:1883" {
+		t.Fatalf("expected broker URL in equals form, got %q", got.mqttBroker)
+	}
+}
+
+// provisionMQTTBroker persists the broker URL, reports no change when
+// it already matches, and clears the field on empty. Not parallel: it
+// repoints the config home like the runtime service tests.
+func TestProvisionMQTTBroker(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	changed, err := provisionMQTTBroker("mqtt://broker:1883")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected change on first provision")
+	}
+	config, err := node.LoadOrCreateNodeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.MQTTBroker != "mqtt://broker:1883" {
+		t.Fatalf("broker = %q, want mqtt://broker:1883", config.MQTTBroker)
+	}
+
+	changed, err = provisionMQTTBroker("mqtt://broker:1883")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("expected no change when the broker already matches")
+	}
+
+	changed, err = provisionMQTTBroker("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected change when clearing the broker")
+	}
+	config, err = node.LoadOrCreateNodeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.MQTTBroker != "" {
+		t.Fatalf("broker = %q, want empty", config.MQTTBroker)
 	}
 }

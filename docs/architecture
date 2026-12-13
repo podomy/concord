@@ -144,12 +144,17 @@ reaches any single member, gossip hands it the whole mesh transitively;
 memberlist already does that. Everything below exists only to produce
 that first peer.
 
-There are exactly two ways first contact happens, and no third. Either
-both sides share a broadcast domain and one shouts, or both sides know
-one stable address in advance. Fully automatic global discovery with
-zero priors is impossible: DHTs, blockchains, and libp2p all ship
-bootstrap lists for this reason. Concord implements both: mDNS on the
-LAN, anchors everywhere routed:
+There are four ways first contact happens, and no zero-prior magic.
+Either both sides share a broadcast domain and one shouts, or both
+sides know one stable address in advance. Fully automatic global
+discovery with zero priors is impossible: DHTs, blockchains, and
+libp2p all ship bootstrap lists for this reason. The dataplane
+sources obey the same law with different meeting places: DDS
+multicast is the broadcast prior on a shared domain, while DDS
+unicast peers and the MQTT broker URL are provisioned priors like
+anchors. Concord implements all four: mDNS on the LAN, anchors
+everywhere routed, DDS plus MQTT announcements everywhere the data
+plane already reaches:
 
 * mDNS on the LAN. Nodes advertise and browse _concord._udp; whoever
   hears answers. Covers the bench, the warehouse floor, any single
@@ -165,6 +170,16 @@ LAN, anchors everywhere routed:
   since a dead anchor blocks new joins but never hurts the existing
   mesh. Provisioning is detailed under Rendezvous Anchors
   in docs/deployment.
+* Dataplane announcements where the bus already reaches. Nodes assert
+  their memberlist endpoint on /concord/discovery and join what they
+  hear, over DDS, over MQTT, or both at once. DDS needs no
+  configuration and follows the hint bus scoping (localhost, plus
+  anchor unicast when anchors exist). MQTT needs a broker:
+  provisioned once with concord --mqtt-broker, persisted in node
+  config, empty means the MQTT source stays off. Announcements are
+  advisory presence, not membership: every candidate still passes the
+  self and joined-member filters, and one failing source never stops
+  the others.
 
 Anchors carry geography, because a flat ordered list makes no sense
 across distance. Each anchor entry names coordinates alongside the
@@ -218,7 +233,7 @@ need nothing at all: they are separate fleets by definition, and no
 discovery mechanism fixes physics.
 
 The embedded DNS server (:15353) serves names to workloads, not to
-discovery. Nodes find each other through the two ways above; nothing
+discovery. Nodes find each other through the ways above; nothing
 queries anyone's DNS to bootstrap, and no external DNS is ever required.
 
 ---

@@ -5,6 +5,9 @@ package runtime
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"math"
 	"net/netip"
 	"os"
@@ -19,6 +22,73 @@ import (
 	"github.com/podomy/concord/internal/node"
 	"github.com/podomy/concord/internal/peerdiscovery"
 )
+
+// errFakeSource is the canned failure of the failing test resolver.
+var errFakeSource = errors.New("fake source failed")
+
+// resolveExtraSources is covered below: each source fails independently,
+// self-tracking sources observe the round address, and cancellation
+// propagates.
+
+// A failing source never blocks the healthy ones: the error logs at
+// debug and the round keeps the remaining candidates.
+func TestResolveExtraSourcesIndependent(t *testing.T) {
+	t.Parallel()
+
+	logger := logs.NewNop()
+	good := peerdiscovery.ResolverFunc(func(_ context.Context) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("10.9.0.2:7946")}, nil
+	})
+	bad := peerdiscovery.ResolverFunc(func(_ context.Context) ([]netip.AddrPort, error) {
+		return nil, fmt.Errorf("resolve fake: %w", errFakeSource)
+	})
+	got := resolveExtraSources(context.Background(), logger, netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{bad, good})
+	if len(got) != 1 || got[0] != netip.MustParseAddrPort("10.9.0.2:7946") {
+		t.Fatalf("candidates = %v, want [10.9.0.2:7946]", got)
+	}
+}
+
+// Sources tracking our endpoint observe the round's local address before
+// resolving, so a changed bind propagates without a restart.
+func TestResolveExtraSourcesUpdatesSelfAddr(t *testing.T) {
+	t.Parallel()
+
+	recorder := &fakeSelfTracker{}
+	local := netip.MustParseAddrPort("10.9.0.7:7946")
+	_ = resolveExtraSources(context.Background(), logs.NewNop(), local, []peerdiscovery.Resolver{recorder})
+	if recorder.seen != local {
+		t.Fatalf("self addr = %v, want %v", recorder.seen, local)
+	}
+}
+
+// Cancellation propagates: a source reporting the caller error yields no
+// candidates from that source and no failure for the round.
+func TestResolveExtraSourcesContextCancelled(t *testing.T) {
+	t.Parallel()
+
+	cancelled := peerdiscovery.ResolverFunc(func(ctx context.Context) ([]netip.AddrPort, error) {
+		return nil, ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got := resolveExtraSources(ctx, logs.NewNop(), netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{cancelled})
+	if len(got) != 0 {
+		t.Fatalf("candidates = %v, want empty", got)
+	}
+}
+
+// fakeSelfTracker is a Resolver that also tracks our endpoint.
+type fakeSelfTracker struct {
+	seen netip.AddrPort
+}
+
+func (f *fakeSelfTracker) UpdateSelfAddr(addr netip.AddrPort) {
+	f.seen = addr
+}
+
+func (f *fakeSelfTracker) Resolve(_ context.Context) ([]netip.AddrPort, error) {
+	return nil, nil
+}
 
 // Boot publishes the persisted config position without any live fix:
 // the file seeds the first gossip, IPC moves it after.
