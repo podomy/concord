@@ -6,7 +6,7 @@ package bus
 import (
 	"fmt"
 
-	"github.com/podomy/concord/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
 // MQTT action exchange tokens mirroring the DDS backend names.

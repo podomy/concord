@@ -6,7 +6,7 @@ package bus
 import (
 	"fmt"
 
-	"github.com/podomy/concord/internal/transports"
+	transports "github.com/podomy/concord/internal/dataplane"
 )
 
 // Route maps a topic prefix to a named backend.

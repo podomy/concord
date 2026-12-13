@@ -10,7 +10,7 @@
 // duplicated, or forged hint changes timing only. The 5s ticker stays
 // the guarantee.
 //
-// NOTE: hints run on the in-tree Concord bus (bus, internal/transports).
+// NOTE: hints run on the in-tree Concord bus (bus, internal/dataplane).
 // There is no external middleware dependency.
 package hints
 

@@ -7,7 +7,7 @@ package types
 //
 // These test helpers ship in the production package by design for
 // cross-package test use: Go test files cannot be imported across packages,
-// so the cross-package keyed_test in internal/transports/dds uses these
+// so the cross-package keyed_test in internal/dataplane/dds uses these
 // helpers and they live here instead of a _test file. They are not ROS
 // standard types, they never enter the global registry, and each
 // constructor returns fresh pointers so tests never share mutable tables.

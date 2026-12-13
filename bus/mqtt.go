@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/concord/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
 // Conn hides the real MQTT broker behind a small testable surface.

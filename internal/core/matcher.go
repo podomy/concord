@@ -6,7 +6,7 @@
 //
 // This file owns the RMW QoS profile model and the offered versus requested
 // (RxO) compatibility truth table shared by the DDS backend.
-// internal/core never imports internal/transports: matching lives here once
+// internal/core never imports internal/dataplane: matching lives here once
 // so behavior is identical by construction.
 //
 // The profile answers only the matching question. Runtime behavior such as
