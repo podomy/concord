@@ -414,11 +414,14 @@ func TestRequestBindingIntegrationauth7(t *testing.T) {
 	}
 
 	if _, _, err := managerB.HandleRequest("participant-A", second, 202, time.Now()); err == nil {
-		t.Fatalf("changed cert must not ride the session")
+		t.Fatal("changed cert must not ride the session")
 	}
 
-	if got := managerB.Validation("participant-A"); got != ValidationFailed {
-		t.Fatalf("binding mismatch must fail the session, got %d", int(got))
+	// The out-of-order request is rejected before touching session
+	// state: the in-flight handshake keeps its pinned cert and its
+	// pending state instead of being failed or squatted.
+	if got := managerB.Validation("participant-A"); got != ValidationPendingMessage {
+		t.Fatalf("binding mismatch must leave the session pending, got %d", int(got))
 	}
 }
 

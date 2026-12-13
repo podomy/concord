@@ -641,6 +641,9 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 	if session.State == StateFailed {
 		return out, 0, fmt.Errorf("auth: request from failed peer %s: %w", remote, ErrWrongState)
 	}
+	if session.State != StateDiscovered {
+		return out, 0, fmt.Errorf("auth: request in state %d from %s: %w", int(session.State), remote, ErrWrongState)
+	}
 
 	err := m.checkRequestLocked(session, request)
 	if err != nil {

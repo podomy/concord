@@ -4,8 +4,10 @@
 package dds
 
 import (
+	"crypto/ecdsa"
 	"crypto/x509"
 	"fmt"
+	"time"
 
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
 	"github.com/podomy/concord/internal/dataplane/dds/security/access"
@@ -106,6 +108,10 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 		return fmt.Errorf("dds: secure identity certificate: %w", err)
 	}
 
+	if err := checkSecureIdentityMaterial(cert, privPEM); err != nil {
+		return err
+	}
+
 	prefix, err := auth.AdjustedGUIDPrefix(cert)
 	if err != nil {
 		return fmt.Errorf("dds: secure identity adjusted guid: %w", err)
@@ -138,6 +144,38 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 	b.secureIdentity = identity
 	b.mu.Unlock()
 
+	return nil
+}
+
+// checkSecureIdentityMaterial validates the local identity before it
+// touches stored material: the certificate must be live now and the
+// private key must match it. Chain trust is verified later against the
+// configured pool; here an expired or mismatched identity fails closed
+// instead of signing handshakes with bad material.
+func checkSecureIdentityMaterial(cert *x509.Certificate, privPEM []byte) error {
+	now := time.Now()
+	if now.Before(cert.NotBefore) {
+		return fmt.Errorf("dds: secure identity certificate not yet valid: %w", ErrSecuredTransformUnavailable)
+	}
+	if now.After(cert.NotAfter) {
+		return fmt.Errorf("dds: secure identity certificate expired: %w", ErrSecuredTransformUnavailable)
+	}
+
+	priv, err := auth.ParseECPrivateKey(privPEM)
+	if err != nil {
+		return fmt.Errorf("dds: secure identity private key: %w", err)
+	}
+	pub, ok := cert.PublicKey.(ecdsa.PublicKey)
+	if !ok {
+		if ptr, ok := cert.PublicKey.(*ecdsa.PublicKey); ok {
+			pub = *ptr
+		} else {
+			return fmt.Errorf("dds: secure identity certificate has no ECDSA public key: %w", ErrSecuredTransformUnavailable)
+		}
+	}
+	if !pub.Equal(priv.Public()) {
+		return fmt.Errorf("dds: secure identity key does not match certificate: %w", ErrSecuredTransformUnavailable)
+	}
 	return nil
 }
 

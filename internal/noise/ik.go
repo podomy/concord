@@ -31,6 +31,12 @@ const (
 	ikRespMax = ikRespMin + MaxMsgLen
 )
 
+// ErrNonceExhausted is returned when the transport nonce reaches
+// 2^64-1. The session keys are unusable past this point; callers must
+// treat it as terminal and close the connection. Compare with
+// errors.Is: the message text is not a contract.
+var ErrNonceExhausted = errors.New("noise: transport nonce exhausted")
+
 // Transport carries one direction of a Noise session after Split. The zero
 // value is not usable; build both ends from a completed handshake. A
 // Transport is not safe for concurrent use; the caller serializes each
@@ -49,8 +55,7 @@ func (t *Transport) Encrypt(out, ad, plaintext []byte) ([]byte, error) {
 		return nil, err
 	}
 	if t.nonce == math.MaxUint64 {
-		err := errors.New("noise: transport nonce exhausted")
-		return nil, err //nolint:wrapcheck // sentinel error, no wrap target
+		return nil, ErrNonceExhausted //nolint:wrapcheck // sentinel error, no wrap target
 	}
 	ct, err := aeadEncrypt(t.key, t.nonce, ad, plaintext)
 	if err != nil {
@@ -72,8 +77,7 @@ func (t *Transport) Decrypt(out, ad, ciphertext []byte) ([]byte, error) {
 		return nil, err
 	}
 	if t.nonce == math.MaxUint64 {
-		err := errors.New("noise: transport nonce exhausted")
-		return nil, err //nolint:wrapcheck // sentinel error, no wrap target
+		return nil, ErrNonceExhausted //nolint:wrapcheck // sentinel error, no wrap target
 	}
 	pt, err := aeadDecrypt(t.key, t.nonce, ad, ciphertext)
 	if err != nil {
@@ -85,12 +89,16 @@ func (t *Transport) Decrypt(out, ad, ciphertext []byte) ([]byte, error) {
 	return append(out, pt...), nil
 }
 
-// Rekey replaces the transport key with the first output of Noise
+// rekey replaces the transport key with the first output of Noise
 // HKDF-SHA256 keyed by the current key over empty input. The nonce is
 // unchanged, so rekey points must be agreed by the application; both mesh
 // peers run this code and derive the same next key. It cannot fail for
 // these fixed inputs, so it returns nothing.
-func (t *Transport) Rekey() {
+//
+// Unexported on purpose: calling it without peer agreement desynchronizes
+// the direction permanently, and no in-band rekey frame exists. Only
+// tests drive it directly.
+func (t *Transport) rekey() {
 	next, _ := hkdfSHA256(t.key[:], nil)
 	t.key = next
 }
@@ -502,15 +510,11 @@ func (r *IKResponder) fail() {
 	r.failed = true
 }
 
-// ikIsZero reports whether k holds all zero bytes.
+// ikIsZero reports whether k holds all zero bytes. Comparison is
+// constant-time via isZeroBytes: these guard private key material,
+// where an early exit would leak key bytes through timing.
 func ikIsZero(k *[32]byte) bool {
-	for i := range k {
-		if k[i] != 0 {
-			return false
-		}
-	}
-
-	return true
+	return isZeroBytes(k[:])
 }
 
 // ikWipe zeroes k.

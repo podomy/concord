@@ -45,6 +45,9 @@ type StaticKey struct {
 // an error and is never overwritten: the bad file is left in place. Only a
 // missing file generates a key. The private half is never logged.
 func EnsureStaticKey() (StaticKey, error) {
+	if err := ensureNoiseDir(); err != nil {
+		return StaticKey{}, err
+	}
 	path, err := noiseKeyPath()
 	if err != nil {
 		return StaticKey{}, err
@@ -71,6 +74,39 @@ func EnsureStaticKey() (StaticKey, error) {
 	}
 
 	return generateStaticKey(path)
+}
+
+// ensureNoiseDir creates the Noise identity directory or verifies an
+// existing one. A world- or group-accessible parent leaks key material
+// through directory listing and file creation regardless of file modes,
+// so a lax dir fails closed like a lax key file.
+func ensureNoiseDir() error {
+	dir, err := noiseDir()
+	if err != nil {
+		return err
+	}
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("stat noise dir %s: %w", dir, err)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create noise dir: %w", err)
+		}
+		return nil
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("noise dir %s is not a directory", dir)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf(
+			"refusing noise dir %s with mode %04o: want 0700 (group and others must have no access)",
+			dir,
+			perm,
+		)
+	}
+	return nil
 }
 
 // noiseDir returns the on-disk directory for Noise identity material.
@@ -111,6 +147,9 @@ func noiseGenerationPath() (string, error) {
 // is meaningless, so runtime always ensures the key first; a missing file
 // here means first boot, not an error.
 func EnsureGenerationCounter() (uint64, error) {
+	if err := ensureNoiseDir(); err != nil {
+		return 0, err
+	}
 	path, err := noiseGenerationPath()
 	if err != nil {
 		return 0, err

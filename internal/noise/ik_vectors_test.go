@@ -206,3 +206,16 @@ func TestIKVectorsTamperRejects(t *testing.T) {
 		t.Fatalf("ReadResponse with tampered payload succeeded")
 	}
 }
+
+// TestDHZeroSharedSecretRejected fails closed when the peer public key
+// yields an all-zero shared secret instead of deriving weak key
+// material from it.
+func TestDHZeroSharedSecretRejected(t *testing.T) {
+	t.Parallel()
+
+	priv := [32]byte{9}
+	var zeroPub [32]byte
+	if _, err := dhX25519(priv, zeroPub); err == nil {
+		t.Fatal("expected error for zero peer public key")
+	}
+}

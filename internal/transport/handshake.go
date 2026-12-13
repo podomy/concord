@@ -457,13 +457,13 @@ type noiseConn struct {
 const maxEmptyFramesTotal = 1024
 
 // isNonceExhausted reports whether err is terminal transport nonce
-// exhaustion from internal/noise Transport.Encrypt or Decrypt. The noise
-// package raises a fresh error per call with no exported sentinel, so
-// detection is by message. This matches the terminal-err semantics in
-// internal/noise/tla/ik.tla (IEncOverflow, RDecOverflow, IDecOverflow move
-// the model to terminal err): the session is dead, never half-open.
+// exhaustion from internal/noise Transport.Encrypt or Decrypt, matched
+// by sentinel so message rewording cannot break the fail-closed path.
+// This matches the terminal-err semantics in internal/noise/tla/ik.tla
+// (IEncOverflow, RDecOverflow, IDecOverflow move the model to
+// terminal err): the session is dead, never half-open.
 func isNonceExhausted(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "nonce exhausted")
+	return errors.Is(err, noise.ErrNonceExhausted)
 }
 
 // closeOnTerminal closes the underlying conn when err is terminal nonce
