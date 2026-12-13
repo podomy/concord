@@ -6,10 +6,13 @@ package proc_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/proc"
 	"github.com/podomy/concord/internal/workload"
@@ -202,5 +205,86 @@ func TestStageFilesFetchFailureKeepsLive(t *testing.T) {
 	}
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {
 		t.Fatal("live stage exists after failed publish")
+	}
+}
+
+// A symlink planted under the staging root cannot survive into the
+// staged tree: the staging clear removes it before the fetch, and the
+// write lands inside staging, never outside.
+func TestStageFilesClearsPlantedSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(dir, "stage.new", "sub")
+	if err := os.MkdirAll(filepath.Join(dir, "stage.new"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(_ context.Context, _, dest string) error {
+		return os.WriteFile(dest, []byte("x"), 0o600)
+	}
+	spec := workload.Spec{ID: uuid.New(), Image: "x", Command: []string{"/sub/evil"}, Files: []workload.FileRef{
+		{Path: "/sub/evil", Digest: "sha256:" + strings.Repeat("a", 64)},
+	}}
+	dest := filepath.Join(dir, "stage")
+	if _, err := proc.StageFiles(context.Background(), fetch, spec, dest); err != nil {
+		t.Fatalf("staging a cleaned tree failed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "evil")); !os.IsNotExist(err) {
+		t.Fatal("write escaped staging through a planted symlink")
+	}
+}
+
+// A target swapped for a symlink at fetch time is refused after the
+// fetch: the link never becomes a staged file, so a plant between the
+// prefix walk and the write still fails closed.
+func TestStageFilesRejectsSwappedTarget(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "planted")
+	if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "stage")
+	fetch := func(_ context.Context, _, target string) error {
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("swap test setup: %w", err)
+		}
+		return os.Symlink(outside, target)
+	}
+	spec := workload.Spec{ID: uuid.New(), Image: "x", Files: []workload.FileRef{
+		{Path: "/link", Digest: "sha256:" + strings.Repeat("a", 64)},
+	}}
+	if _, err := proc.StageFiles(context.Background(), fetch, spec, dest); err == nil {
+		t.Fatal("expected swapped-target error")
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "link")); !os.IsNotExist(err) {
+		t.Fatal("swapped link published into staging")
+	}
+}
+
+// More than the cap refuses before any fetch runs.
+func TestStageFilesRejectsTooMany(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	fetch := func(_ context.Context, _, _ string) error {
+		calls++
+		return nil
+	}
+	var files []workload.FileRef
+	for i := range 65 {
+		files = append(files, workload.FileRef{Path: fmt.Sprintf("/f%d", i), Digest: "sha256:" + strings.Repeat("a", 64)})
+	}
+	spec := workload.Spec{ID: uuid.New(), Image: "x", Files: files}
+	if _, err := proc.StageFiles(context.Background(), fetch, spec, t.TempDir()+"/stage"); err == nil {
+		t.Fatal("expected file count error")
+	}
+	if calls != 0 {
+		t.Fatalf("fetched %d files before rejecting", calls)
 	}
 }
