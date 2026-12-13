@@ -52,9 +52,15 @@ Data Flow Diagrams
 
 3. Peer Discovery & WireGuard Mesh Flow
 
-  Node Discovery
+  Node Discovery (each source fails independently)
        │
        ├──► mDNS (LAN Multicast)
+       │
+       ├──► Rendezvous Anchors (configured, nearest-first)
+       │
+       ├──► DDS Announcements (/concord/discovery)
+       │
+       ├──► MQTT Announcements (/concord/discovery, broker only)
        │         │
        └──► SWIM Gossip (UDP :17946)
                  │
@@ -180,6 +186,15 @@ plane already reaches:
   advisory presence, not membership: every candidate still passes the
   self and joined-member filters, and one failing source never stops
   the others.
+
+Hints are a different channel for a different problem. An
+announcement names a memberlist endpoint for not-yet peers; a hint
+names a journal tip for already connected peers. Hints publish over
+DDS and, when a broker is provisioned, over MQTT as well, with one
+relay per plane into a single coalesced channel: duplicates collapse
+and the pull loop stays idempotent. Publication is bounded per plane
+and any failure drops quietly, because the 5s ticker still converges
+without any hint at all.
 
 Anchors carry geography, because a flat ordered list makes no sense
 across distance. Each anchor entry names coordinates alongside the

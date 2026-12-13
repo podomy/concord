@@ -28,6 +28,14 @@ the role from its next start. Anchor addresses for off-LAN joins live
 in the config file only, never on the command line. Provisioning is
 detailed under Rendezvous Anchors in docs/deployment.
 
+Provision the MQTT Broker
+  # Persist the broker URL for dataplane discovery, then start
+  concord --mqtt-broker mqtt://broker:1883
+
+The flag persists mqtt_broker into the node config; empty (the
+default) leaves the MQTT discovery source and MQTT hints off. See
+Multi-Node Cluster Discovery in docs/deployment.
+
 ---
 
 Workload Commands
