@@ -14,9 +14,7 @@ Proven by a 33-scenario kill, partition, and reunion suite, green end to end.
 
 Concord runs workloads as host processes from staged binaries, with no container runtime. Specs carry content digests only; file bytes and image layers sync peer to peer as chunks through the blob store, and pulls stream to disk with flat memory. See `docs/overview`, `docs/devices`, `docs/blob`, and `docs/files`.
 
-Why: on partition-prone edge links, shipping full images per rollout is freight, not signal. The documented pattern is a 5 GB model with a 32 GB wire cap, staged at the depot over wire before the mission, pre-warmed while charging, with staggered rollouts and a measured full-size push over the real link before changing protocol. See `docs/deployment` and `docs/blob`.
-
-Tradeoff: the host provides the execution environment (kernel, loader, libc, interpreters, drivers). A static binary needs nothing else; a dynamic binary needs a matching loader and libc; scripts need their interpreter. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
+Tradeoff: to run your binaries, make sure each host has everything those binaries need. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
 
 Full docs live in [docs/](/docs).
 
