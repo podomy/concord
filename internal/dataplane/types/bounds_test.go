@@ -814,3 +814,17 @@ func TestBoundsRuneCounts(t *testing.T) {
 		t.Fatal("multibyte fixture must have more bytes than runes")
 	}
 }
+
+// Unbounded sequences still respect the global decode cap so a huge
+// in-memory value cannot pass validation only to OOM later.
+func TestCheckSequenceLengthUnboundedCapsHuge(t *testing.T) {
+	t.Parallel()
+
+	unbounded := SequenceBound{IsUpperBound: true, MaxSize: 0}
+	if err := CheckSequenceLength(uint(maxSequenceElements)+1, unbounded); err == nil {
+		t.Fatal("huge unbounded sequence accepted")
+	}
+	if err := CheckSequenceLength(8, unbounded); err != nil {
+		t.Fatalf("small unbounded rejected: %v", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 )
@@ -159,6 +160,9 @@ func (a *Authenticator) SharedSecret(peerPublic []byte) ([]byte, error) {
 	secret, err := a.private.ECDH(peer)
 	if err != nil {
 		return nil, fmt.Errorf("auth: derive secret: %w", errors.Join(err, ErrHandshakeFailed))
+	}
+	if subtle.ConstantTimeCompare(secret, make([]byte, len(secret))) == 1 {
+		return nil, fmt.Errorf("auth: peer yielded zero shared secret: %w", ErrHandshakeFailed)
 	}
 
 	return secret, nil

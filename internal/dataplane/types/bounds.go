@@ -386,6 +386,11 @@ func CheckSequenceLength(n uint, bound SequenceBound) error {
 		if n > upper {
 			return fmt.Errorf("types: sequence len %d above bound %d", n, upper)
 		}
+	} else if uint64(n) > uint64(maxSequenceElements) {
+		// Unbounded sequences still respect the global decode cap so a
+		// huge in-memory value cannot pass validation only to OOM the
+		// encoder or a peer decoder.
+		return fmt.Errorf("types: sequence len %d exceeds cap %d: %w", n, maxSequenceElements, ErrInvalid)
 	}
 	return nil
 }

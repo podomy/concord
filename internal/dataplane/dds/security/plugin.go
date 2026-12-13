@@ -571,6 +571,30 @@ func (s *Suite) IdentityTrustPool() *x509.CertPool {
 	return s.identityPool
 }
 
+// RevokedSet returns a copy of the revoked issuer-plus-serial set for
+// handshake use. Empty means no revocations loaded. Callers pass it to
+// auth.Manager.SetRevoked so handshake verification and secret release
+// consult revocation on every step, not just the data path.
+func (s *Suite) RevokedSet() map[string]struct{} {
+	if s == nil || !s.Enabled() {
+		return nil
+	}
+
+	_, _, _, ok, _ := s.verifiedState()
+	if !ok {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := make(map[string]struct{}, len(s.revoked))
+	for key := range s.revoked {
+		out[key] = struct{}{}
+	}
+	return out
+}
+
 // Enabled reports whether deny-default is active.
 func (s *Suite) Enabled() bool {
 	return s != nil && s.enabled

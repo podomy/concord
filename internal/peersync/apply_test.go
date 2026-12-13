@@ -13,6 +13,8 @@ import (
 	"github.com/podomy/concord/internal/journal"
 	"github.com/podomy/concord/internal/journalreader"
 	"github.com/podomy/concord/internal/journalview"
+	"github.com/podomy/concord/internal/kvstore"
+	"github.com/podomy/concord/internal/workload"
 )
 
 // ApplyEvents skips ids already in the index and records new ones once.
@@ -103,4 +105,50 @@ func (c *countingView) Apply(context.Context, journal.Event) error {
 
 func (c *countingView) Rebuild(context.Context, journalreader.Reader) error {
 	return nil
+}
+
+// Shape-invalid known payloads skip instead of wedging the cursor:
+// the page advances past poison instead of retrying it forever.
+func TestApplyEventsSkipsPoisonShape(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	kv, err := kvstore.OpenDBPath(dir + "/test.db")
+	if err != nil {
+		t.Fatalf("open kv: %v", err)
+	}
+	t.Cleanup(func() { _ = kv.Close() }) //nolint:errcheck // best-effort test cleanup
+	j, err := journal.OpenJSONLPath(dir + "/journal.jsonl")
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	t.Cleanup(func() { _ = j.Close() }) //nolint:errcheck // best-effort test cleanup
+	views := []journalview.View{journalview.NewWorkloads(kv)}
+	byID := journalview.NewEventsByID(kv)
+
+	poison := journal.Event{
+		ID:      uuid.New(),
+		Type:    journalview.EventTypePeerKeyPinned,
+		NodeID:  uuid.New(),
+		Payload: json.RawMessage(`{"node_id":"00000000-0000-0000-0000-000000000000"}`),
+	}
+	goodSpec := workload.Spec{ID: uuid.New(), Image: "x"}
+	goodBytes, err := json.Marshal(goodSpec)
+	if err != nil {
+		t.Fatalf("marshal spec: %v", err)
+	}
+	good := journal.Event{
+		ID:      uuid.New(),
+		Type:    journalview.EventTypeWorkloadSpec,
+		NodeID:  uuid.New(),
+		Payload: goodBytes,
+	}
+	applied, err := ApplyEvents(ctx, j, views, byID, []journal.Event{poison, good})
+	if err != nil {
+		t.Fatalf("apply with poison: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("applied = %d, want 1 (poison skipped)", applied)
+	}
 }

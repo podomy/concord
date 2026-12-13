@@ -244,13 +244,15 @@ func livelinessNoConstraint(d Duration) bool {
 // LivelinessTracker watches one writer aliveness contract with lease expiry.
 //
 // Kind selects the assert path: automatic asserts on every sample through
-// RecordSampleAt, manual by topic asserts only through AssertManualAt. Hysteresis
+// RecordSampleAt, manual by topic asserts only through AssertManualAt, and
+// manual by participant only through AssertParticipantAt. Hysteresis
 // separates stale from expired: stale at one lease, expired at two leases,
 // so one late assert recovers from stale without flapping expired. Every
 // stage change bumps generation once; repeats in one stage never bump, so
 // one outage yields one stale plus one expired edge, never one per poll.
-// Backward time rebases quietly to alive with no bump, matching
-// DeadlineTracker rebase and graph stale sequence rules. Times are caller
+// Backward time rebases to alive through the normal transition, bumping
+// iff the stage changes, matching StateAt; DeadlineTracker has no
+// generation so its rebase is bump-free. Times are caller
 // supplied nanoseconds for determinism; SetClock installs an optional wall
 // source for Now variants. The zero value is quiet with an unspecified
 // lease that never expires. Do not copy a tracker after first use.

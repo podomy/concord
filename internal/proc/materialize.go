@@ -67,7 +67,7 @@ func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, des
 	}
 	bin, err := BinaryPath(spec)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("stage files binary: %w", err)
 	}
 	staging := dest + ".new"
 	old := dest + ".old"

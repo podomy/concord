@@ -92,3 +92,23 @@ func TestAckWaitCtxBoundsOnlyDeadlineless(t *testing.T) {
 		t.Fatal("context with deadline must pass through unchanged")
 	}
 }
+
+// Close counts queued samples as dropped so close-after-publish never
+// loses bytes silently.
+func TestMemoryConnCloseCountsQueued(t *testing.T) {
+	t.Parallel()
+
+	conn := newMemoryConn()
+	ctx := context.Background()
+	for i := range 5 {
+		if err := conn.Publish(ctx, "concord/0/rt/a", 0, false, []byte{0x01}, Properties{}); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := conn.Dropped(); got != 5 {
+		t.Fatalf("Dropped() = %d, want 5", got)
+	}
+}

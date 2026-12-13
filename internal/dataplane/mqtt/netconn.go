@@ -836,6 +836,11 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 
 		return fmt.Errorf("mqtt: packet id %d already in use", id)
 	}
+	if _, ok := c.inflight[id]; ok {
+		c.mu.Unlock()
+
+		return fmt.Errorf("mqtt: packet id %d already in use", id)
+	}
 	c.waiters[id] = ack
 	c.mu.Unlock()
 
@@ -852,9 +857,11 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 		return err
 	}
 
+	waitCtx, cancel := ackWaitCtx(ctx)
+	defer cancel()
 	select {
-	case <-ctx.Done():
-		err := ctx.Err()
+	case <-waitCtx.Done():
+		err := waitCtx.Err()
 
 		return fmt.Errorf("mqtt: subscribe ack context: %w", err)
 	case err := <-ack:
@@ -914,6 +921,11 @@ func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 
 		return fmt.Errorf("mqtt: packet id %d already in use", id)
 	}
+	if _, ok := c.inflight[id]; ok {
+		c.mu.Unlock()
+
+		return fmt.Errorf("mqtt: packet id %d already in use", id)
+	}
 	c.waiters[id] = ack
 	c.mu.Unlock()
 
@@ -930,9 +942,11 @@ func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 		return err
 	}
 
+	waitCtx, cancel := ackWaitCtx(ctx)
+	defer cancel()
 	select {
-	case <-ctx.Done():
-		err := ctx.Err()
+	case <-waitCtx.Done():
+		err := waitCtx.Err()
 
 		return fmt.Errorf("mqtt: unsubscribe ack context: %w", err)
 	case err := <-ack:

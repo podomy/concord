@@ -462,11 +462,13 @@ func (c *netConn) receiveQoS2(packet PublishPacket) {
 // PUBCOMP converges without a second enqueue. PUBREL never enqueues.
 func (c *netConn) dispatchPubRel(packet []byte) {
 	if _, err := decodeAckBody(packet); err != nil {
+		c.noteMalformedDrop("pubrel", err)
 		return
 	}
 
 	id, err := decodeAckID(packet, packetPubRel)
 	if err != nil {
+		c.noteMalformedDrop("pubrel", err)
 		return
 	}
 
@@ -481,6 +483,7 @@ func (c *netConn) dispatchPubRel(packet []byte) {
 func (c *netConn) dispatchAck(packet []byte) {
 	id, err := decodeAckID(packet, packet[0]>>4)
 	if err != nil {
+		c.noteMalformedDrop("ack", err)
 		return
 	}
 

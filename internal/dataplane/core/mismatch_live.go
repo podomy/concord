@@ -77,15 +77,21 @@ func (r *LiveMismatchReporter) Emit(topic, publisher, subscriber string, offered
 	if r == nil {
 		return events
 	}
+	// Clone under lock, then record and log outside: the sink must not
+	// run while holding r.mu, or a reentrant sink calling Counter or
+	// Emit would deadlock on the non-reentrant mutex.
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.counter == nil {
-		r.counter = NewMismatchCounter()
+	counter := r.counter
+	if counter == nil {
+		counter = NewMismatchCounter()
+		r.counter = counter
 	}
+	logFn := r.log
+	r.mu.Unlock()
 	for _, e := range events {
-		r.counter.Record(e)
-		if r.log != nil {
-			r.log(e.LogLine())
+		counter.Record(e)
+		if logFn != nil {
+			logFn(e.LogLine())
 		}
 	}
 	return events
@@ -103,9 +109,10 @@ func (r *LiveMismatchReporter) EmitDeadlineAlert(alert DeadlineAlert) string {
 		return line
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.log != nil {
-		r.log(line)
+	logFn := r.log
+	r.mu.Unlock()
+	if logFn != nil {
+		logFn(line)
 	}
 	return line
 }

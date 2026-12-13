@@ -60,6 +60,10 @@ func (b *Backend) SetSecuritySuite(suite *ddssecurity.Suite, manager *auth.Manag
 		if pool := suite.IdentityTrustPool(); pool != nil {
 			manager.SetTrustPool(pool)
 		}
+		// Populate revocation alongside trust: without this the
+		// manager-side checks run on an empty set and a revoked peer
+		// still completes the handshake.
+		manager.SetRevoked(suite.RevokedSet())
 	}
 
 	if store != nil {
@@ -110,6 +114,22 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 
 	if err := checkSecureIdentityMaterial(cert, privPEM); err != nil {
 		return err
+	}
+
+	// Chain the local certificate when a trust pool is installed: an
+	// expired check plus key match is not enough, since a self-signed or
+	// foreign-CA certificate would otherwise sign handshake replies that
+	// the data path later refuses. No suite yet means no pool, so the
+	// handshake-time verification remains the gate.
+	b.mu.RLock()
+	suite := b.secSuite
+	b.mu.RUnlock()
+	if suite != nil {
+		if pool := suite.IdentityTrustPool(); pool != nil {
+			if err := auth.ValidateIdentity(cert, pool, time.Now(), ""); err != nil {
+				return fmt.Errorf("dds: secure identity chain: %w", err)
+			}
+		}
 	}
 
 	prefix, err := auth.AdjustedGUIDPrefix(cert)

@@ -495,7 +495,7 @@ func (c *noiseConn) Read(p []byte) (int, error) {
 	defer c.recvMu.Unlock()
 
 	for len(c.pending) == 0 {
-		if c.emptyFrames > maxEmptyFramesTotal {
+		if c.emptyFrames >= maxEmptyFramesTotal {
 			return 0, fmt.Errorf("noise read: %d cumulative empty frames", c.emptyFrames)
 		}
 		frame, err := readFrame(c.conn, maxTransportFrame)

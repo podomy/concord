@@ -399,6 +399,9 @@ func (m *Manager) NoteInbound(remote string, messageID uint64) error {
 		return fmt.Errorf("auth: replay message %d from %s: %w", messageID, remote, ErrStaleHandshake)
 	}
 
+	if len(session.Seen) >= maxSeenHandshakeIDs {
+		return m.failLocked(session, errTooManyHandshakeIDs)
+	}
 	session.Seen[messageID] = struct{}{}
 
 	return nil
@@ -719,6 +722,7 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 	session.Challenge2 = challenge2
 	session.PeerPublic = append([]byte(nil), request.DH1...)
 	session.PeerCertDER = append([]byte(nil), request.IdentityCert...)
+	clearBytes(session.Secret)
 	session.Secret = secret
 	session.Result = ValidationPendingMessage
 	session.LastOutboundID = msgID
@@ -977,6 +981,7 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 	session.ReplyPData = append([]byte(nil), reply.ParticipantData...)
 	session.ReplyDSign = reply.SignAlgo
 	session.ReplyKAgree = reply.KeyAgreeAlgo
+	clearBytes(session.Secret)
 	session.Secret = secret
 	session.State = StateAuthenticated
 	session.Result = ValidationOKFinalMessage
