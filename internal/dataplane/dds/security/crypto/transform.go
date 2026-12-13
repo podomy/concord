@@ -119,8 +119,18 @@ func sessionNonce(session uint32, suffix uint64) [12]byte {
 // The bound keeps a busy receiver from growing memory without limit.
 // Eviction reopens the replay window for the evicted nonce, so the
 // value stays large enough that reuse of an evicted session plus
-// suffix pair is impractical while the key is live.
+// suffix pair is impractical while the key is live. Session
+// monotonicity below closes the rest: once a newer session arrives,
+// older sessions reject outright instead of racing eviction.
 const MaxSeenEntries = 1 << 16
+
+// streamKey names one sender plus key plus revision stream for session
+// floor tracking.
+type streamKey struct {
+	sender   [16]byte
+	keyID    uint32
+	revision uint32
+}
 
 // Transform encrypts DATA payloads with AES-GCM session keys.
 type Transform struct {
@@ -134,6 +144,11 @@ type Transform struct {
 	order []string
 	// start is the first live entry in order.
 	start int
+	// minSession floors accepted sessions per stream. Sessions advance
+	// monotonically per sender, so anything below the floor is a replay
+	// of a rolled-over session and fails closed even if its nonce fell
+	// out of the window.
+	minSession map[streamKey]uint32
 }
 
 // NewTransform returns a transform over one store.
@@ -283,6 +298,10 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 	// same bytes cannot both pass the check. A failed decryption
 	// releases the claim because no plaintext was delivered.
 	t.mu.Lock()
+	if floor, ok := t.minSession[streamKey{sender: sender, keyID: keyID, revision: revision}]; ok && header.SessionID < floor {
+		t.mu.Unlock()
+		return nil, fmt.Errorf("crypto: replay from superseded session %d: %w", header.SessionID, ErrReplay)
+	}
 	if _, seen := t.seen[key]; seen {
 		t.mu.Unlock()
 
@@ -292,6 +311,7 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 	t.seen[key] = struct{}{}
 	t.order = append(t.order, key)
 	t.evictLocked()
+	stream := streamKey{sender: sender, keyID: keyID, revision: revision}
 	t.mu.Unlock()
 
 	nonce := sessionNonce(header.SessionID, suffix)
@@ -299,6 +319,7 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 
 	plaintext, err := openWithKey(master.SenderKey, master.Salt, master.Kind, header.SessionID, nonce, fullAAD, ciphertext)
 	if err == nil {
+		t.advanceFloor(stream, header.SessionID)
 		return plaintext, nil
 	}
 
@@ -307,6 +328,7 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 	if len(master.ReceiverKey) != 0 {
 		plaintext, err = openWithKey(master.ReceiverKey, master.Salt, master.Kind, header.SessionID, nonce, fullAAD, ciphertext)
 		if err == nil {
+			t.advanceFloor(stream, header.SessionID)
 			return plaintext, nil
 		}
 	}
@@ -314,6 +336,20 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 	t.releaseClaim(key)
 
 	return nil, fmt.Errorf("crypto: gcm open: %w", senderErr)
+}
+
+// advanceFloor records a successfully decoded session as the new floor:
+// later headers carrying an older session are replays of a rolled-over
+// epoch and fail closed even if their nonces fell out of the window.
+func (t *Transform) advanceFloor(stream streamKey, session uint32) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.minSession == nil {
+		t.minSession = make(map[streamKey]uint32)
+	}
+	if cur, ok := t.minSession[stream]; !ok || session > cur {
+		t.minSession[stream] = session
+	}
 }
 
 // openWithKey derives one session key and opens one payload.
