@@ -153,7 +153,7 @@ func decodext6bMapKeyBytes(kind RosTypeID, raw []byte, littleEndian bool) (any, 
 		return decodeUnsignedMapKey(dec, kind)
 	}
 	if isxt6bStringKeyKind(kind) {
-		return decodeStringMapKey(dec, raw, littleEndian)
+		return decodeStringMapKey(dec, kind)
 	}
 	return nil, fmt.Errorf("types: unsupported map key kind %s: %w", kind.String(), ErrInvalid)
 }
@@ -213,29 +213,15 @@ func readMapKey[T any](dec *Decoder, read func(*Decoder) (T, error)) (any, error
 	return v, nil
 }
 
-// decodeStringMapKey decodes narrow keys with wstring fallback.
-func decodeStringMapKey(dec *Decoder, raw []byte, littleEndian bool) (any, error) {
-	v, err := dec.ReadString()
-	if err == nil {
-		return v, nil
+// decodeStringMapKey decodes one string map key strictly by kind,
+// mirroring readStringMapKeyByKind: wstring kinds read wide, everything
+// else reads narrow. No fallback: a check that accepts what the reader
+// rejects would pass order checks on keys that fail decode.
+func decodeStringMapKey(dec *Decoder, kind RosTypeID) (any, error) {
+	if kind == RosTypeWString {
+		return dec.ReadWString()
 	}
-	return decodeWStringMapKeyFallback(raw, littleEndian, err)
-}
-
-// decodeWStringMapKeyFallback retries a failed narrow read as wstring.
-func decodeWStringMapKeyFallback(raw []byte, littleEndian bool, firstErr error) (any, error) {
-	hdr := EncodeHeader(littleEndian)
-	wire := append([]byte(nil), hdr[:]...)
-	wire = append(wire, raw...)
-	dec2, err := NewDecoder(wire)
-	if err != nil {
-		return nil, firstErr
-	}
-	ws, err := dec2.ReadWString()
-	if err != nil {
-		return nil, firstErr
-	}
-	return ws, nil
+	return dec.ReadString()
 }
 
 // CheckMapEntriesxt6bOrdered enforces numeric order on decoded map keys.

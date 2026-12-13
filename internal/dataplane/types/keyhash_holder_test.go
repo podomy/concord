@@ -131,32 +131,100 @@ func checkHolderInterFieldPad(t *testing.T, le bool) {
 }
 
 // checkKeyUint64Negative pins unsigned reject plus signed sign-extension.
+// checkKeyUint64Negative pins unsigned reject plus signed sign-extension.
 func checkKeyUint64Negative(t *testing.T) {
 	t.Helper()
-	if _, ok := toUint64(int(-1)); ok {
-		t.Fatal("toUint64 negative int accepted, want rejection")
+	checkUint64Rejects(t)
+	checkUint64Accepts(t)
+	checkUint32Bounds(t)
+	checkInt64Bounds(t)
+	checkKeyHolderSign(t)
+}
+
+func checkUint64Rejects(t *testing.T) {
+	t.Helper()
+	for _, v := range []any{int(-1), int8(-1), int16(-1), int32(-1), int64(-1)} {
+		if _, ok := toUint64(v); ok {
+			t.Fatalf("toUint64(%v) accepted, want rejection", v)
+		}
 	}
-	if _, ok := toUint64(int32(-1)); ok {
-		t.Fatal("toUint64 negative int32 accepted, want rejection")
+	for _, v := range []any{int(-1), int64(1) << 40, uint64(1) << 40} {
+		if _, ok := toUint32(v); ok {
+			t.Fatalf("toUint32(%v) accepted, want rejection", v)
+		}
 	}
-	if _, ok := toUint64(int64(-1)); ok {
-		t.Fatal("toUint64 negative int64 accepted, want rejection")
+	if v, ok := toUint32(uint32(1) << 31); !ok || v != 1<<31 {
+		t.Fatalf("toUint32(1<<31) = %d %v, want 2147483648 true", v, ok)
 	}
-	v, ok := toInt64(int32(-1))
-	if !ok || v != -1 {
-		t.Fatalf("toInt64 int32 -1 got %d %v, want -1 true", v, ok)
+}
+
+func checkUint64Accepts(t *testing.T) {
+	t.Helper()
+	acceptU64 := []struct {
+		in   any
+		want uint64
+	}{
+		{uint16(0xFFFF), 0xFFFF},
+		{uint8(0xFF), 0xFF},
+		{int(42), 42},
 	}
-	if _, ok := toInt64(uint64(0x7FFFFFFFFFFFFFFF)); !ok {
-		t.Fatal("toInt64 max int64 rejected")
+	for _, tc := range acceptU64 {
+		if got, ok := toUint64(tc.in); !ok || got != tc.want {
+			t.Fatalf("toUint64(%v) = %d %v, want %d true", tc.in, got, ok, tc.want)
+		}
 	}
-	if _, ok := toInt64(uint64(0x8000000000000000)); ok {
-		t.Fatal("toInt64 overflow uint64 accepted, want rejection")
+	acceptU32 := []struct {
+		in   any
+		want uint32
+	}{
+		{int16(1234), 1234},
+		{uint16(35000), 35000},
 	}
-	if _, ok := toInt64(uint64(0xFFFFFFFFFFFFFFFF)); ok {
-		t.Fatal("toInt64 max uint64 accepted, want rejection")
+	for _, tc := range acceptU32 {
+		if got, ok := toUint32(tc.in); !ok || got != tc.want {
+			t.Fatalf("toUint32(%v) = %d %v, want %d true", tc.in, got, ok, tc.want)
+		}
 	}
-	_, err := SerializeKeyHolder([]KeyField{{Name: "u", Kind: RosTypeUint64, Value: int(-1)}}, true)
-	if err == nil {
+}
+
+func checkUint32Bounds(t *testing.T) {
+	t.Helper()
+	for _, v := range []any{uint64(1) << 40, uint32(1) << 31, int64(1) << 40} {
+		if _, ok := toInt32(v); ok {
+			t.Fatalf("toInt32(%v) accepted, want rejection", v)
+		}
+	}
+}
+
+func checkInt64Bounds(t *testing.T) {
+	t.Helper()
+	acceptI64 := []struct {
+		in   any
+		want int64
+	}{
+		{int32(-1), -1},
+		{int8(-8), -8},
+		{uint16(0xFFFF), 0xFFFF},
+		{uint64(0x7FFFFFFFFFFFFFFF), 0x7FFFFFFFFFFFFFFF},
+	}
+	for _, tc := range acceptI64 {
+		if got, ok := toInt64(tc.in); !ok || got != tc.want {
+			t.Fatalf("toInt64(%v) = %d %v, want %d true", tc.in, got, ok, tc.want)
+		}
+	}
+	for _, v := range []any{uint64(0x8000000000000000), uint64(0xFFFFFFFFFFFFFFFF)} {
+		if _, ok := toInt64(v); ok {
+			t.Fatalf("toInt64(%v) accepted, want rejection", v)
+		}
+	}
+	if _, ok := toInt64(int32(-1)); !ok {
+		t.Fatal("toInt64 int32 -1 rejected")
+	}
+}
+
+func checkKeyHolderSign(t *testing.T) {
+	t.Helper()
+	if _, err := SerializeKeyHolder([]KeyField{{Name: "u", Kind: RosTypeUint64, Value: int(-1)}}, true); err == nil {
 		t.Fatal("unsigned key negative accepted, want rejection")
 	}
 	raw, err := SerializeKeyHolder([]KeyField{{Name: "s", Kind: RosTypeInt64, Value: int32(-1)}}, true)
