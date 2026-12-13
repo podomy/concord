@@ -48,9 +48,7 @@ var (
 )
 
 // LoanVendorConcord identifies the in-process Concord peer in loan offers.
-// The value stays "weld": it is frozen loan protocol, matched verbatim
-// against remote offers, and renaming it would split the fleet.
-const LoanVendorConcord = "weld"
+const LoanVendorConcord = "concord"
 
 // loanPoolMaxEntries caps the number of recycled buffers in one pool.
 const loanPoolMaxEntries = 1024

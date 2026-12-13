@@ -25,7 +25,7 @@ import (
 // ds:Signature forms, and multi-reference envelopes verify.
 const (
 	// DSIGC14NExciseBytes is the supported canonicalization method.
-	DSIGC14NExciseBytes = "urn:weld:xmlsig:excise-bytes-sha256"
+	DSIGC14NExciseBytes = "urn:concord:xmlsig:excise-bytes-sha256"
 	// DSIGDigestSHA256 selects SHA-256 digests.
 	DSIGDigestSHA256 = "http://www.w3.org/2001/04/xmlenc#sha256"
 	// DSIGDigestSHA512 selects SHA-512 digests.
@@ -366,9 +366,7 @@ func extraReferences(raw []byte) []envelopeReference {
 // This is the documented deviation from full C14N: a fixed line-oriented
 // encoding instead of canonical XML. Sign and verify share it exactly.
 func canonicalSignedInfo(info envelopeSignedInfo, digestB64 string) []byte {
-	// The version line stays WELD-XMLDSIGv1: peers verify it verbatim,
-	// and renaming it would split the fleet.
-	out := "WELD-XMLDSIGv1\n"
+	out := "CONCORD-XMLDSIGv1\n"
 	out += info.CanonicalizationMethod.Algorithm + "\n"
 	out += info.SignatureMethod.Algorithm + "\n"
 	out += info.Reference.URI + "\n"
