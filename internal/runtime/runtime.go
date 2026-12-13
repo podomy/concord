@@ -135,7 +135,7 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 		abort()
 		return err
 	}
-	hintCh, cleanupHints := attachHintBus(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, &bg)
+	hintCh, cleanupHints := attachHintBus(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, nodeConfig.MQTTBroker, &bg)
 	defer cleanupHints()
 	localAddr, _ := peerService.LocalAddr() //nolint:errcheck // invalid address disables announcements until the first round refreshes it
 	busSources, cleanupDiscovery := attachBusDiscovery(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, nodeConfig.MQTTBroker, localAddr)
