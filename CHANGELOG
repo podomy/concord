@@ -8,6 +8,10 @@ Unreleased
   source never stops the others. MQTT needs a broker, provisioned once
   with concord --mqtt-broker. Pinned by tests including a live DDS
   round trip.
+- Hints ride both planes: every journal hint publishes over DDS and,
+  when a broker is provisioned, over MQTT too, with one relay per
+  plane into the same coalesced channel. Pinned by fan-out and
+  fan-in tests.
 
 - Hint bus is in-tree: the DDS plus MQTT dataplane
   (internal/dataplane) merged from weld history with ROS interop
