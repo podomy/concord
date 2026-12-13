@@ -152,6 +152,9 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 	s.httpServer = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	s.listener = l
 	s.socketPath = socketPath
@@ -159,9 +162,12 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 
 	s.logger.Info("local ipc server listening", logs.String("socket", socketPath))
 
-	// Background serve loop.
+	// Background serve loop. The server and listener bind here, not
+	// through the struct: Shutdown may nil the fields for a later
+	// restart while this goroutine is still starting.
+	srv, ln := s.httpServer, l
 	go func() {
-		if err := s.httpServer.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			s.logger.Error("ipc http serve failed", logs.Error(err))
 		}
 	}()
@@ -206,6 +212,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("remove socket file %s: %w", s.socketPath, err))
 		}
 	}
+
+	// Release everything Shutdown consumed so a later Start rebinds
+	// instead of failing on a stale listener; closed stays set until
+	// Start clears it for the new run.
+	s.httpServer = nil
+	s.listener = nil
+	s.socketPath = ""
 
 	s.logger.Info("local ipc server stopped")
 

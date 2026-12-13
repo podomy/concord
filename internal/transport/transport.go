@@ -31,6 +31,7 @@ func Start(
 	parcel []byte,
 	verify Verifier,
 	index *offsetIndex,
+	bg *sync.WaitGroup,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
@@ -62,9 +63,10 @@ func Start(
 
 	// Fill the index in the background: one full scan in small batches.
 	// Requests serve through the full-scan fallback until it catches up,
-	// so serving never waits for the build.
+	// so serving never waits for the build. Tracked so shutdown drains
+	// it before the store closes.
 	if index != nil {
-		go buildSyncIndex(ctx, logger, index)
+		bg.Go(func() { buildSyncIndex(ctx, logger, index) })
 	}
 
 	// Stop when runtime shuts down. WithoutCancel keeps a live parent after ctx ends
@@ -81,11 +83,14 @@ func Start(
 	}()
 
 	// Serve in background. Serve blocks until shutdown closes the listener.
-	go func() {
+	// Tracked so shutdown drains it before the store closes; the
+	// shutdown watcher above stays untracked because it is what ends
+	// this loop.
+	bg.Go(func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			logger.Error("serve noise", logs.Error(err))
 		}
-	}()
+	})
 
 	return nil
 }

@@ -67,17 +67,15 @@ func decodeBody(w http.ResponseWriter, r *http.Request, target any) bool {
 	dec.DisallowUnknownFields()
 	err := dec.Decode(target)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return false
 	}
 	var extra json.RawMessage
 	err = dec.Decode(&extra)
 	if err != io.EOF {
-		if err == nil {
-			writeError(w, http.StatusBadRequest, "invalid request body: trailing data after JSON value")
-		} else {
-			writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
-		}
+		// The decoder detail (field names, offsets) stays server side:
+		// it oracles request shape to unauthenticated callers.
+		writeError(w, http.StatusBadRequest, "invalid request body: trailing data after JSON value")
 		return false
 	}
 	return true

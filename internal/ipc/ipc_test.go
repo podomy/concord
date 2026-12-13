@@ -559,6 +559,51 @@ func TestIPCServerGracefulShutdown(t *testing.T) {
 	}
 }
 
+// A server shuts down cleanly and starts again on the same socket: the
+// shutdown releases the listener so a restart rebinds instead of
+// failing on stale state.
+func TestIPCServerRestartAfterShutdown(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	socketPath := filepath.Join(tempDir, "restart.sock")
+	dbPath := filepath.Join(tempDir, "test.db")
+	journalPath := filepath.Join(tempDir, "journal.jsonl")
+
+	kv, err := kvstore.OpenDBPath(dbPath)
+	if err != nil {
+		t.Fatalf("open kv store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kv.Close() //nolint:errcheck // best-effort test cleanup
+	})
+	j, err := journal.OpenJSONLPath(journalPath)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = j.Close() //nolint:errcheck // best-effort test cleanup
+	})
+	workloads := journalview.NewWorkloads(kv)
+	views := []journalview.View{workloads}
+
+	server := ipc.NewServer(uuid.New(), j, views, workloads, nil, logs.NewNop(), nil)
+
+	ctx := t.Context()
+	if err := server.Start(ctx, socketPath); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	if err := server.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if err := server.Start(ctx, socketPath); err != nil {
+		t.Fatalf("restart after shutdown: %v", err)
+	}
+	if err := server.Shutdown(context.Background()); err != nil {
+		t.Fatalf("second shutdown: %v", err)
+	}
+}
+
 // A resubmission closing a dependency loop is rejected: cycles would
 // stall every member of the loop forever.
 func TestIPCSubmitRejectsDependencyCycle(t *testing.T) {

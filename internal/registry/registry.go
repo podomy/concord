@@ -123,8 +123,10 @@ func (r *Registry) Store() *blob.Store {
 // Start binds all interfaces and serves in the background. Loopback
 // clients use 127.0.0.1 and peer sync dials this same port from other
 // nodes, so the 0.0.0.0 bind is intentional. When ctx is cancelled the
-// server shuts down.
-func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.MemberService, logger *logs.Logger) error {
+// server shuts down. Serve, peer monitoring, and the shutdown watcher
+// join the caller's WaitGroup so shutdown drains them before dependents
+// close.
+func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.MemberService, logger *logs.Logger, bg *sync.WaitGroup) error {
 	if logger == nil {
 		logger = logs.NewNop()
 	}
@@ -153,17 +155,19 @@ func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.Membe
 	// Track the listener so shutdown closes it even if it runs before
 	// Serve registers it: Server.Shutdown only closes tracked listeners.
 	r.ln = ln
-	go func() {
+	bg.Go(func() {
 		err := r.srv.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("registry serve", logs.Error(err))
 		}
-	}()
-	go r.monitorPeers(ctx, memberService, logger)
-	go func() {
+	})
+	bg.Go(func() {
+		r.monitorPeers(ctx, memberService, logger)
+	})
+	bg.Go(func() {
 		<-ctx.Done()
 		r.shutdown(ctx)
-	}()
+	})
 	return nil
 }
 

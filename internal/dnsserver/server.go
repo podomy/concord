@@ -8,6 +8,7 @@ package dnsserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -289,8 +290,12 @@ func Start(ctx context.Context, memberService *peerdiscovery.MemberService, logg
 	}
 
 	dnsMu.Lock()
+	defer dnsMu.Unlock()
+	if dnsSrv != nil {
+		_ = pc.Close()                                   //nolint:errcheck // listener owned by the running server; Start fails here
+		return errors.New("dns: server already started") //nolint:wrapcheck // plain sentinel, no wrap target
+	}
 	dnsSrv = srv
-	dnsMu.Unlock()
 
 	// Graceful shutdown: take the handle so Stop and cancel cannot both
 	// shut down, which would log a spurious already-stopped error.
