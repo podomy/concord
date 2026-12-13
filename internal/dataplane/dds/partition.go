@@ -6,7 +6,7 @@
 // This file implements DDS partition QoS for discovery: name validation,
 // POSIX fnmatch style wildcard matching, the PID_PARTITION parameter codec,
 // the partition-aware match outcome, and the partition-aware discovery key.
-// Weld currently announces no partition QoS (fixed userdata enclave, no
+// Concord currently announces no partition QoS (fixed userdata enclave, no
 // partition params), so without this matching a peer on another partition
 // would either leak traffic in or starve traffic out. Everything here is
 // pure: no socket, no index, no matcher edits. Wiring into SPDP announce,
@@ -197,7 +197,7 @@ func normalizePartitions(names []string) []string {
 // "sensor_*" meets offered "sensor_data". With no wildcards on either side
 // this reduces to byte equality. A bare "*" matches the default partition
 // "" because it matches the empty sequence; Fast-DDS 3.x changed this to
-// exclude default, Weld keeps POSIX fnmatch semantics.
+// exclude default, Concord keeps POSIX fnmatch semantics.
 func partitionPairMatches(a, b string) bool {
 	return PartitionPatternMatch(a, b) || PartitionPatternMatch(b, a)
 }

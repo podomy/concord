@@ -230,7 +230,7 @@ type MemoryStore struct {
 func NewMemoryStore(node string) *MemoryStore {
 	trimmed := strings.TrimSpace(node)
 	if trimmed == "" {
-		trimmed = "/weld"
+		trimmed = "/concord"
 	}
 	return &MemoryStore{
 		node:   trimmed,

@@ -61,7 +61,7 @@ type MemberSource interface {
 // blocks until ctx is cancelled.
 //
 // Hints wake the loop early. A hint carries a journal tip observed on the
-// weld bus and triggers the same pullTick as the ticker. Hints are
+// hint bus and triggers the same pullTick as the ticker. Hints are
 // advisory: a nil channel disables them and the ticker still converges.
 // The loop stays single threaded, so cursors need no locking.
 func RunPullLoop(

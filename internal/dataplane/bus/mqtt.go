@@ -114,7 +114,7 @@ func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (stri
 // DecodeTopic parses one MQTT wire topic back to domain, kind, and ROS name.
 //
 // The prefix argument is normalized the same way as EncodeTopic so empty
-// means the default weld root. The result round trips through EncodeTopic.
+// means the default concord root. The result round trips through EncodeTopic.
 func DecodeTopic(prefix, mqttTopic string) (uint32, Kind, string, error) {
 	domain, kind, rosTopic, err := mqtt.DecodeTopic(prefix, mqttTopic)
 	if err != nil {
@@ -149,7 +149,7 @@ func DecodeDiscoveryTopic(prefix, mqttTopic string) (uint32, string, Kind, strin
 
 // NormalizePrefix trims surrounding space and slashes from a prefix.
 //
-// Empty input returns the default weld root. The result never has leading
+// Empty input returns the default concord root. The result never has leading
 // or trailing slashes. It keeps inner slashes so hierarchical roots stay
 // valid.
 func NormalizePrefix(prefix string) string {

@@ -29,12 +29,12 @@ func TestDiscoveryTopicRoundTrip(t *testing.T) {
 func checkDiscoveryRoundTrip(t *testing.T, kind mqtt.Kind, rosTopic string) {
 	t.Helper()
 
-	wire, err := mqtt.EncodeDiscoveryTopic("weld", 42, "talker", kind, rosTopic)
+	wire, err := mqtt.EncodeDiscoveryTopic("concord", 42, "talker", kind, rosTopic)
 	if err != nil {
 		t.Fatalf("encode %s %s: %v", string(kind), rosTopic, err)
 	}
 
-	domain, participant, gotKind, gotROS, err := mqtt.DecodeDiscoveryTopic("weld", wire)
+	domain, participant, gotKind, gotROS, err := mqtt.DecodeDiscoveryTopic("concord", wire)
 	if err != nil {
 		t.Fatalf("decode %q: %v", wire, err)
 	}
@@ -71,13 +71,13 @@ func TestDiscoveryTopicRejectsBadInput(t *testing.T) {
 	}
 
 	for _, tc := range encodes {
-		_, err := mqtt.EncodeDiscoveryTopic("weld", 0, tc.participant, tc.kind, tc.ros)
+		_, err := mqtt.EncodeDiscoveryTopic("concord", 0, tc.participant, tc.kind, tc.ros)
 		if err == nil {
 			t.Fatalf("%s succeeded, want error", tc.name)
 		}
 	}
 
-	_, _, _, _, err := mqtt.DecodeDiscoveryTopic("weld", "weld/0/rt/chatter")
+	_, _, _, _, err := mqtt.DecodeDiscoveryTopic("concord", "other/0/rt/chatter")
 	if err == nil {
 		t.Fatalf("data topic as discovery succeeded, want error")
 	}
@@ -87,7 +87,7 @@ func TestDiscoveryTopicRejectsBadInput(t *testing.T) {
 func newAnnounceBackend(t *testing.T, ctx context.Context) *mqtt.Backend {
 	t.Helper()
 
-	backend, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "weld", QoS: 0, DomainID: 0})
+	backend, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "concord", QoS: 0, DomainID: 0})
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
 	}

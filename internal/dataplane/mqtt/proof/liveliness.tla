@@ -1,6 +1,6 @@
 ---- MODULE liveliness ----
 (*
-  Discovery plus liveliness generation ordering for weld MQTT.
+  Discovery plus liveliness generation ordering for concord MQTT.
 
   Go sources (read-only): backend.go ReportLiveliness with the
   lastGen/lastAlive watermarks, discovery.go endpointCache with

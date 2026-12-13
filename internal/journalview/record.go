@@ -49,7 +49,7 @@ func RecordNodeStarted(
 var notifyMu sync.RWMutex
 
 // notifyFn observes locally originated journal events after they commit.
-// Runtime sets it to publish a pull hint on the weld bus. It runs on the
+// Runtime sets it to publish a pull hint on the hint bus. It runs on the
 // recording goroutine, so it must never block. ApplyEvents uses
 // RecordEventSilent and never triggers it, which keeps relayed events
 // from rehinting. Nil means no hints.

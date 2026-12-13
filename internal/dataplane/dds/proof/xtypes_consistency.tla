@@ -1,6 +1,6 @@
 ---- MODULE xtypes_consistency ----
 (*
-  XTypes type-consistency safety for weld DDS (DDS-XTypes 1.4 7.6.3
+  XTypes type-consistency safety for concord DDS (DDS-XTypes 1.4 7.6.3
   assignability plus 7.3.4 TypeIdentifier equality, as pinned to the
   ROS RIHS01 hash used on the wire).
 
@@ -25,7 +25,7 @@
   - TypeIdentifier/EquivalenceHash (MD5 over marshalled TypeObject),
     Minimal/Complete TypeObject body parsing, TypeConsistencyEnforcement
     QoS is_assignable rules, and TypeLookup service: all rejected as
-    non-goals in typeobject.go, weld_cdr.h, sedp.go, rmw_weld README.
+    non-goals in typeobject.go, the C CDR layer, sedp.go, the RMW README.
   - XCDR2 emit, optional members, and mutable/appendable evolution:
     helpers exist (xcdr2.go, extensible.go) but plain encode stays
     XCDR1 FINAL.
@@ -52,13 +52,13 @@ TypeOK ==
   /\ matched \in BOOLEAN
 
 (*
-  Weld rule (exact-hash gate): endpoints match only when the RIHS01
+  Concord rule (exact-hash gate): endpoints match only when the RIHS01
   hashes are equal. Extensibility never widens a mismatched hash to
   a match; it only records whether the loan fast path is allowed
   (self-contained FINAL only). This is narrower than full XTypes
   assignability on purpose: no coercion without equal hashes.
 *)
-WeldAssignable ==
+ConcordAssignable ==
   /\ wHash = rHash
   /\ (wExt = "FINAL" /\ rExt = "FINAL" => wMembers = rMembers)
 
@@ -83,7 +83,7 @@ SetReader(h, e, m) ==
   /\ UNCHANGED <<wHash, wExt, wMembers>>
 
 TryMatch ==
-  /\ matched' = WeldAssignable
+  /\ matched' = ConcordAssignable
   /\ UNCHANGED <<wHash, rHash, wExt, rExt, wMembers, rMembers>>
 
 Next ==

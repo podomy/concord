@@ -5,7 +5,7 @@ package dds
 
 // Keyed topic support for CycloneDDS interop.
 //
-// Weld treats all topics as unkeyed on the publish and take paths. Peers
+// Concord treats all topics as unkeyed on the publish and take paths. Peers
 // may still send keyed DATA: the DATA submessage carries the Key flag
 // instead of the Data flag, inline QoS carries the 16 byte KeyHash PID
 // 0x0070 plus the 4 byte StatusInfo PID 0x0071, and SEDP announces the
@@ -33,7 +33,7 @@ import (
 
 // Keyed RTPS entity kinds.
 //
-// The kind byte is the last octet of the 4 byte entity id. Keyless Weld
+// The kind byte is the last octet of the 4 byte entity id. Keyless Concord
 // endpoints use 0x03 for writers and 0x04 for readers (see sedp.go); keyed
 // endpoints use 0x02 and 0x07 for the same roles per the RTPS spec.
 const (

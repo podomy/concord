@@ -1,6 +1,6 @@
 ---- MODULE sec_handshake ----
 (*
-  Secure handshake safety for weld DDS Security (Phase 2-4 code in
+  Secure handshake safety for concord DDS Security (Phase 2-4 code in
   internal/dataplane/dds/security/): one initiator A plus one
   responder B exchange request, reply, and final over the stateless
   builtin endpoints, derive session keys, then send protected DATA.

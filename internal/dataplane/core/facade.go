@@ -1,14 +1,14 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-// QoS worn as a facade: Weld speaks QoS on the wire and does not run a QoS
+// QoS worn as a facade: Concord speaks QoS on the wire and does not run a QoS
 // engine inside.
 //
-// A Weld endpoint advertises reliable plus transient local with a bounded
+// A Concord endpoint advertises reliable plus transient local with a bounded
 // keep last (see FacadeAdvertisedQoS), which satisfies every standard ROS
 // subscription, so matching almost never fails. The profile answers only
 // the matching question. Behavior comes from core: backpressure between
-// Weld endpoints instead of blind drops or unbounded growth, bounded
+// Concord endpoints instead of blind drops or unbounded growth, bounded
 // retention with explicit eviction for late joiners, and drop oldest with
 // lost counters on overflow. Deadlines are monitoring, firing alerts with
 // topic plus endpoint names, never silently unmatching a pair. Exotic
@@ -28,7 +28,7 @@ import (
 	"fmt"
 )
 
-// FacadeHistoryDepth is the bounded keep last depth Weld advertises on the
+// FacadeHistoryDepth is the bounded keep last depth Concord advertises on the
 // wire.
 //
 // Derivation: DefaultHistoryDepth is 10 (core normalized keep last when
@@ -71,7 +71,7 @@ const KeepAllRetentionBound = 1000
 // counting instead of growing without bound.
 const MaxHistoryCacheEntries = 100000
 
-// FacadeAdvertisedQoS returns the profile Weld advertises on the wire:
+// FacadeAdvertisedQoS returns the profile Concord advertises on the wire:
 // reliable plus transient local with a bounded keep last.
 //
 // Reliable offered to best effort requested flows, and transient local
@@ -121,7 +121,7 @@ func (p OverflowPolicy) String() string {
 // outrunning the consumer. Lost counts every applied drop so overflow stays
 // visible on the loud channel; silence is a defect, never a state.
 type DeliveryBehavior struct {
-	// Backpressure is true: core slows producers between Weld endpoints
+	// Backpressure is true: core slows producers between Concord endpoints
 	// instead of blind drops or unbounded growth. Callers honor the Push
 	// eviction report and slow the producer when it reports true.
 	Backpressure bool

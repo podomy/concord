@@ -582,7 +582,7 @@ func readReceiveBuffer(conn *net.UDPConn) (int, error) {
 
 // listenMeta binds the SPDP multicast receive socket and joins the group.
 // A zero port binds an ephemeral port for tests. It prefers the
-// reuse-port path so Weld coexists with vendor participants on one host,
+// reuse-port path so Concord coexists with vendor participants on one host,
 // and falls back to ListenMulticastUDP where that path is unavailable.
 func listenMeta(ctx context.Context, port int) (*net.UDPConn, error) {
 	group, err := spdpGroup()

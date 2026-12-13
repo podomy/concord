@@ -310,7 +310,7 @@ func TestLoanEligibilityMatrix(t *testing.T) {
 		} else if reason == "" {
 			t.Fatalf("%s refusal carries empty reason", name)
 		}
-		if ok, _ := NegotiateLoan(table, LoanPeerOffer{WantsLoan: true, InProcess: true, Vendor: LoanVendorWeld}); ok {
+		if ok, _ := NegotiateLoan(table, LoanPeerOffer{WantsLoan: true, InProcess: true, Vendor: LoanVendorConcord}); ok {
 			t.Fatalf("%s table negotiated true", name)
 		}
 	}
@@ -352,27 +352,27 @@ func TestLoanNegotiationTruthTable(t *testing.T) {
 	ineligible := loanStringTable()
 	cyclone := LoanPeerOffer{WantsLoan: true, InProcess: false, Vendor: "cyclonedds"}
 	fastrtps := LoanPeerOffer{WantsLoan: true, InProcess: false, Vendor: "fastrtps"}
-	remoteWeld := LoanPeerOffer{WantsLoan: true, InProcess: false, Vendor: LoanVendorWeld}
-	localWeld := LoanPeerOffer{WantsLoan: true, InProcess: true, Vendor: LoanVendorWeld}
+	remoteConcord := LoanPeerOffer{WantsLoan: true, InProcess: false, Vendor: LoanVendorConcord}
+	localConcord := LoanPeerOffer{WantsLoan: true, InProcess: true, Vendor: LoanVendorConcord}
 	localBare := LoanPeerOffer{WantsLoan: true, InProcess: true}
 	foreignLocal := LoanPeerOffer{WantsLoan: true, InProcess: true, Vendor: "cyclonedds"}
-	noOffer := LoanPeerOffer{WantsLoan: false, InProcess: true, Vendor: LoanVendorWeld}
+	noOffer := LoanPeerOffer{WantsLoan: false, InProcess: true, Vendor: LoanVendorConcord}
 	cases := []struct {
 		name  string
 		local *types.MessageMembers
 		peer  LoanPeerOffer
 		want  bool
 	}{
-		{"eligible-inprocess-weld", eligible, localWeld, true},
+		{"eligible-inprocess-concord", eligible, localConcord, true},
 		{"eligible-inprocess-bare", eligible, localBare, true},
 		{"eligible-cyclone", eligible, cyclone, false},
 		{"eligible-fastrtps", eligible, fastrtps, false},
-		{"eligible-remote-weld", eligible, remoteWeld, false},
+		{"eligible-remote-concord", eligible, remoteConcord, false},
 		{"eligible-foreign-local", eligible, foreignLocal, false},
 		{"eligible-no-offer", eligible, noOffer, false},
-		{"ineligible-inprocess-weld", ineligible, localWeld, false},
+		{"ineligible-inprocess-concord", ineligible, localConcord, false},
 		{"ineligible-cyclone", ineligible, cyclone, false},
-		{"nil-local", nil, localWeld, false},
+		{"nil-local", nil, localConcord, false},
 		{"nil-cyclone", nil, cyclone, false},
 	}
 	for _, tc := range cases {

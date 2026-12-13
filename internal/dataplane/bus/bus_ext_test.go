@@ -214,12 +214,12 @@ func checkMQTTDataTopic(t *testing.T, prefix string, domain uint32, kind bus.Kin
 func checkMQTTDiscoveryTopic(t *testing.T) {
 	t.Helper()
 
-	wire, err := bus.EncodeDiscoveryTopic("weld", 0, "talker", bus.KindData, "/chatter")
+	wire, err := bus.EncodeDiscoveryTopic("concord", 0, "talker", bus.KindData, "/chatter")
 	if err != nil {
 		t.Fatalf("encode discovery: %v", err)
 	}
 
-	domain, participant, kind, ros, err := bus.DecodeDiscoveryTopic("weld", wire)
+	domain, participant, kind, ros, err := bus.DecodeDiscoveryTopic("concord", wire)
 	if err != nil {
 		t.Fatalf("decode discovery %q: %v", wire, err)
 	}
@@ -243,17 +243,17 @@ func checkMQTTDiscoveryTopic(t *testing.T) {
 
 // TestMQTTTopicCodecRoundTrip checks MQTT topic and discovery codecs.
 func TestMQTTTopicCodecRoundTrip(t *testing.T) {
-	checkMQTTDataTopic(t, "weld", 0, bus.KindData, "/chatter")
-	checkMQTTDataTopic(t, "weld", 2, bus.KindRequest, "/svc")
+	checkMQTTDataTopic(t, "concord", 0, bus.KindData, "/chatter")
+	checkMQTTDataTopic(t, "concord", 2, bus.KindRequest, "/svc")
 	checkMQTTDataTopic(t, "", 0, bus.KindReply, "/svc")
 	checkMQTTDiscoveryTopic(t)
 
 	normalized := bus.NormalizePrefix("")
-	if normalized != "weld" {
-		t.Fatalf("normalize empty = %q, want %q", normalized, "weld")
+	if normalized != "concord" {
+		t.Fatalf("normalize empty = %q, want %q", normalized, "concord")
 	}
 
-	normalized, err := bus.EncodeTopic("weld", 0, bus.KindData, "/chatter")
+	normalized, err := bus.EncodeTopic("concord", 0, bus.KindData, "/chatter")
 	if err != nil {
 		t.Fatalf("encode for prefix check: %v", err)
 	}

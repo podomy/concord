@@ -28,7 +28,7 @@ var _ dataplane.Backend = (*Backend)(nil)
 // more on exit. Extra user-property maps are never deep-copied on
 // Receive; treat them as read-only as they may share storage.
 type ConnMessage struct {
-	// Topic is the full MQTT topic such as weld/0/rt/chatter.
+	// Topic is the full MQTT topic such as concord/0/rt/chatter.
 	Topic string
 	// Payload holds the envelope bytes. Nil means empty.
 	Payload []byte

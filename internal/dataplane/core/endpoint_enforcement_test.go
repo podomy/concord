@@ -203,7 +203,7 @@ func assertReverseFlows(t *testing.T, offered, requested QoSProfile, label strin
 	if !ShouldRetainForLateJoiner(offered, requested) {
 		t.Fatalf("%s reverse with transient offer must retain", label)
 	}
-	pub, err := CreateEndpoint("/scan", "weld-pub", EndpointPublisher, offered, nil, false)
+	pub, err := CreateEndpoint("/scan", "concord-pub", EndpointPublisher, offered, nil, false)
 	if err != nil {
 		t.Fatalf("%s create publisher: %v", label, err)
 	}
@@ -218,7 +218,7 @@ func assertReverseFlows(t *testing.T, offered, requested QoSProfile, label strin
 		t.Fatalf("%s endpoints must retain", label)
 	}
 	r := NewLiveMismatchReporter(nil, nil)
-	deliver, events := r.CheckPair("/scan", "weld-pub", "ros-echo", offered, requested)
+	deliver, events := r.CheckPair("/scan", "concord-pub", "ros-echo", offered, requested)
 	if !deliver {
 		t.Fatalf("%s live pair must deliver, got %+v", label, events)
 	}
@@ -358,7 +358,7 @@ func checkDeadlineLapseKeepsDelivering(t *testing.T) {
 	t.Helper()
 	offered := FacadeAdvertisedQoS()
 	base := enforcementBase()
-	pub, err := CreateEndpoint("/scan", "weld-pub", EndpointPublisher, offered, nil, false)
+	pub, err := CreateEndpoint("/scan", "concord-pub", EndpointPublisher, offered, nil, false)
 	if err != nil {
 		t.Fatalf("create publisher: %v", err)
 	}

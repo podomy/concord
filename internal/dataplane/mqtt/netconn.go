@@ -145,7 +145,7 @@ type netConn struct {
 // keepAliveOf returns the effective keepalive, defaulting when zero.
 //
 // A zero keepalive, which would disable the mechanism per spec, maps
-// to the default instead: weld always runs the keepalive watchdog.
+// to the default instead: concord always runs the keepalive watchdog.
 func keepAliveOf(cfg MqttConfig) uint16 {
 	if cfg.KeepAliveSecs == 0 {
 		return DefaultKeepAliveSecs

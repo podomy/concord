@@ -20,7 +20,7 @@ import (
 // fallback that is never silent: when the domain is sim but no sim sample
 // has arrived, Now returns the fallback wall and UsingFallback reports true.
 // Sim second 1234 means tick 1234000000000 on every peer: JoinNanos and
-// SplitNanos convert without float, so Weld and rclcpp agree bit for bit.
+// SplitNanos convert without float, so Concord and rclcpp agree bit for bit.
 // Jump callbacks are ordered by registration id and invoked without holding
 // the state lock, so TF caches can clear without deadlock. Overload policy
 // is explicit: ShouldPublishClock gates /clock at ClockPublishPeriodNanos.
@@ -29,8 +29,8 @@ import (
 // for loud mismatch errors, and deadline rebase drives DeadlineTracker.
 //
 // Layer boundary: internal/time holds the generic Domain, Timer, and Fake
-// clock with no Weld dependencies and never imports internal/core. This
-// file holds Weld wiring only: ClockState wrapping ClockDomain, sim
+// clock with no Concord dependencies and never imports internal/core. This
+// file holds Concord wiring only: ClockState wrapping ClockDomain, sim
 // agreement, deadline rebase, and TF jump handling. Shared nanos math in
 // this package lives in tfAddSaturating defined here; TF callers use that
 // single definition and define no local copy.
@@ -49,7 +49,7 @@ const ClockHistoryDepth uint64 = 1
 // publishing at 40 Hz or on topic.
 const ClockPublishPeriodNanos int64 = 25000000
 
-// ClockQoS returns the profile Weld uses for /clock.
+// ClockQoS returns the profile Concord uses for /clock.
 //
 // Keep last depth one with best effort volatile matches the rclcpp clock
 // QoS: newest tick wins, late joiners take one sample, loss is acceptable
@@ -66,7 +66,7 @@ func ClockQoS() QoSProfile {
 
 // SimSecondToNanos converts whole sim seconds to nanoseconds exactly.
 //
-// Sim second 1234 returns 1234000000000, the same tick in Weld and in
+// Sim second 1234 returns 1234000000000, the same tick in Concord and in
 // rclcpp, because the conversion uses integer multiply with no float.
 // Totals beyond max int64 saturate to max int64. Negative input clamps to
 // zero because clock ticks are never negative.

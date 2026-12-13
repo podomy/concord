@@ -4,7 +4,7 @@
 // Package dds implements the DDS/RTPS wire transport.
 //
 // SECURITY_GAP: this file is honest tolerance only. It is NOT security.
-// Weld implements no DDS Security crypto and must never be described as
+// Concord implements no DDS Security crypto and must never be described as
 // secured. The following are explicitly NOT implemented here or anywhere
 // else in this repo:
 //   - Authentication handshake. No DDS:Auth:PKI-DH challenge or response,

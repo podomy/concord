@@ -76,7 +76,7 @@ func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (stri
 // DecodeTopic parses one MQTT wire topic back to domain, kind, and ROS name.
 //
 // The prefix argument is normalized the same way as EncodeTopic so empty
-// means the default weld root. The result round trips through EncodeTopic.
+// means the default concord root. The result round trips through EncodeTopic.
 // Wildcards, whitespace, bad domains, unknown kinds, and prefix mismatches
 // all return errors.
 func DecodeTopic(prefix, mqttTopic string) (uint32, Kind, string, error) {

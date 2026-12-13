@@ -45,7 +45,7 @@ func writePacket(conn net.Conn, packet []byte) error {
 //
 // The remaining length field is attacker controlled up to 256 MiB,
 // so an uncapped read allocates that much before the first body byte
-// arrives. The cap covers the largest sample weld itself can send: a
+// arrives. The cap covers the largest sample concord itself can send: a
 // 32 MiB payload plus a 64 KiB topic plus 32 max-size user properties
 // (about 38 MiB all told), with headroom. Anything larger is a
 // corrupt or hostile peer and fails loudly here.
@@ -365,7 +365,7 @@ func (c *netConn) handleReadError(ctx context.Context, failed net.Conn) bool {
 //
 // Only broker-to-client packets arrive here (PUBLISH, the ack family,
 // PINGRESP, DISCONNECT). There are no decoders for CONNECT, SUBSCRIBE,
-// PINGREQ, or client-sent AUTH by design: weld is the client and never
+// PINGREQ, or client-sent AUTH by design: concord is the client and never
 // receives them. Unknown types are ignored without effect.
 func (c *netConn) dispatchPacket(ctx context.Context, packet []byte) {
 	switch packet[0] >> 4 {
@@ -379,7 +379,7 @@ func (c *netConn) dispatchPacket(ctx context.Context, packet []byte) {
 		// No-op: noteRecv already stamped this packet before dispatch,
 		// which is all the keepalive needs.
 	case packetDisconnect:
-		// A broker DISCONNECT carries no state weld keeps, so any
+		// A broker DISCONNECT carries no state concord keeps, so any
 		// reason triggers the same reconnect as a socket drop. Only
 		// framing was validated on the way in; the reason code and
 		// properties are intentionally not inspected.

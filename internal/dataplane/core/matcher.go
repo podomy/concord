@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 // Package core implements transport free matching, QoS, routing, and state
-// machines for Weld.
+// machines for Concord.
 //
 // This file owns the RMW QoS profile model and the offered versus requested
 // (RxO) compatibility truth table shared by the DDS backend.

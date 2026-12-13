@@ -3,7 +3,7 @@
 
 // Durability-service QoS plus depth normalization for CycloneDDS interop.
 //
-// Weld advertises transient-local depth 100 on the wire (see
+// Concord advertises transient-local depth 100 on the wire (see
 // FacadeHistoryDepth in internal/core/facade.go) while CycloneDDS uses
 // depth 1 and negotiates durability-service (history kind and depth plus
 // resource limits). Late-joiner replay therefore differs cross vendor.
@@ -61,15 +61,15 @@ const (
 // An unset keep-last depth (zero) means something different per layer:
 // CycloneDDS maps it to 1, while core normalizes
 // to 10 before entity creation (see DefaultHistoryDepth in
-// internal/core/matcher.go) and the Weld facade advertises 100 (see
+// internal/core/matcher.go) and the Concord facade advertises 100 (see
 // FacadeHistoryDepth in internal/core/facade.go).
 const (
 	// CycloneUnsetDepth is the keep-last depth CycloneDDS assumes when unset.
 	CycloneUnsetDepth uint64 = 1
-	// WeldCoreUnsetDepth is the depth core normalizes an unset value to.
-	WeldCoreUnsetDepth uint64 = 10
-	// WeldFacadeDepth is the depth the Weld facade advertises on the wire.
-	WeldFacadeDepth uint64 = 100
+	// ConcordCoreUnsetDepth is the depth core normalizes an unset value to.
+	ConcordCoreUnsetDepth uint64 = 10
+	// ConcordFacadeDepth is the depth the Concord facade advertises on the wire.
+	ConcordFacadeDepth uint64 = 100
 	// UnknownVendorUnsetDepth is the fallback for unrecognized vendors.
 	//
 	// It matches the core normalized default so unknown peers converge
@@ -123,11 +123,11 @@ func DefaultDurabilityServiceQoS() DurabilityServiceQoS {
 	}
 }
 
-// WeldDurabilityServiceQoS returns the durability-service offer matching
-// the Weld facade: Cyclone-compatible defaults with history depth 100.
-func WeldDurabilityServiceQoS() DurabilityServiceQoS {
+// ConcordDurabilityServiceQoS returns the durability-service offer matching
+// the Concord facade: Cyclone-compatible defaults with history depth 100.
+func ConcordDurabilityServiceQoS() DurabilityServiceQoS {
 	out := DefaultDurabilityServiceQoS()
-	out.HistoryDepth = int32(WeldFacadeDepth)
+	out.HistoryDepth = int32(ConcordFacadeDepth)
 
 	return out
 }
@@ -245,10 +245,10 @@ const (
 	VendorUnknown PeerVendor = iota
 	// VendorCyclone is Eclipse CycloneDDS with unset depth 1.
 	VendorCyclone
-	// VendorWeldCore is the normalized core default depth 10.
-	VendorWeldCore
-	// VendorWeldFacade is the advertised facade depth 100.
-	VendorWeldFacade
+	// VendorConcordCore is the normalized core default depth 10.
+	VendorConcordCore
+	// VendorConcordFacade is the advertised facade depth 100.
+	VendorConcordFacade
 )
 
 // String renders the vendor in lowercase form.
@@ -256,10 +256,10 @@ func (v PeerVendor) String() string {
 	switch v {
 	case VendorCyclone:
 		return "cyclone"
-	case VendorWeldCore:
-		return "weld_core"
-	case VendorWeldFacade:
-		return "weld_facade"
+	case VendorConcordCore:
+		return "concord_core"
+	case VendorConcordFacade:
+		return "concord_facade"
 	case VendorUnknown:
 		return "unknown"
 	default:
@@ -272,10 +272,10 @@ func (v PeerVendor) DefaultDepth() uint64 {
 	switch v {
 	case VendorCyclone:
 		return CycloneUnsetDepth
-	case VendorWeldCore:
-		return WeldCoreUnsetDepth
-	case VendorWeldFacade:
-		return WeldFacadeDepth
+	case VendorConcordCore:
+		return ConcordCoreUnsetDepth
+	case VendorConcordFacade:
+		return ConcordFacadeDepth
 	case VendorUnknown:
 		return UnknownVendorUnsetDepth
 	default:
@@ -339,7 +339,7 @@ type EffectiveDepthReport struct {
 func NegotiateDepth(requestedDepth, peerDepth uint64, peerVendor PeerVendor) EffectiveDepthReport {
 	resolvedRequested := requestedDepth
 	if resolvedRequested == 0 {
-		resolvedRequested = WeldCoreUnsetDepth
+		resolvedRequested = ConcordCoreUnsetDepth
 	}
 
 	resolvedPeer := peerDepth
@@ -380,7 +380,7 @@ func NegotiateDepth(requestedDepth, peerDepth uint64, peerVendor PeerVendor) Eff
 // Caps with keep-all history apply max samples, max instances, and max
 // samples per instance when positive. Caps with keep-last history also
 // apply the caps history depth when positive. Zero caps fields mean
-// unstated (the peer omitted the parameter, as Weld does today) and
+// unstated (the peer omitted the parameter, as Concord does today) and
 // impose no bound; -1 means unlimited. Zero here follows the
 // DurabilityServiceQoS struct contract where 0 is unstated and only
 // positive values constrain; see CheckDurabilityServiceCompat for the
@@ -819,7 +819,7 @@ func SweepLifespan[T any](nowNanos int64, lifespan core.Duration, samples []T, s
 
 // INTEGRATION state for durability-service wiring:
 //
-//  1. DONE sedp.go announce: DurabilityServiceParam(WeldDurabilityServiceQoS())
+//  1. DONE sedp.go announce: DurabilityServiceParam(ConcordDurabilityServiceQoS())
 //     is appended in SerializeSEDPDATA, so writers advertise history
 //     depth 100 consistently with the facade.
 //  2. DONE sedp.go parse: PIDDurabilityService is read in sedpEndpointFields via

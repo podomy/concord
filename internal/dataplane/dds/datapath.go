@@ -106,22 +106,22 @@ const maxTypeLen = 1024
 // force more than 32 MiB.
 const maxPayloadLen = 32 << 20
 
-// weldTakeDebugOnce caches the WELD_TAKE_DEBUG lookup once.
-var weldTakeDebugOnce sync.Once
+// takeDebugOnce caches the CONCORD_TAKE_DEBUG lookup once.
+var takeDebugOnce sync.Once
 
-// weldTakeDebugEnabled caches whether take debug logging is on.
-var weldTakeDebugEnabled bool
+// takeDebugEnabled caches whether take debug logging is on.
+var takeDebugEnabled bool
 
-// weldTakeDebug reports whether take debug logging is enabled.
+// takeDebug reports whether take debug logging is enabled.
 //
-// It reads WELD_TAKE_DEBUG once process wide so the take hot path pays no
+// It reads CONCORD_TAKE_DEBUG once process wide so the take hot path pays no
 // per-sample getenv cost.
-func weldTakeDebug() bool {
-	weldTakeDebugOnce.Do(func() {
-		weldTakeDebugEnabled = os.Getenv("WELD_TAKE_DEBUG") != ""
+func takeDebug() bool {
+	takeDebugOnce.Do(func() {
+		takeDebugEnabled = os.Getenv("CONCORD_TAKE_DEBUG") != ""
 	})
 
-	return weldTakeDebugEnabled
+	return takeDebugEnabled
 }
 
 // ErrTruncated reports a truncated DATA frame or envelope.
@@ -961,8 +961,8 @@ func (r *DataReceiver) ensureProvisionalAt(guid WriterGUID, qos ProvisionalQoS, 
 
 // decodeCycloneChatter validates a foreign plain CDR String payload for a known writer.
 //
-// CycloneDDS sends user DATA as raw XCDR directly, not as a Weld DATA
-// frame. When Weld frame validation fails, this resolves the writer GUID
+// CycloneDDS sends user DATA as raw XCDR directly, not as a Concord DATA
+// frame. When Concord frame validation fails, this resolves the writer GUID
 // through SEDP remotes, maps the DDS topic with ParseTopicName, demangles
 // the DDS type, and checks the payload holds exactly one XCDR1 String with
 // no trailing bytes. The returned topic is the mapped ROS topic for that
@@ -970,7 +970,7 @@ func (r *DataReceiver) ensureProvisionalAt(guid WriterGUID, qos ProvisionalQoS, 
 // a hardcoded /chatter value. The returned payload is an owned copy of the
 // input XCDR bytes. It reports false when the writer is unknown, mapping
 // fails, the IDL is not String, or the payload is not a valid String. It
-// skips Weld sequence tracking. The String-only scope stays here and the
+// skips Concord sequence tracking. The String-only scope stays here and the
 // generic path stays in decodePlainCDR.
 func (r *DataReceiver) decodeCycloneChatter(guid WriterGUID, payload []byte) (dataplane.IncomingMessage, bool) {
 	var empty dataplane.IncomingMessage
@@ -1220,7 +1220,7 @@ func validatePlainPayload(payload []byte, idl string) bool {
 
 // isPlainCDRSample reports whether payload is a valid plain XCDR sample for typeName.
 //
-// It returns false for empty type names so opaque Weld frames keep framed
+// It returns false for empty type names so opaque Concord frames keep framed
 // handling. Known matrix types use strict per-type checks via
 // validatePlainPayload; unknown non-empty types accept any header valid
 // payload. Publish uses it to select plain interop DATA for CycloneDDS.
@@ -1244,7 +1244,7 @@ func isPlainCDRSample(payload []byte, typeName string) bool {
 // fields, and provisional never overwrites SEDP. It returns false when the
 // payload is empty or oversize, when mapping fails, or when the payload is
 // not valid for the IDL. The returned payload is an owned copy. It skips
-// Weld sequence tracking.
+// Concord sequence tracking.
 func (r *DataReceiver) decodePlainCDR(guid WriterGUID, payload []byte) (dataplane.IncomingMessage, bool) {
 	return r.decodePlainCDRWithQoS(guid, payload, ProvisionalQoS{}, false)
 }
@@ -2070,7 +2070,7 @@ func (r *DataReceiver) trackPlainSequence(guid WriterGUID, seq uint64) error {
 	return nil
 }
 
-// takeValidatedFrame finishes TakeFrom for one validated Weld frame.
+// takeValidatedFrame finishes TakeFrom for one validated Concord frame.
 func (r *DataReceiver) takeValidatedFrame(decoded decodedFrame) (dataplane.IncomingMessage, SampleInfo, error) {
 	var empty dataplane.IncomingMessage
 	var emptyInfo SampleInfo
@@ -2140,9 +2140,9 @@ func (r *DataReceiver) takeFromWithInfo(ctx context.Context, s FrameSource) (dat
 		return empty, emptyInfo, fmt.Errorf("dds: take from read: %w", err)
 	}
 
-	if weldTakeDebug() {
+	if takeDebug() {
 		n := min(len(payload), 32)
-		_, _ = fmt.Fprintf(os.Stderr, "weld-take-debug: frame guid=%x len=%d head=% x\n", guid, len(payload), payload[:n]) //nolint:errcheck // diagnostics are best effort
+		_, _ = fmt.Fprintf(os.Stderr, "concord-take-debug: frame guid=%x len=%d head=% x\n", guid, len(payload), payload[:n]) //nolint:errcheck // diagnostics are best effort
 	}
 
 	frame, err := ParseRTPSPayload(payload)

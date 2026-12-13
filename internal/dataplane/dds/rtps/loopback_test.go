@@ -48,7 +48,7 @@ func TestEnableMulticastLoopback(t *testing.T) {
 }
 
 // TestListenMetaReuseCoexist proves two SPDP sockets share one multicast
-// port, which is how Weld coexists with vendor participants on one host.
+// port, which is how Concord coexists with vendor participants on one host.
 func TestListenMetaReuseCoexist(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reuse port bind is linux only")

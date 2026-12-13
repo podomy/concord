@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 package types
 
-// Package types carries the wire codec for Weld.
+// Package types carries the wire codec for Concord.
 //
 // This file implements XCDR1 data encoding per introspection plus XCDR2
 // delimited encoding for appendable and mutable kinds. XCDR1 stays the

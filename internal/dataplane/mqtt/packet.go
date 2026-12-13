@@ -8,7 +8,7 @@ import (
 	"fmt"
 )
 
-// MQTT v5 packet framing for the weld data path.
+// MQTT v5 packet framing for the concord data path.
 //
 // Only the packets the backend exchanges with a broker are modeled:
 // CONNECT plus CONNACK for session start, SUBSCRIBE plus SUBACK for the
@@ -205,7 +205,7 @@ func connectLevel(version Version) byte {
 
 // connectFlags renders the CONNECT flag byte for one option set.
 //
-// Clean start is always set: weld keeps no persistent sessions, so
+// Clean start is always set: concord keeps no persistent sessions, so
 // every redial resubscribes and replays instead of resuming broker
 // state (see reconnect.go). Password without username is rejected at
 // EncodeConnect time as well as config time (MQTT-3.1.2-22).
@@ -360,7 +360,7 @@ func decodeConnAckBody(version Version, packet []byte) ([]byte, error) {
 
 // checkConnAckProps validates the v5 CONNACK property section.
 //
-// Only framing is checked: weld acts on nothing inside CONNACK
+// Only framing is checked: concord acts on nothing inside CONNACK
 // properties, so unknown identifiers are skipped rather than
 // rejected. A malformed length still fails loudly.
 func checkConnAckProps(body []byte) error {
@@ -783,10 +783,10 @@ func checkPubCompResult(version Version, body []byte) error {
 
 // checkSubAckGrants validates one SUBACK granted list.
 //
-// The v5 property section is framing-checked and skipped: weld acts
+// The v5 property section is framing-checked and skipped: concord acts
 // on nothing inside it, so unknown identifiers are skipped rather
 // than rejected. Grant count is not tied to the filter count because
-// weld only ever sends single-filter subscribes.
+// concord only ever sends single-filter subscribes.
 func checkSubAckGrants(version Version, body []byte) error {
 	if len(body) < 2 {
 		return fmt.Errorf("mqtt: suback body shorter than packet id: %d", len(body))
@@ -981,7 +981,7 @@ func EncodeSubscribe(version Version, packetID uint16, filter string, qos byte) 
 	}
 
 	// The trailing byte is the Subscription Options byte with QoS in
-	// the low nibble; weld always subscribes plain (No Local 0,
+	// the low nibble; concord always subscribes plain (No Local 0,
 	// Retain As Published 0, Retain Handling 0), so the upper bits
 	// stay zero.
 	body = append(body, name...)

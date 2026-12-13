@@ -175,14 +175,14 @@ func mismatchPolicyOrder() []PolicyKind {
 // FormatMismatchMetrics renders metrics exposition text with counts plus
 // policy kinds.
 //
-// It emits one weld_mismatch line per RxO policy kind in stable order plus
-// a weld_mismatch_total line, so logs, metrics, and CLI share one shape
+// It emits one concord_mismatch line per RxO policy kind in stable order plus
+// a concord_mismatch_total line, so logs, metrics, and CLI share one shape
 // with monotonically increasing counters. A nil counter renders all zeros.
 func FormatMismatchMetrics(counter *MismatchCounter) string {
 	var b strings.Builder
 	for _, kind := range mismatchPolicyOrder() {
-		_, _ = fmt.Fprintf(&b, "weld_mismatch{policy=%q} %d\n", string(kind), counter.Count(kind)) //nolint:errcheck // strings.Builder never fails
+		_, _ = fmt.Fprintf(&b, "concord_mismatch{policy=%q} %d\n", string(kind), counter.Count(kind)) //nolint:errcheck // strings.Builder never fails
 	}
-	_, _ = fmt.Fprintf(&b, "weld_mismatch_total %d\n", counter.Total()) //nolint:errcheck // strings.Builder never fails
+	_, _ = fmt.Fprintf(&b, "concord_mismatch_total %d\n", counter.Total()) //nolint:errcheck // strings.Builder never fails
 	return b.String()
 }

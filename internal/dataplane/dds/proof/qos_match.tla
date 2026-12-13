@@ -1,6 +1,6 @@
 ---- MODULE qos_match ----
 (*
-  RxO compatibility for weld DDS (DDS 1.4 section 2.2.3 QoS Requested vs
+  RxO compatibility for concord DDS (DDS 1.4 section 2.2.3 QoS Requested vs
   Offered compatibility, plus 2.2.3 Deadline/Liveliness/Lease rules).
 
   Mapping to the Go implementation:

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 // Package core implements transport free matching, QoS, routing, and state
-// machines for Weld.
+// machines for Concord.
 //
 // This file owns the partition local graph index. Discovery feeds one index
 // with a generation counter and a change hook. The index describes the

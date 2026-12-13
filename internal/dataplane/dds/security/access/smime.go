@@ -340,7 +340,7 @@ type pkcs7Attribute struct {
 
 // verifySignedPayload verifies one signed document in either envelope.
 //
-// It accepts the peer-native S/MIME envelope plus the documented WELD
+// It accepts the peer-native S/MIME envelope plus the documented CONCORD
 // excise-bytes subset. Full C14N, prefixed signatures, multiple
 // references, and any other method refuse loudly. The returned payload
 // still needs structural parsing by the caller.

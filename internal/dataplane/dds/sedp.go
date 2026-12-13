@@ -228,9 +228,9 @@ const (
 const (
 	// sedpUserdataKeyTypeHash carries the type hash passthrough.
 	sedpUserdataKeyTypeHash = "typehash"
-	// sedpUserdataKeyDDSTopic carries the DDS topic echo for Weld peers.
+	// sedpUserdataKeyDDSTopic carries the DDS topic echo for Concord peers.
 	sedpUserdataKeyDDSTopic = "dds_topic"
-	// sedpUserdataKeyDomain carries the domain id for Weld peers.
+	// sedpUserdataKeyDomain carries the domain id for Concord peers.
 	sedpUserdataKeyDomain = "domain"
 )
 
@@ -264,7 +264,7 @@ var (
 // contiguous stream starting at 1 for every participant prefix. One
 // process wide counter shared by both writers gives every stream gaps
 // (1, 3, 5 interleaved), and reliable SEDP readers such as CycloneDDS
-// hold the out-of-order samples while Weld never repairs SEDP, so
+// hold the out-of-order samples while Concord never repairs SEDP, so
 // endpoints randomly never appear. The map keys on participant prefix
 // plus writer entity so concurrent backends keep independent streams.
 var sedpWriterSeq sync.Mutex
@@ -2977,7 +2977,7 @@ type sedpUserdataFields struct {
 	ddsTopic string
 	// hasDDSTopic reports whether the DDS topic echo was present.
 	hasDDSTopic bool
-	// domain is the Weld domain id when present.
+	// domain is the Concord domain id when present.
 	domain uint32
 	// hasDomain reports whether the domain was present.
 	hasDomain bool
@@ -3009,7 +3009,7 @@ var sedpWriterLow = map[sedpWriterKey]uint64{}
 // The stream is keyed by participant prefix plus writer entity and
 // starts at 1. Zero is never emitted: the counter restarts at 1 after
 // overflow. Contiguity matters because reliable SEDP readers hold
-// samples behind a gap and Weld does not repair SEDP.
+// samples behind a gap and Concord does not repair SEDP.
 func nextSedpSeq(prefix SEDPGUIDPrefix, writer SEDPEntityID) uint64 {
 	sedpWriterSeq.Lock()
 	defer sedpWriterSeq.Unlock()
@@ -3140,7 +3140,7 @@ func sedpIsSEDPControl(data []byte) bool {
 // The 4 byte encapsulation header plus the sentinel terminated list mirror
 // the CycloneDDS endpoint DATA shape, which carries discovery params in the
 // payload. CycloneDDS drops inline-only endpoint DATA with missing payload,
-// so Weld sends both forms: inline params for Weld peers plus this payload
+// so Concord sends both forms: inline params for Concord peers plus this payload
 // copy for CycloneDDS. Identity stays first-wins on parse. Oversize values
 // fail loudly instead of silent truncation.
 func sedpEncodeParamListPayload(params []rtps.Param) ([]byte, error) {
@@ -3217,7 +3217,7 @@ func sedpSerializeBaseParams(ep SEDPEndpoint, userdata string) []rtps.Param {
 
 // sedpSerializeOptionalParams appends durability, partitions, and extensions.
 func sedpSerializeOptionalParams(ep SEDPEndpoint, params []rtps.Param) ([]rtps.Param, error) {
-	if durabilityParam, err := DurabilityServiceParam(WeldDurabilityServiceQoS()); err != nil {
+	if durabilityParam, err := DurabilityServiceParam(ConcordDurabilityServiceQoS()); err != nil {
 		return nil, fmt.Errorf("dds: sedp serialize durability service: %w", err)
 	} else {
 		params = append(params, durabilityParam)
@@ -4022,10 +4022,10 @@ type sedpEndpointWireFields struct {
 // sedpCollectParams gathers inline QoS params and the payload bytes.
 //
 // Payload params follow when the payload carries a parameter list
-// encapsulation, which is the shape CycloneDDS sends. Weld sends inline
+// encapsulation, which is the shape CycloneDDS sends. Concord sends inline
 // params plus opaque QoS bytes only, so the payload is opaque and never a
 // duplicate list. When inline already names the endpoint fully, a payload
-// list is still stripped for backward compat with older Weld duplicates,
+// list is still stripped for backward compat with older Concord duplicates,
 // but the list is ignored for identity with first-wins and the returned
 // QoS holds only the opaque bytes after the list. When inline leaves
 // identity incomplete, payload params supply the remainder and the
@@ -4093,7 +4093,7 @@ func sedpCollectParams(body []byte, flags byte) ([]rtps.Param, []byte, error) {
 // It returns the param list plus the total consumed bytes including the 4
 // byte encapsulation header. When inline already names the endpoint fully,
 // the list is still parsed so the caller can strip the prefix and recover
-// the opaque QoS after it for backward compat with older Weld duplicates;
+// the opaque QoS after it for backward compat with older Concord duplicates;
 // the caller ignores the list for identity with first-wins. When inline
 // leaves identity incomplete, the list supplies the remainder, which is
 // the shape CycloneDDS sends. Otherwise nothing is returned with zero
@@ -4670,7 +4670,7 @@ func sedpDecodeBuiltinQos(value []byte, littleEndian bool) (uint32, error) {
 	return binary.BigEndian.Uint32(value), nil
 }
 
-// sedpEncodeEndpointUserdata builds the USER_DATA content for Weld peers.
+// sedpEncodeEndpointUserdata builds the USER_DATA content for Concord peers.
 //
 // Layout is typehash plus DDS topic plus domain in fixed order, split on
 // semicolons when parsing. Values must not carry separators.

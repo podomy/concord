@@ -65,8 +65,8 @@ const (
 
 // curveForName returns the ECDH curve for a supported agreement name.
 //
-// Both the historical Weld names and the OMG wire names from section
-// 10.5 are accepted so Weld peers and CycloneDDS peers negotiate the
+// Both the historical Concord names and the OMG wire names from section
+// 10.5 are accepted so Concord peers and CycloneDDS peers negotiate the
 // same group.
 func curveForName(name string) (ecdh.Curve, error) {
 	switch name {
@@ -110,7 +110,7 @@ func NewAuthenticator(kagree string) (*Authenticator, error) {
 
 // kagreeCurveID returns the canonical group for one agreement name.
 //
-// Both the historical Weld names and the OMG wire names map to the same
+// Both the historical Concord names and the OMG wire names map to the same
 // group, so negotiation compares groups instead of strings: a P-256 peer
 // offering either spelling matches a P-256 identity, while a P-384 offer
 // against P-256 keys fails even though both names are known.
