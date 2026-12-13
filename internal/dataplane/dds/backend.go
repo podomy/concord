@@ -1319,7 +1319,7 @@ func (b *Backend) sedpLoop(ctx context.Context, clock Clock, interval time.Durat
 // spdpBootstrapProbes caps total unicast bootstrap targets per SPDP announce.
 // Each announce probes both metatraffic and user unicast for the first
 // participant slots for the domain so two send-only peers discover each
-// other without any multicast receive, and Weld reaches Cyclone whether it
+// other without any multicast receive, and Concord reaches Cyclone whether it
 // listens SPDP on meta or user unicast.
 const spdpBootstrapProbes = 32
 
@@ -5711,7 +5711,7 @@ func routeError(topic string, domain uint32, err error) error {
 
 // publishPlainWithPorts sends one XCDR1 sample as plain RTPS DATA.
 //
-// It bypasses Weld framing and sends msg.Payload directly via sendData,
+// It bypasses Concord framing and sends msg.Payload directly via sendData,
 // so CycloneDDS accepts the sample as XCDR1 for any ROS type. Only the RTPS
 // sequence advances. The writer GUID must be the SEDP announced entity
 // for the topic, otherwise CycloneDDS drops DATA from an unknown writer.
@@ -6290,7 +6290,7 @@ func probeDispatchEgress(b *Backend, topic string, domain uint32, writer WriterG
 
 // sealSecureEgressForPublish builds and seals one framed DATA submessage.
 //
-// It claims the publisher sequence for the Weld frame, marshals the
+// It claims the publisher sequence for the Concord frame, marshals the
 // frame, claims the RTPS sequence for the DATA submessage, and seals
 // the framed DATA with origin-bound AAD per 10.5.3.3. The returned
 // triple is three framed submessages ready for sendSecureTriple.

@@ -271,7 +271,7 @@ func dialJoinedBackend(t *testing.T, ctx context.Context, broker *fakeBroker, cf
 		t.Fatalf("dial: %v", err)
 	}
 
-	backend, err := NewWithConn(MqttConfig{TopicPrefix: "weld", DomainID: cfg.DomainID, Version: cfg.Version}, conn)
+	backend, err := NewWithConn(MqttConfig{TopicPrefix: "concord", DomainID: cfg.DomainID, Version: cfg.Version}, conn)
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestLiveBrokerRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	join := MqttConfig{BrokerURL: "tcp://" + broker.listener.Addr().String(), ClientID: "weld-wire"}
+	join := MqttConfig{BrokerURL: "tcp://" + broker.listener.Addr().String(), ClientID: "concord-wire"}
 	backend := dialJoinedBackend(t, ctx, broker, join, "wire")
 
 	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{
@@ -329,7 +329,7 @@ func TestLiveBrokerRoundTrip(t *testing.T) {
 
 	seen := awaitBrokerPublish(t, ctx, broker, "publish")
 
-	assertBrokerData(t, seen, "weld/0/rt/chatter", "RIHS01_wire")
+	assertBrokerData(t, seen, "concord/0/rt/chatter", "RIHS01_wire")
 
 	err = backend.AnnounceEndpoint(ctx, "wire", KindData, "/chatter", "std_msgs__msg__String", "RIHS01_wire")
 	if err != nil {
@@ -337,7 +337,7 @@ func TestLiveBrokerRoundTrip(t *testing.T) {
 	}
 
 	seen = awaitBrokerPublish(t, ctx, broker, "announce")
-	assertBrokerAnnounce(t, seen, "weld/0/sdp/wire/rt/chatter")
+	assertBrokerAnnounce(t, seen, "concord/0/sdp/wire/rt/chatter")
 
 	takeServiceReply(t, ctx, backend, broker)
 	takeBrokerData(t, ctx, backend, broker)
@@ -373,7 +373,7 @@ func assertBrokerAnnounce(t *testing.T, seen PublishPacket, topic string) {
 func takeServiceReply(t *testing.T, ctx context.Context, backend *Backend, broker *fakeBroker) {
 	t.Helper()
 
-	reply, err := EncodePublish(Version5, "weld/0/rr/add_two_ints", 0, 0, false, Properties{TypeHash: "RIHS01_svc"}, encodeEnvelope("my_pkg__srv__AddTwoInts", []byte{0x09}))
+	reply, err := EncodePublish(Version5, "concord/0/rr/add_two_ints", 0, 0, false, Properties{TypeHash: "RIHS01_svc"}, encodeEnvelope("my_pkg__srv__AddTwoInts", []byte{0x09}))
 	if err != nil {
 		t.Fatalf("encode reply: %v", err)
 	}
@@ -400,7 +400,7 @@ func takeServiceReply(t *testing.T, ctx context.Context, backend *Backend, broke
 func takeBrokerData(t *testing.T, ctx context.Context, backend *Backend, broker *fakeBroker) {
 	t.Helper()
 
-	data, err := EncodePublish(Version5, "weld/0/rt/chatter", 0, 0, false, Properties{TypeHash: "RIHS01_wire"}, encodeEnvelope("std_msgs__msg__String", []byte{0x05}))
+	data, err := EncodePublish(Version5, "concord/0/rt/chatter", 0, 0, false, Properties{TypeHash: "RIHS01_wire"}, encodeEnvelope("std_msgs__msg__String", []byte{0x05}))
 	if err != nil {
 		t.Fatalf("encode data: %v", err)
 	}
@@ -429,7 +429,7 @@ func TestV311BrokerRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	backend := dialJoinedBackend(t, ctx, broker, MqttConfig{ClientID: "weld-v311", Version: Version311}, "wire311")
+	backend := dialJoinedBackend(t, ctx, broker, MqttConfig{ClientID: "concord-v311", Version: Version311}, "wire311")
 
 	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
@@ -442,9 +442,9 @@ func TestV311BrokerRoundTrip(t *testing.T) {
 	}
 
 	seen := awaitBrokerPublish(t, ctx, broker, "publish")
-	assertBrokerData(t, seen, "weld/0/rt/chatter", "")
+	assertBrokerData(t, seen, "concord/0/rt/chatter", "")
 
-	pushBrokerData(t, broker, "weld/0/rt/chatter")
+	pushBrokerData(t, broker, "concord/0/rt/chatter")
 
 	msg, err := backend.TakeBytes(ctx)
 	if err != nil {
@@ -534,7 +534,7 @@ func TestJoinRefusedSubscribe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	cfg := MqttConfig{BrokerURL: "tcp://" + listener.Addr().String(), ClientID: "weld-refused"}
+	cfg := MqttConfig{BrokerURL: "tcp://" + listener.Addr().String(), ClientID: "concord-refused"}
 
 	conn, err := Dial(ctx, cfg)
 	if err != nil {
@@ -841,12 +841,12 @@ func reconnectDropRoundTrip(t *testing.T, version Version) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	conn, err := Dial(ctx, MqttConfig{BrokerURL: "tcp://" + broker.listener.Addr().String(), ClientID: "weld-redial", QoS: 1, Version: version})
+	conn, err := Dial(ctx, MqttConfig{BrokerURL: "tcp://" + broker.listener.Addr().String(), ClientID: "concord-redial", QoS: 1, Version: version})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 
-	backend, err := NewWithConn(MqttConfig{TopicPrefix: "weld", QoS: 1, DomainID: 0, Version: version}, conn)
+	backend, err := NewWithConn(MqttConfig{TopicPrefix: "concord", QoS: 1, DomainID: 0, Version: version}, conn)
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
 	}
@@ -1001,13 +1001,13 @@ func TestWatchdogReconnectsSilentBroker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cfg := MqttConfig{BrokerURL: addr, ClientID: "weld-watchdog", QoS: 0, KeepAliveSecs: 1}
+	cfg := MqttConfig{BrokerURL: addr, ClientID: "concord-watchdog", QoS: 0, KeepAliveSecs: 1}
 	conn, err := Dial(ctx, cfg)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 
-	backend, err := NewWithConn(MqttConfig{TopicPrefix: "weld", DomainID: 0, QoS: 0, KeepAliveSecs: 1}, conn)
+	backend, err := NewWithConn(MqttConfig{TopicPrefix: "concord", DomainID: 0, QoS: 0, KeepAliveSecs: 1}, conn)
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
 	}
@@ -1061,7 +1061,7 @@ func TestReceiveQueueEvictsOldest(t *testing.T) {
 	conn.wake = sync.NewCond(&conn.mu)
 
 	for range maxNetQueue + 10 {
-		conn.pushPublish(PublishPacket{Topic: "weld/0/rt/a", QoS: 0})
+		conn.pushPublish(PublishPacket{Topic: "concord/0/rt/a", QoS: 0})
 	}
 
 	conn.mu.Lock()
@@ -1166,7 +1166,7 @@ func serveUnsubBroker(t *testing.T, code byte) (string, <-chan error) {
 			return
 		}
 
-		done <- serveUnsubAckScript(raw, "weld/0/rt/#", code)
+		done <- serveUnsubAckScript(raw, "concord/0/rt/#", code)
 	}()
 
 	return "tcp://" + listener.Addr().String(), done
@@ -1188,7 +1188,7 @@ func dialUnsubConn(t *testing.T, ctx context.Context, addr, clientID string) *ne
 	})
 
 	conn.mu.Lock()
-	conn.filters["weld/0/rt/#"] = 0
+	conn.filters["concord/0/rt/#"] = 0
 	conn.mu.Unlock()
 
 	return conn
@@ -1229,14 +1229,14 @@ func TestNetConnUnsubscribe(t *testing.T) {
 	defer cancel()
 
 	addr, done := serveUnsubBroker(t, 0x00)
-	conn := dialUnsubConn(t, ctx, addr, "weld-unsub")
+	conn := dialUnsubConn(t, ctx, addr, "concord-unsub")
 
-	if err := conn.Unsubscribe(ctx, "weld/0/rt/#"); err != nil {
+	if err := conn.Unsubscribe(ctx, "concord/0/rt/#"); err != nil {
 		t.Fatalf("unsubscribe: %v", err)
 	}
 
 	awaitUnsubScript(t, ctx, done, "unsubscribe script")
-	checkFilterGone(t, conn, "weld/0/rt/#")
+	checkFilterGone(t, conn, "concord/0/rt/#")
 }
 
 // TestNetConnUnsubscribeRefused proves a refused UNSUBACK fails loudly.
@@ -1247,9 +1247,9 @@ func TestNetConnUnsubscribeRefused(t *testing.T) {
 	defer cancel()
 
 	addr, done := serveUnsubBroker(t, 0x80)
-	conn := dialUnsubConn(t, ctx, addr, "weld-unsub-ref")
+	conn := dialUnsubConn(t, ctx, addr, "concord-unsub-ref")
 
-	if err := conn.Unsubscribe(ctx, "weld/0/rt/#"); err == nil {
+	if err := conn.Unsubscribe(ctx, "concord/0/rt/#"); err == nil {
 		t.Fatalf("refused unsubscribe succeeded, want error")
 	}
 
@@ -1302,7 +1302,7 @@ func floodResumePipe(t *testing.T, server net.Conn, count int) {
 	t.Helper()
 
 	for range count {
-		packet, err := EncodePublish(Version5, "weld/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
+		packet, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
 		if err != nil {
 			t.Logf("encode: %v", err)
 
@@ -1418,7 +1418,7 @@ func TestCloseFailsBlockedPublish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn, err := Dial(ctx, MqttConfig{BrokerURL: "tcp://" + listener.Addr().String(), ClientID: "weld-close-wait"})
+	conn, err := Dial(ctx, MqttConfig{BrokerURL: "tcp://" + listener.Addr().String(), ClientID: "concord-close-wait"})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -1426,7 +1426,7 @@ func TestCloseFailsBlockedPublish(t *testing.T) {
 	publishErr := make(chan error, 1)
 
 	go func() {
-		publishErr <- conn.Publish(ctx, "weld/0/rt/a", 1, false, []byte{0x01}, Properties{})
+		publishErr <- conn.Publish(ctx, "concord/0/rt/a", 1, false, []byte{0x01}, Properties{})
 	}()
 
 	awaitSilentPublishID(t, ctx, firstID)
@@ -1467,7 +1467,7 @@ func TestSubscribeRefusedDropsFilter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn, err := Dial(ctx, MqttConfig{BrokerURL: "tcp://" + listener.Addr().String(), ClientID: "weld-refused-sub"})
+	conn, err := Dial(ctx, MqttConfig{BrokerURL: "tcp://" + listener.Addr().String(), ClientID: "concord-refused-sub"})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -1478,12 +1478,12 @@ func TestSubscribeRefusedDropsFilter(t *testing.T) {
 		}
 	}()
 
-	if err := conn.Subscribe(ctx, "weld/0/rt/#", 0); err == nil {
+	if err := conn.Subscribe(ctx, "concord/0/rt/#", 0); err == nil {
 		t.Fatalf("refused subscribe succeeded, want error")
 	}
 
 	conn.mu.Lock()
-	_, kept := conn.filters["weld/0/rt/#"]
+	_, kept := conn.filters["concord/0/rt/#"]
 	conn.mu.Unlock()
 
 	if kept {
@@ -1577,7 +1577,7 @@ func TestAbsorbResumeLeftoversDispatches(t *testing.T) {
 	conn := &netConn{version: Version5}
 	conn.wake = sync.NewCond(&conn.mu)
 
-	packet, err := EncodePublish(Version5, "weld/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
+	packet, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -1594,7 +1594,7 @@ func TestAbsorbResumeLeftoversDispatches(t *testing.T) {
 		t.Fatalf("receive buffered: %v", err)
 	}
 
-	if msg.Topic != "weld/0/rt/a" {
+	if msg.Topic != "concord/0/rt/a" {
 		t.Fatalf("topic = %q, want buffered publish", msg.Topic)
 	}
 }
@@ -1715,7 +1715,7 @@ func TestQoS2WriteFailureKeepsInflight(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err := conn.publishQoS2(ctx, "weld/0/rt/a", 2, false, []byte{0x01}, Properties{})
+	err := conn.publishQoS2(ctx, "concord/0/rt/a", 2, false, []byte{0x01}, Properties{})
 	if err == nil {
 		t.Fatalf("publish over broken pipe succeeded, want error")
 	}

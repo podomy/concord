@@ -97,7 +97,7 @@ func TestActionServiceRoundTrip(t *testing.T) {
 func newActionBackend(t *testing.T) *mqtt.Backend {
 	t.Helper()
 
-	backend, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "weld", QoS: 0, DomainID: 0})
+	backend, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "concord", QoS: 0, DomainID: 0})
 	if err != nil {
 		t.Fatalf("new backend: %v", err)
 	}

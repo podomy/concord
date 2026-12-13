@@ -13,7 +13,7 @@ import (
 )
 
 // DefaultTopicPrefix is the MQTT root used when no prefix is configured.
-const DefaultTopicPrefix = "weld"
+const DefaultTopicPrefix = "concord"
 
 // Version selects the MQTT protocol version on the wire.
 //
@@ -101,7 +101,7 @@ type MqttConfig struct {
 	BrokerURL string
 	// ClientID is the MQTT client identifier. Empty means auto assigned.
 	ClientID string
-	// TopicPrefix is the MQTT root for all weld topics. Empty means weld.
+	// TopicPrefix is the MQTT root for all concord topics. Empty means concord.
 	TopicPrefix string
 	// QoS is the MQTT quality of service level, 0 through 2.
 	QoS byte
@@ -165,9 +165,9 @@ func (c MqttConfig) ResolveDomain() (uint32, error) {
 // reading the environment (CONCORD_DOMAIN_ID applies later, at resolve).
 //
 // Whitespace is rejected in broker URLs, client IDs, usernames, and
-// will topics as weld policy: MQTT itself allows spaces in several of
+// will topics as concord policy: MQTT itself allows spaces in several of
 // these, but ROS names never contain them and the topic map splits on
-// plain levels, so weld refuses them early instead of failing at the
+// plain levels, so concord refuses them early instead of failing at the
 // codec or the broker. Length and UTF-8 shape are enforced at encode
 // time, not here; the codec is the second layer (Dial always validates
 // first).
@@ -309,7 +309,7 @@ func checkNoWhitespace(field, value string) error {
 // The input must already be normalized. Wildcards plus and hash are MQTT
 // subscription syntax and never valid in a concrete publish prefix.
 // Whitespace is legal MQTT but banned here because ROS names never
-// contain it and the weld topic map splits on plain levels. `$` is
+// contain it and the concord topic map splits on plain levels. `$` is
 // banned because the broker reserves it.
 func checkPrefix(prefix string) error {
 	if prefix == "" {

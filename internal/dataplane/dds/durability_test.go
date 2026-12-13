@@ -44,13 +44,13 @@ func TestDurabilityServiceGolden(t *testing.T) {
 	}
 }
 
-// TestDurabilityServiceGoldenWeld pins the facade depth 100 wire bytes.
-func TestDurabilityServiceGoldenWeld(t *testing.T) {
+// TestDurabilityServiceGoldenConcord pins the facade depth 100 wire bytes.
+func TestDurabilityServiceGoldenConcord(t *testing.T) {
 	t.Parallel()
 
-	value, err := EncodeDurabilityService(WeldDurabilityServiceQoS())
+	value, err := EncodeDurabilityService(ConcordDurabilityServiceQoS())
 	if err != nil {
-		t.Fatalf("encode weld offer: %v", err)
+		t.Fatalf("encode concord offer: %v", err)
 	}
 
 	if len(value) != durabilityServiceValueLen {
@@ -59,7 +59,7 @@ func TestDurabilityServiceGoldenWeld(t *testing.T) {
 
 	decoded, err := DecodeDurabilityService(value, true)
 	if err != nil {
-		t.Fatalf("decode weld offer: %v", err)
+		t.Fatalf("decode concord offer: %v", err)
 	}
 
 	if decoded.HistoryDepth != 100 {
@@ -79,7 +79,7 @@ func TestDurabilityServiceRoundTrip(t *testing.T) {
 
 	cases := []DurabilityServiceQoS{
 		DefaultDurabilityServiceQoS(),
-		WeldDurabilityServiceQoS(),
+		ConcordDurabilityServiceQoS(),
 		{
 			CleanupDelaySec:       5,
 			CleanupDelayFrac:      100,
@@ -164,9 +164,9 @@ func TestDurabilityServiceValidate(t *testing.T) {
 		t.Fatalf("defaults invalid: %v", err)
 	}
 
-	err = WeldDurabilityServiceQoS().Validate()
+	err = ConcordDurabilityServiceQoS().Validate()
 	if err != nil {
-		t.Fatalf("weld offer invalid: %v", err)
+		t.Fatalf("concord offer invalid: %v", err)
 	}
 
 	badKind := DefaultDurabilityServiceQoS()
@@ -220,8 +220,8 @@ func TestDepthNormMatrix(t *testing.T) {
 		wantUnset uint64
 	}{
 		{VendorCyclone, 1},
-		{VendorWeldCore, 10},
-		{VendorWeldFacade, 100},
+		{VendorConcordCore, 10},
+		{VendorConcordFacade, 100},
 		{VendorUnknown, 10},
 	}
 
@@ -246,13 +246,13 @@ func TestDepthNormUnsetEdges(t *testing.T) {
 		t.Fatalf("out of range vendor unset = %d, want %d", got, UnknownVendorUnsetDepth)
 	}
 
-	if UnknownVendorUnsetDepth != WeldCoreUnsetDepth {
-		t.Fatalf("unknown default %d diverges from core %d", UnknownVendorUnsetDepth, WeldCoreUnsetDepth)
+	if UnknownVendorUnsetDepth != ConcordCoreUnsetDepth {
+		t.Fatalf("unknown default %d diverges from core %d", UnknownVendorUnsetDepth, ConcordCoreUnsetDepth)
 	}
 
 	report := NegotiateDepth(0, 0, VendorCyclone)
-	if report.ResolvedRequested != WeldCoreUnsetDepth {
-		t.Fatalf("resolved requested = %d, want core %d", report.ResolvedRequested, WeldCoreUnsetDepth)
+	if report.ResolvedRequested != ConcordCoreUnsetDepth {
+		t.Fatalf("resolved requested = %d, want core %d", report.ResolvedRequested, ConcordCoreUnsetDepth)
 	}
 
 	if report.ResolvedPeer != CycloneUnsetDepth {
@@ -281,12 +281,12 @@ func TestDepthNormNegotiate(t *testing.T) {
 		t.Fatalf("request 100 against peer 1 must report reduced")
 	}
 
-	weldGenerous := NegotiateDepth(1, 100, VendorWeldFacade)
-	if weldGenerous.EffectiveDepth != 1 {
-		t.Fatalf("effective = %d, want 1", weldGenerous.EffectiveDepth)
+	generous := NegotiateDepth(1, 100, VendorConcordFacade)
+	if generous.EffectiveDepth != 1 {
+		t.Fatalf("effective = %d, want 1", generous.EffectiveDepth)
 	}
 
-	if weldGenerous.Reduced {
+	if generous.Reduced {
 		t.Fatalf("request 1 against peer 100 must not report reduced")
 	}
 
@@ -317,7 +317,7 @@ func TestDepthNormNegotiate(t *testing.T) {
 func TestReplayBoundVolatile(t *testing.T) {
 	t.Parallel()
 
-	caps := WeldDurabilityServiceQoS()
+	caps := ConcordDurabilityServiceQoS()
 	for _, published := range []uint64{0, 1, 50, 1000} {
 		if got := ReplayBound(published, 100, sedpDurabilityVolatile, caps); got != 0 {
 			t.Fatalf("volatile published %d = %d, want 0", published, got)
@@ -408,7 +408,7 @@ func TestDurabilityServiceCompatMatch(t *testing.T) {
 		t.Fatalf("compatible reason = %q, want empty", equal.Reason)
 	}
 
-	offer := WeldDurabilityServiceQoS()
+	offer := ConcordDurabilityServiceQoS()
 	request := DefaultDurabilityServiceQoS()
 	smaller := CheckDurabilityServiceCompat(offer, request)
 	if !smaller.Compatible {
@@ -492,7 +492,7 @@ func TestDurabilityServiceCompatMismatch(t *testing.T) {
 func TestDurabilityServiceParam(t *testing.T) {
 	t.Parallel()
 
-	param, err := DurabilityServiceParam(WeldDurabilityServiceQoS())
+	param, err := DurabilityServiceParam(ConcordDurabilityServiceQoS())
 	if err != nil {
 		t.Fatalf("param: %v", err)
 	}
@@ -510,8 +510,8 @@ func TestDurabilityServiceParam(t *testing.T) {
 		t.Fatalf("decode param value: %v", err)
 	}
 
-	if decoded != WeldDurabilityServiceQoS() {
-		t.Fatalf("param round trip = %+v, want %+v", decoded, WeldDurabilityServiceQoS())
+	if decoded != ConcordDurabilityServiceQoS() {
+		t.Fatalf("param round trip = %+v, want %+v", decoded, ConcordDurabilityServiceQoS())
 	}
 }
 

@@ -31,7 +31,7 @@ func dsigcry9CA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
 
 	template := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "weld-test-ca"},
+		Subject:               pkix.Name{CommonName: "concord-test-ca"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(24 * time.Hour),
 		IsCA:                  true,

@@ -1,6 +1,6 @@
 ---- MODULE discovery ----
 (*
-  SPDP/SEDP discovery safety for weld DDS (DDSI-RTPS 2.5 discovery:
+  SPDP/SEDP discovery safety for concord DDS (DDSI-RTPS 2.5 discovery:
   SPDP participant announcement plus SEDP endpoint announcement).
 
   Mapping to the Go implementation (internal/dataplane/dds):

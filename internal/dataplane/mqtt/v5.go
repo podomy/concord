@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-// MQTT v5 wire primitives used by the weld backend.
+// MQTT v5 wire primitives used by the concord backend.
 //
 // Scope is deliberately narrow: variable byte integers, length prefixed
 // UTF-8 strings, and the property set the backend sends on PUBLISH
@@ -80,7 +80,7 @@ const maxVarint = 268435455
 // maxUTF8 is the largest encodable UTF-8 string in bytes.
 const maxUTF8 = 65535
 
-// typeHashProperty names the weld type hash in user properties.
+// typeHashProperty names the concord type hash in user properties.
 const typeHashProperty = "type-hash"
 
 // encodeVarint renders one variable byte integer.
@@ -184,7 +184,7 @@ func decodeString(buf []byte) (string, int, error) {
 // TypeHash holds the RIHS01 hash when known and empty when unknown.
 // Extra carries caller defined pairs; keys and values must be valid
 // UTF-8 without NUL characters (MQTT places no other restriction on
-// user property content, and weld never interprets these as topics).
+// user property content, and concord never interprets these as topics).
 // The backend sends TypeHash as the type-hash user property and keeps
 // the envelope type name as is.
 type Properties struct {

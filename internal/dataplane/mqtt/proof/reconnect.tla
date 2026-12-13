@@ -1,6 +1,6 @@
 ---- MODULE reconnect ----
 (*
-  MQTT reconnect lifecycle for weld: one read loop plus reconnect
+  MQTT reconnect lifecycle for concord: one read loop plus reconnect
   attempts plus Close plus ping/watchdog as abstract events.
 
   Go sources (read-only): netconn.go (Close, Publish paths),

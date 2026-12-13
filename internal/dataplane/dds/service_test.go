@@ -217,7 +217,7 @@ func TestServicePacketRoundTrip(t *testing.T) {
 
 // TestServicePacketEmpty checks empty payload stays empty for ROS.
 //
-// ROS sends no dummy byte for empty service structs, so Weld matches the
+// ROS sends no dummy byte for empty service structs, so Concord matches the
 // captured wire: header only, no payload bytes.
 func TestServicePacketEmpty(t *testing.T) {
 	t.Parallel()

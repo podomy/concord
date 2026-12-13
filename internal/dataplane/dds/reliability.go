@@ -1999,7 +1999,7 @@ func (b *Backend) repairWindow(
 	// caps (keep-last 100) this matches retention exactly and changes
 	// nothing; smaller announced caps narrow the window instead of
 	// over-serving evicted history.
-	bound := ReplayBound(last, uint64(userHistoryDepth), sedpDurabilityTransientLocal, WeldDurabilityServiceQoS())
+	bound := ReplayBound(last, uint64(userHistoryDepth), sedpDurabilityTransientLocal, ConcordDurabilityServiceQoS())
 	if bound == 0 {
 		return 0, 0, 0, 0, false
 	}
@@ -2390,7 +2390,7 @@ func (b *Backend) boundZeroWindow(guid WriterGUID, base uint64) (uint64, uint64,
 	if last == 0 || base == 0 || base > last {
 		return 0, 0, 0, false
 	}
-	bound := ReplayBound(last, uint64(userHistoryDepth), sedpDurabilityTransientLocal, WeldDurabilityServiceQoS())
+	bound := ReplayBound(last, uint64(userHistoryDepth), sedpDurabilityTransientLocal, ConcordDurabilityServiceQoS())
 	if bound != 0 {
 		return 0, 0, 0, false
 	}
@@ -2626,7 +2626,7 @@ func (b *Backend) queueUserAck(remote WriterGUID, reader rtps.EntityID, base uin
 // readerEntityForWriter resolves our local reader entity for NACKs.
 //
 // User ACKNACKs must name a real reader: Cyclone disregards reader-unknown
-// NACKs, so the unknown fallback from v1 only ever repaired against Weld
+// NACKs, so the unknown fallback from v1 only ever repaired against Concord
 // peers. The reader is the local reader on the remote writer's DDS topic;
 // unknown writers or topics without a local reader keep EntityUnknown.
 func (b *Backend) readerEntityForWriter(guid WriterGUID) rtps.EntityID {

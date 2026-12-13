@@ -14,7 +14,7 @@ Unreleased
   fan-in tests.
 
 - Hint bus is in-tree: the DDS plus MQTT dataplane
-  (internal/dataplane) merged from weld history with ROS interop
+  (internal/dataplane) brought in-tree from its former repository with ROS interop
   removed and CONCORD_DOMAIN_ID replacing ROS_DOMAIN_ID. No external
   middleware dependency.
 

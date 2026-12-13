@@ -16,7 +16,7 @@ import (
 // writerQoSTestTopic plus peers scope every golden and refusal.
 const (
 	writerQoSTestTopic      = "/chatter"
-	writerQoSTestPublisher  = "weld-pub"
+	writerQoSTestPublisher  = "concord-pub"
 	writerQoSTestSubscriber = "ros-echo"
 )
 

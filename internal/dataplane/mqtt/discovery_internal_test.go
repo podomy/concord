@@ -80,7 +80,7 @@ func newDiscoveryBackend(t *testing.T) *Backend {
 
 	backend := &Backend{
 		joined:    true,
-		prefix:    "weld",
+		prefix:    "concord",
 		conn:      newMemoryConn(),
 		version:   Version5,
 		lastGen:   make(map[string]uint64),
@@ -122,7 +122,7 @@ func TestDelayedRetractNeverHidesAnnounce(t *testing.T) {
 	ctx := context.Background()
 	backend := newDiscoveryBackend(t)
 
-	topic, err := EncodeDiscoveryTopic("weld", 0, "talker", KindData, "/chatter")
+	topic, err := EncodeDiscoveryTopic("concord", 0, "talker", KindData, "/chatter")
 	if err != nil {
 		t.Fatalf("discovery topic: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestRejectedAnnounceKeepsDiscSeq(t *testing.T) {
 	ctx := context.Background()
 
 	backend := &Backend{
-		prefix:    "weld",
+		prefix:    "concord",
 		conn:      newMemoryConn(),
 		version:   Version5,
 		lastGen:   make(map[string]uint64),
@@ -207,7 +207,7 @@ func TestMalformedDiscoveryLegSkipsInbox(t *testing.T) {
 
 	backend := newDiscoveryBackend(t)
 
-	if backend.noteDiscoveryMessage(ConnMessage{Topic: "weld/0/sdp", Payload: []byte("{}")}) != true {
+	if backend.noteDiscoveryMessage(ConnMessage{Topic: "concord/0/sdp", Payload: []byte("{}")}) != true {
 		t.Fatalf("bare sdp topic not skipped")
 	}
 
@@ -226,7 +226,7 @@ func TestTakeDecodeErrorCountsDrop(t *testing.T) {
 	backend := newDiscoveryBackend(t)
 	ctx := context.Background()
 
-	backend.stageWire(ConnMessage{Topic: "weld/0/rt/chatter", Payload: []byte{0x01}})
+	backend.stageWire(ConnMessage{Topic: "concord/0/rt/chatter", Payload: []byte{0x01}})
 
 	if _, err := backend.TakeBytes(ctx); err == nil {
 		t.Fatalf("take of corrupt envelope succeeded, want error")

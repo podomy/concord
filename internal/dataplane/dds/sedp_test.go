@@ -1492,7 +1492,7 @@ func checkSEDPUserdataRosStyle(t *testing.T) {
 	}
 }
 
-// checkSEDPUserdataExtended checks unknown keys and the Weld additions.
+// checkSEDPUserdataExtended checks unknown keys and the Concord additions.
 func checkSEDPUserdataExtended(t *testing.T) {
 	t.Helper()
 

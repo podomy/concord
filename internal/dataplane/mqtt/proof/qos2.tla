@@ -1,6 +1,6 @@
 ---- MODULE qos2 ----
 (*
-  Exactly-once handshake for weld MQTT QoS 2, sender plus receiver plus
+  Exactly-once handshake for concord MQTT QoS 2, sender plus receiver plus
   lossy network plus reconnect epochs. This is the whole protocol: the
   Go implementation in netconn.go, netio.go, and reconnect.go models
   itself after these actions, and qos2_test.go pins the same traces.

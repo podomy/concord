@@ -27,7 +27,7 @@ var (
 
 // PermissionsDoc is the parsed structural form of one permissions document.
 //
-// It accepts the legacy Weld shape with root permissions plus the
+// It accepts the legacy Concord shape with root permissions plus the
 // peer-native OMG shape with root dds containing permissions. Grants
 // bind subject names to scoped rules with validity windows.
 type PermissionsDoc struct {
@@ -62,7 +62,7 @@ type Validity struct {
 }
 
 // Rule scopes one allow or deny rule over domains, topics, partitions,
-// and data tags. Flat fields carry the legacy Weld shape; Publish,
+// and data tags. Flat fields carry the legacy Concord shape; Publish,
 // Subscribe, and Relay carry the peer-native OMG criteria which
 // normalize into the flat fields at parse time.
 type Rule struct {

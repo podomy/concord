@@ -1,6 +1,6 @@
 ---- MODULE reliability ----
 (*
-  Reliable user-DATA delivery for weld DDS: one writer plus one reader
+  Reliable user-DATA delivery for concord DDS: one writer plus one reader
   over a lossy duplicating network with a bounded loss budget.
 
   Mapping to the Go implementation (internal/dataplane/dds):

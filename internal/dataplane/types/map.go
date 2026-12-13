@@ -20,7 +20,7 @@ type MapBound struct {
 // An unbounded map accepts any count that fits uint32. A bounded map
 // rejects counts above the max. Negative counts are rejected. Counts
 // above the 32MiB sequence cap are rejected, matching the C
-// weld_cdr_map_length_check cap and ReadMapLength. Callers must also
+// the C CDR map length check cap and ReadMapLength. Callers must also
 // check Remaining against entry width before allocating, mirroring the
 // sequence CheckSequenceAllocation guard.
 func CheckMapLength(n int, bound MapBound) error {

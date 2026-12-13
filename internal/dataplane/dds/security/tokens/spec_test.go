@@ -416,7 +416,7 @@ func checkIdentityRoundtrip(t *testing.T) {
 	t.Helper()
 
 	identity := IdentityToken{
-		CertSN: "CN=weld", CertAlgo: CertAlgoECPrime256v1, CaSN: "CN=ca", CaAlgo: CertAlgoECPrime256v1,
+		CertSN: "CN=concord", CertAlgo: CertAlgoECPrime256v1, CaSN: "CN=ca", CaAlgo: CertAlgoECPrime256v1,
 	}
 
 	holder, err := BuildIdentityToken(identity)
@@ -439,7 +439,7 @@ func checkIdentityRoundtrip(t *testing.T) {
 		t.Fatalf("parse identity: %v", err)
 	}
 
-	if parsed.CertSN != "CN=weld" || parsed.CaAlgo != CertAlgoECPrime256v1 {
+	if parsed.CertSN != "CN=concord" || parsed.CaAlgo != CertAlgoECPrime256v1 {
 		t.Fatalf("identity mismatch")
 	}
 }

@@ -47,8 +47,10 @@ var (
 	ErrLoanInvalid = errors.New("dds: invalid loan argument")
 )
 
-// LoanVendorWeld identifies the in-process Weld peer in loan offers.
-const LoanVendorWeld = "weld"
+// LoanVendorConcord identifies the in-process Concord peer in loan offers.
+// The value stays "weld": it is frozen loan protocol, matched verbatim
+// against remote offers, and renaming it would split the fleet.
+const LoanVendorConcord = "weld"
 
 // loanPoolMaxEntries caps the number of recycled buffers in one pool.
 const loanPoolMaxEntries = 1024
@@ -388,14 +390,14 @@ func NegotiateLoan(local *types.MessageMembers, peer LoanPeerOffer) (bool, strin
 	if !peer.InProcess {
 		return false, "cross-process path copies: loan requires one shared process"
 	}
-	if peer.Vendor != "" && peer.Vendor != LoanVendorWeld {
+	if peer.Vendor != "" && peer.Vendor != LoanVendorConcord {
 		return false, fmt.Sprintf("cross-vendor peer %q has no shared-memory transport: exchange copies", peer.Vendor)
 	}
 	ok, reason := loanEligible(local)
 	if !ok {
 		return false, reason
 	}
-	return true, fmt.Sprintf("in-process loan for %s: %s", LoanVendorWeld, reason)
+	return true, fmt.Sprintf("in-process loan for %s: %s", LoanVendorConcord, reason)
 }
 
 // LoanedReceiver serves loaned takes over one DataReceiver without
@@ -516,7 +518,7 @@ func (r *LoanedReceiver) TakeLoaned(frame []byte, m *types.MessageMembers) (*Loa
 
 // TakeLoanedFrom reads one RTPS DATA payload and serves it as a loan.
 //
-// It mirrors TakeFrom through the Weld DATA frame path with the same
+// It mirrors TakeFrom through the Concord DATA frame path with the same
 // ordering and copy-once ownership, except the copy lands in a pooled
 // loan. GUID mismatch and foreign plain-CDR samples are rejected loudly
 // so cross-vendor data always flows through the copying TakeFrom path and
@@ -546,7 +548,7 @@ func (r *LoanedReceiver) TakeLoanedFrom(ctx context.Context, s FrameSource, m *t
 	frame, err := ParseRTPSPayload(payload)
 	if err != nil {
 		r.inner.countDrop()
-		return nil, fmt.Errorf("dds: loaned take from payload is not a Weld frame, use TakeFrom copies: %w", err)
+		return nil, fmt.Errorf("dds: loaned take from payload is not a Concord frame, use TakeFrom copies: %w", err)
 	}
 	decoded, err := decodeFrame(frame)
 	if err != nil {

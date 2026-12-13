@@ -273,9 +273,9 @@ func TestQoS2HappyPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-happy")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-happy")
 
-	err := conn.Publish(ctx, "weld/0/rt/chatter", 2, false, []byte{0x05}, Properties{TypeHash: "RIHS01_qos2"})
+	err := conn.Publish(ctx, "concord/0/rt/chatter", 2, false, []byte{0x05}, Properties{TypeHash: "RIHS01_qos2"})
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestQoS2HappyPath(t *testing.T) {
 		t.Fatalf("broker saw no publish")
 	}
 
-	if got.publish.Topic != "weld/0/rt/chatter" || got.publish.QoS != 2 {
+	if got.publish.Topic != "concord/0/rt/chatter" || got.publish.QoS != 2 {
 		t.Fatalf("broker publish = %+v, want qos 2 chatter", got.publish)
 	}
 
@@ -309,7 +309,7 @@ func TestQoS2HappyPath(t *testing.T) {
 
 // runQoS2DedupScript sends one QoS 2 PUBLISH twice and collects PUBRECs.
 func runQoS2DedupScript(raw net.Conn, recs chan uint16) error {
-	packet, err := EncodePublish(Version5, "weld/0/rt/a", 7, 2, false, Properties{}, []byte{0x09})
+	packet, err := EncodePublish(Version5, "concord/0/rt/a", 7, 2, false, Properties{}, []byte{0x09})
 	if err != nil {
 		return err
 	}
@@ -358,14 +358,14 @@ func TestQoS2DuplicatePublishDedups(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-dedup")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-dedup")
 
 	msg, err := conn.Receive(ctx)
 	if err != nil {
 		t.Fatalf("receive: %v", err)
 	}
 
-	if msg.Topic != "weld/0/rt/a" || msg.QoS != 2 || string(msg.Payload) != "\x09" {
+	if msg.Topic != "concord/0/rt/a" || msg.QoS != 2 || string(msg.Payload) != "\x09" {
 		t.Fatalf("receive = %+v, want qos 2 sample", msg)
 	}
 
@@ -394,7 +394,7 @@ func TestQoS2DuplicatePublishDedups(t *testing.T) {
 // runQoS2PubRelScript publishes once, then sends PUBREL twice and
 // collects both PUBCOMPs.
 func runQoS2PubRelScript(raw net.Conn, comps chan uint16) error {
-	packet, err := EncodePublish(Version5, "weld/0/rt/b", 9, 2, false, Properties{}, []byte{0x0B})
+	packet, err := EncodePublish(Version5, "concord/0/rt/b", 9, 2, false, Properties{}, []byte{0x0B})
 	if err != nil {
 		return err
 	}
@@ -455,14 +455,14 @@ func TestQoS2DuplicatePubRelCompResends(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-pubrel")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-pubrel")
 
 	msg, err := conn.Receive(ctx)
 	if err != nil {
 		t.Fatalf("receive: %v", err)
 	}
 
-	if msg.Topic != "weld/0/rt/b" || msg.QoS != 2 {
+	if msg.Topic != "concord/0/rt/b" || msg.QoS != 2 {
 		t.Fatalf("receive = %+v, want qos 2 sample", msg)
 	}
 
@@ -511,9 +511,9 @@ func TestQoS2RefusedPubRec(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-refrec")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-refrec")
 
-	err := conn.Publish(ctx, "weld/0/rt/a", 2, false, []byte{0x01}, Properties{})
+	err := conn.Publish(ctx, "concord/0/rt/a", 2, false, []byte{0x01}, Properties{})
 	if err == nil {
 		t.Fatalf("refused pubrec publish succeeded, want error")
 	}
@@ -567,9 +567,9 @@ func TestQoS2RefusedPubComp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-refcomp")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-refcomp")
 
-	err := conn.Publish(ctx, "weld/0/rt/a", 2, false, []byte{0x01}, Properties{})
+	err := conn.Publish(ctx, "concord/0/rt/a", 2, false, []byte{0x01}, Properties{})
 	if err == nil {
 		t.Fatalf("refused pubcomp publish succeeded, want error")
 	}
@@ -604,12 +604,12 @@ func TestQoS2ResumeReplaysPublish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-redial-pub")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-redial-pub")
 
 	publishErr := make(chan error, 1)
 
 	go func() {
-		publishErr <- conn.Publish(ctx, "weld/0/rt/a", 2, false, []byte{0x05}, Properties{})
+		publishErr <- conn.Publish(ctx, "concord/0/rt/a", 2, false, []byte{0x05}, Properties{})
 	}()
 
 	wantID := awaitQoS2ID(t, ctx, firstID, "first publish")
@@ -655,12 +655,12 @@ func TestQoS2ResumeReplaysPubRel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-redial-rel")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-redial-rel")
 
 	publishErr := make(chan error, 1)
 
 	go func() {
-		publishErr <- conn.Publish(ctx, "weld/0/rt/a", 2, false, []byte{0x05}, Properties{})
+		publishErr <- conn.Publish(ctx, "concord/0/rt/a", 2, false, []byte{0x05}, Properties{})
 	}()
 
 	wantID := awaitQoS2ID(t, ctx, firstID, "first publish")
@@ -726,7 +726,7 @@ func TestQoS2CancelThenResumeConverges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-cancel")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-cancel")
 
 	short, cancelShort := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancelShort()
@@ -734,7 +734,7 @@ func TestQoS2CancelThenResumeConverges(t *testing.T) {
 	publishErr := make(chan error, 1)
 
 	go func() {
-		publishErr <- conn.Publish(short, "weld/0/rt/a", 2, false, []byte{0x05}, Properties{})
+		publishErr <- conn.Publish(short, "concord/0/rt/a", 2, false, []byte{0x05}, Properties{})
 	}()
 
 	wantID := awaitQoS2ID(t, ctx, firstID, "first publish")
@@ -797,7 +797,7 @@ func runMalformedPubRelScript(raw net.Conn) error {
 
 // exchangeQoS2PubRec publishes one QoS 2 sample and reads its PUBREC.
 func exchangeQoS2PubRec(raw net.Conn) (uint16, error) {
-	packet, err := EncodePublish(Version5, "weld/0/rt/c", 11, 2, false, Properties{}, []byte{0x0D})
+	packet, err := EncodePublish(Version5, "concord/0/rt/c", 11, 2, false, Properties{}, []byte{0x0D})
 	if err != nil {
 		return 0, err
 	}
@@ -892,14 +892,14 @@ func TestQoS2MalformedPubRelGetsNoComp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn := dialQoS2Conn(t, ctx, listener, "weld-qos2-badrel")
+	conn := dialQoS2Conn(t, ctx, listener, "concord-qos2-badrel")
 
 	msg, err := conn.Receive(ctx)
 	if err != nil {
 		t.Fatalf("receive: %v", err)
 	}
 
-	if msg.Topic != "weld/0/rt/c" || msg.QoS != 2 {
+	if msg.Topic != "concord/0/rt/c" || msg.QoS != 2 {
 		t.Fatalf("receive = %+v, want qos 2 sample", msg)
 	}
 

@@ -629,7 +629,7 @@ func TestContentFilterTruncatedSweep(t *testing.T) {
 // intFilterDesc builds a single int64 field descriptor for boundary tests.
 func intFilterDesc() *types.MessageMembers {
 	return &types.MessageMembers{
-		Namespace:   "weld_test__msg",
+		Namespace:   "concord_test__msg",
 		Name:        "IntBound",
 		MemberCount: 1,
 		Members: []types.MessageMember{
@@ -641,7 +641,7 @@ func intFilterDesc() *types.MessageMembers {
 // uintFilterDesc builds a single uint64 field descriptor for boundary tests.
 func uintFilterDesc() *types.MessageMembers {
 	return &types.MessageMembers{
-		Namespace:   "weld_test__msg",
+		Namespace:   "concord_test__msg",
 		Name:        "UintBound",
 		MemberCount: 1,
 		Members: []types.MessageMember{

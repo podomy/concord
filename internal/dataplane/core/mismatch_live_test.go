@@ -173,12 +173,12 @@ func checkLiveCountsPlusPolicyKinds(t *testing.T) {
 		t.Fatalf("log lines = %d, want 5", len(*lines))
 	}
 	metrics := FormatMismatchMetrics(r.Counter())
-	want := "weld_mismatch{policy=\"reliability\"} 1\n" +
-		"weld_mismatch{policy=\"durability\"} 1\n" +
-		"weld_mismatch{policy=\"deadline\"} 1\n" +
-		"weld_mismatch{policy=\"liveliness\"} 1\n" +
-		"weld_mismatch{policy=\"lease_duration\"} 1\n" +
-		"weld_mismatch_total 5\n"
+	want := "concord_mismatch{policy=\"reliability\"} 1\n" +
+		"concord_mismatch{policy=\"durability\"} 1\n" +
+		"concord_mismatch{policy=\"deadline\"} 1\n" +
+		"concord_mismatch{policy=\"liveliness\"} 1\n" +
+		"concord_mismatch{policy=\"lease_duration\"} 1\n" +
+		"concord_mismatch_total 5\n"
 	if metrics != want {
 		t.Fatalf("metrics exposition = %q, want %q", metrics, want)
 	}
@@ -242,7 +242,7 @@ func checkLiveReporterNilSafety(t *testing.T) {
 		t.Fatalf("nil log reporter total = %d, want 1", got)
 	}
 	metrics := FormatMismatchMetrics(nil)
-	if !strings.Contains(metrics, "weld_mismatch_total 0") {
+	if !strings.Contains(metrics, "concord_mismatch_total 0") {
 		t.Fatalf("nil counter metrics = %q, want zero total", metrics)
 	}
 }
@@ -274,11 +274,11 @@ func assertLiveLogCarries(t *testing.T, line string, policy PolicyKind) {
 // assertLiveMetricsCarries pins metrics text carries one policy count plus total.
 func assertLiveMetricsCarries(t *testing.T, metrics string, policy PolicyKind, count, total uint64) {
 	t.Helper()
-	wantPolicy := "weld_mismatch{policy=\"" + string(policy) + "\"} 1"
+	wantPolicy := "concord_mismatch{policy=\"" + string(policy) + "\"} 1"
 	if count == 1 && !strings.Contains(metrics, wantPolicy) {
 		t.Fatalf("metrics miss %q:\n%s", wantPolicy, metrics)
 	}
-	wantTotal := "weld_mismatch_total 1"
+	wantTotal := "concord_mismatch_total 1"
 	if total == 1 && !strings.Contains(metrics, wantTotal) {
 		t.Fatalf("metrics miss %q:\n%s", wantTotal, metrics)
 	}

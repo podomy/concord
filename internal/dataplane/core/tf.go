@@ -55,7 +55,7 @@ const TFHistoryDepth = FacadeHistoryDepth
 // wire depth.
 const TFStaticHistoryDepth uint64 = 1
 
-// TFQoS returns the profile Weld publishes and subscribes for dynamic
+// TFQoS returns the profile Concord publishes and subscribes for dynamic
 // transforms: reliable volatile keep last depth TFHistoryDepth.
 func TFQoS() QoSProfile {
 	return QoSProfile{
@@ -67,7 +67,7 @@ func TFQoS() QoSProfile {
 	}
 }
 
-// TFStaticQoS returns the profile Weld publishes and subscribes for static
+// TFStaticQoS returns the profile Concord publishes and subscribes for static
 // transforms: reliable transient local keep last depth TFStaticHistoryDepth.
 func TFStaticQoS() QoSProfile {
 	return QoSProfile{

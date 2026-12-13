@@ -1,6 +1,6 @@
 ---- MODULE crypto_rekey ----
 (*
-  Key-revision safety for weld DDS Security (DDS-SECURITY 1.2 9.5.1.8
+  Key-revision safety for concord DDS Security (DDS-SECURITY 1.2 9.5.1.8
   KeyFactory revise/activate plus 9.8.9.5 revision distribution and
   7.3.20 key lookup on decode).
 

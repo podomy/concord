@@ -3,10 +3,10 @@
 
 package dds
 
-// Content filtered topics, Weld side per-sample filtering with drop reasons.
+// Content filtered topics, Concord side per-sample filtering with drop reasons.
 //
 // DDS ContentFilteredTopic lets a reader subscribe with a filter expression
-// and drop non-matching samples. Weld has no filter support today, so this
+// and drop non-matching samples. Concord has no filter support today, so this
 // file provides the pure building blocks a future take-path hook can call:
 // a lexer plus parser for a documented subset of the DDS SQL filter
 // expression grammar, an evaluator over XCDR1 payloads described by

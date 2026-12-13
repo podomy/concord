@@ -366,6 +366,8 @@ func extraReferences(raw []byte) []envelopeReference {
 // This is the documented deviation from full C14N: a fixed line-oriented
 // encoding instead of canonical XML. Sign and verify share it exactly.
 func canonicalSignedInfo(info envelopeSignedInfo, digestB64 string) []byte {
+	// The version line stays WELD-XMLDSIGv1: peers verify it verbatim,
+	// and renaming it would split the fleet.
 	out := "WELD-XMLDSIGv1\n"
 	out += info.CanonicalizationMethod.Algorithm + "\n"
 	out += info.SignatureMethod.Algorithm + "\n"

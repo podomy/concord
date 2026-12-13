@@ -64,32 +64,32 @@ func TestParamTypeCodes(t *testing.T) {
 // TestParamServiceNames checks six services for one node.
 func TestParamServiceNames(t *testing.T) {
 	t.Parallel()
-	services, err := ParamServiceNames("/weld")
+	services, err := ParamServiceNames("/concord")
 	if err != nil {
 		t.Fatalf("service names: %v", err)
 	}
-	if services.Describe != "/weld/describe_parameters" {
+	if services.Describe != "/concord/describe_parameters" {
 		t.Fatalf("describe = %q", services.Describe)
 	}
-	if services.Get != "/weld/get_parameters" {
+	if services.Get != "/concord/get_parameters" {
 		t.Fatalf("get = %q", services.Get)
 	}
-	if services.GetTypes != "/weld/get_parameter_types" {
+	if services.GetTypes != "/concord/get_parameter_types" {
 		t.Fatalf("get types = %q", services.GetTypes)
 	}
-	if services.List != "/weld/list_parameters" {
+	if services.List != "/concord/list_parameters" {
 		t.Fatalf("list = %q", services.List)
 	}
-	if services.Set != "/weld/set_parameters" {
+	if services.Set != "/concord/set_parameters" {
 		t.Fatalf("set = %q", services.Set)
 	}
-	if services.SetAtomically != "/weld/set_parameters_atomically" {
+	if services.SetAtomically != "/concord/set_parameters_atomically" {
 		t.Fatalf("set atomically = %q", services.SetAtomically)
 	}
 	if ParamEventsTopic != "/parameter_events" {
 		t.Fatalf("events topic = %q, want /parameter_events", ParamEventsTopic)
 	}
-	_, err = ParamServiceNames("weld")
+	_, err = ParamServiceNames("concord")
 	if err == nil {
 		t.Fatalf("relative node accepted, want error")
 	}
@@ -102,7 +102,7 @@ func TestParamServiceNames(t *testing.T) {
 // TestParamTopics checks request and reply mapping.
 func TestParamTopics(t *testing.T) {
 	t.Parallel()
-	services, err := ParamServiceNames("/weld")
+	services, err := ParamServiceNames("/concord")
 	if err != nil {
 		t.Fatalf("service names: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestParamTopics(t *testing.T) {
 // TestMemoryStoreDeclareGet checks declare then get round trip.
 func TestMemoryStoreDeclareGet(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "my_int", ParamValue{Type: ParamInteger, Integer: 42})
 	value, ok := store.Get("my_int")
 	if !ok {
@@ -150,15 +150,15 @@ func TestMemoryStoreDeclareGet(t *testing.T) {
 	if missing.Type != ParamNotSet {
 		t.Fatalf("absent type = %d, want not set", missing.Type)
 	}
-	if store.NodeName() != "/weld" {
-		t.Fatalf("node = %q, want /weld", store.NodeName())
+	if store.NodeName() != "/concord" {
+		t.Fatalf("node = %q, want /concord", store.NodeName())
 	}
 }
 
 // TestMemoryStoreDeclareDuplicate checks second declare fails.
 func TestMemoryStoreDeclareDuplicate(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "dup", ParamValue{Type: ParamBool, Bool: true})
 	err := store.Declare(Parameter{Name: "dup", Value: ParamValue{Type: ParamBool, Bool: false}}, ParamDescriptor{Name: "dup", Type: ParamBool})
 	if err == nil {
@@ -169,7 +169,7 @@ func TestMemoryStoreDeclareDuplicate(t *testing.T) {
 // TestMemoryStoreDeclareRejectsBad checks invalid names and types fail.
 func TestMemoryStoreDeclareRejectsBad(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	cases := []Parameter{
 		{Name: "", Value: ParamValue{Type: ParamBool}},
 		{Name: "has space", Value: ParamValue{Type: ParamBool}},
@@ -188,7 +188,7 @@ func TestMemoryStoreDeclareRejectsBad(t *testing.T) {
 // TestMemoryStoreSetAutoDeclare checks set on missing auto declares.
 func TestMemoryStoreSetAutoDeclare(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	results := store.SetMany([]Parameter{{Name: "auto", Value: ParamValue{Type: ParamString, String: "hi"}}})
 	if len(results) != 1 || !results[0].Successful {
 		t.Fatalf("auto declare set = %+v, want success", results)
@@ -206,7 +206,7 @@ func TestMemoryStoreSetAutoDeclare(t *testing.T) {
 // TestMemoryStoreReadOnly checks read only blocks changes.
 func TestMemoryStoreReadOnly(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	err := store.Declare(Parameter{Name: "ro", Value: ParamValue{Type: ParamInteger, Integer: 1}}, ParamDescriptor{Name: "ro", Type: ParamInteger, ReadOnly: true})
 	if err != nil {
 		t.Fatalf("declare ro: %v", err)
@@ -224,7 +224,7 @@ func TestMemoryStoreReadOnly(t *testing.T) {
 // TestMemoryStoreDynamicTyping checks type change rules.
 func TestMemoryStoreDynamicTyping(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	err := store.Declare(Parameter{Name: "fixed", Value: ParamValue{Type: ParamInteger, Integer: 1}}, ParamDescriptor{Name: "fixed", Type: ParamInteger})
 	if err != nil {
 		t.Fatalf("declare fixed: %v", err)
@@ -247,7 +247,7 @@ func TestMemoryStoreDynamicTyping(t *testing.T) {
 // TestMemoryStoreRanges checks range enforcement.
 func TestMemoryStoreRanges(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	intDesc := ParamDescriptor{Name: "bounded", Type: ParamInteger, IntegerRange: []IntegerRange{{From: 0, To: 10}}}
 	err := store.Declare(Parameter{Name: "bounded", Value: ParamValue{Type: ParamInteger, Integer: 5}}, intDesc)
 	if err != nil {
@@ -261,7 +261,7 @@ func TestMemoryStoreRanges(t *testing.T) {
 	if !results[0].Successful {
 		t.Fatalf("in range set failed: %+v", results[0])
 	}
-	doubleStore := NewMemoryStore("/weld")
+	doubleStore := NewMemoryStore("/concord")
 	doubleDesc := ParamDescriptor{Name: "d", Type: ParamDouble, FloatingPointRange: []FloatingPointRange{{From: 0.0, To: 1.0}}}
 	err = doubleStore.Declare(Parameter{Name: "d", Value: ParamValue{Type: ParamDouble, Double: 0.5}}, doubleDesc)
 	if err != nil {
@@ -276,7 +276,7 @@ func TestMemoryStoreRanges(t *testing.T) {
 // TestMemoryStoreSetAtomically checks all or none.
 func TestMemoryStoreSetAtomically(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	err := store.Declare(Parameter{Name: "a", Value: ParamValue{Type: ParamInteger, Integer: 1}}, ParamDescriptor{Name: "a", Type: ParamInteger, ReadOnly: true})
 	if err != nil {
 		t.Fatalf("declare a: %v", err)
@@ -309,7 +309,7 @@ func TestMemoryStoreSetAtomically(t *testing.T) {
 // TestMemoryStoreDelete checks NOT_SET deletes.
 func TestMemoryStoreDelete(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "gone", ParamValue{Type: ParamString, String: "bye"})
 	results := store.SetMany([]Parameter{{Name: "gone", Value: ParamValue{Type: ParamNotSet}}})
 	if !results[0].Successful {
@@ -336,7 +336,7 @@ func TestMemoryStoreDelete(t *testing.T) {
 // TestMemoryStoreList checks prefixes and depth.
 func TestMemoryStoreList(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "ctrl.max_vel", ParamValue{Type: ParamDouble, Double: 1.0})
 	mustDeclareParams(t, store, "ctrl.min_vel", ParamValue{Type: ParamDouble, Double: 0.0})
 	mustDeclareParams(t, store, "other", ParamValue{Type: ParamBool, Bool: true})
@@ -357,7 +357,7 @@ func TestMemoryStoreList(t *testing.T) {
 // TestMemoryStoreDescribe checks descriptors for missing.
 func TestMemoryStoreDescribe(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "known", ParamValue{Type: ParamBool, Bool: true})
 	descs := store.Describe([]string{"known", "missing"})
 	if len(descs) != 2 {
@@ -489,7 +489,7 @@ func TestParamValueWireRoundTrip(t *testing.T) {
 //nolint:gocognit // test pins get request, serve, and response decoding for both endians in one run, splitting would obscure intent
 func TestGetParametersWire(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "a", ParamValue{Type: ParamInteger, Integer: 1})
 	mustDeclareParams(t, store, "b", ParamValue{Type: ParamString, String: "x"})
 	guid := paramsTestGUID()
@@ -525,7 +525,7 @@ func TestGetParametersWire(t *testing.T) {
 // TestGetParameterTypesWire checks type codes round trip.
 func TestGetParameterTypesWire(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "flag", ParamValue{Type: ParamBool, Bool: true})
 	guid := paramsTestGUID()
 	for _, le := range []bool{true, false} {
@@ -550,7 +550,7 @@ func TestGetParameterTypesWire(t *testing.T) {
 // TestSetParametersWire checks independent set round trip.
 func TestSetParametersWire(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	guid := paramsTestGUID()
 	for _, le := range []bool{true, false} {
 		params := []Parameter{
@@ -578,7 +578,7 @@ func TestSetParametersWire(t *testing.T) {
 // TestSetAtomicallyWire checks atomic serve round trip.
 func TestSetAtomicallyWire(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "keep", ParamValue{Type: ParamInteger, Integer: 1})
 	guid := paramsTestGUID()
 	for _, le := range []bool{true, false} {
@@ -604,7 +604,7 @@ func TestSetAtomicallyWire(t *testing.T) {
 // TestListParametersWire checks list serve round trip.
 func TestListParametersWire(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "ctrl.a", ParamValue{Type: ParamBool, Bool: true})
 	guid := paramsTestGUID()
 	for _, le := range []bool{true, false} {
@@ -636,7 +636,7 @@ func TestListParametersWire(t *testing.T) {
 // TestDescribeParametersWire checks describe serve round trip.
 func TestDescribeParametersWire(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	mustDeclareParams(t, store, "d", ParamValue{Type: ParamDouble, Double: 1.0})
 	guid := paramsTestGUID()
 	for _, le := range []bool{true, false} {
@@ -673,7 +673,7 @@ func TestDescriptorWireBound(t *testing.T) {
 func TestParameterEventWire(t *testing.T) {
 	t.Parallel()
 	event := ParameterEvent{
-		Node:         "/weld",
+		Node:         "/concord",
 		StampSec:     1,
 		StampNanosec: 2,
 		NewParams:    []Parameter{{Name: "n", Value: ParamValue{Type: ParamBool, Bool: true}}},
@@ -720,7 +720,7 @@ func TestParamWireRejectsTrailing(t *testing.T) {
 // TestMemoryStoreConcurrent checks concurrent declare and set stay safe.
 func TestMemoryStoreConcurrent(t *testing.T) {
 	t.Parallel()
-	store := NewMemoryStore("/weld")
+	store := NewMemoryStore("/concord")
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {

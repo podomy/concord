@@ -58,7 +58,7 @@ func TestKeyedExtractPaddingGolden(t *testing.T) {
 	}
 	members[0].IsKey = true
 	members[1].IsKey = true
-	desc := types.NewMessageMembers("weld_test", "Pad", 8, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
+	desc := types.NewMessageMembers("concord_test", "Pad", 8, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
 	enc := types.NewEncoder(true)
 	enc.WriteUint8(0xAA)
 	enc.WriteUint32(0x01020304)
@@ -180,9 +180,9 @@ func TestKeyedExtractBadDescriptor(t *testing.T) {
 		t.Fatalf("nil descriptor error misses keyed sentinel: %v", err)
 	}
 	members := []types.MessageMember{
-		types.NewNestedMember("inner", 0, "Inner", "weld_test", "Missing"),
+		types.NewNestedMember("inner", 0, "Inner", "concord_test", "Missing"),
 	}
-	desc := types.NewMessageMembers("weld_test", "Broken", 8, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
+	desc := types.NewMessageMembers("concord_test", "Broken", 8, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
 	_, err = ExtractKeyBytes(payload, desc)
 	if err == nil {
 		t.Fatalf("missing nested table succeeded, want failure")
@@ -198,7 +198,7 @@ func TestKeyedExtractSequenceKeyFails(t *testing.T) {
 		types.NewSequenceMember("items", types.RosTypeInt32, 8, 0, "Items"),
 	}
 	members[0].IsKey = true
-	desc := types.NewMessageMembers("weld_test", "SeqKey", 8, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
+	desc := types.NewMessageMembers("concord_test", "SeqKey", 8, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
 	enc := types.NewEncoder(true)
 	err := enc.WriteSequenceLength(1)
 	if err != nil {
@@ -223,7 +223,7 @@ func TestKeyedExtractLongDoubleKeyFails(t *testing.T) {
 		types.NewScalarMember("wide", types.RosTypeLongDbl, 0),
 	}
 	members[0].IsKey = true
-	desc := types.NewMessageMembers("weld_test", "WideKey", 16, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
+	desc := types.NewMessageMembers("concord_test", "WideKey", 16, members, func(_ any, _ types.MessageInit) error { return nil }, func(_ any) error { return nil })
 	enc := types.NewEncoder(true)
 	enc.WriteFloat64(1.5)
 	enc.WriteFloat64(2.5)
@@ -242,8 +242,8 @@ func TestKeyedInstanceHandleGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("extract flat: %v", err)
 	}
-	got := InstanceHandle("weld_test__msg__Keyed", key)
-	want := "aa800d2de33ad88e3afc08b6ef406686"
+	got := InstanceHandle("concord_test__msg__Keyed", key)
+	want := "b69c7355467c2ada0b0801a14fb1c290"
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("keyed handle = %s, want %s", hex.EncodeToString(got[:]), want)
 	}
@@ -255,7 +255,7 @@ func TestKeyedInstanceHandleGolden(t *testing.T) {
 	if got == empty {
 		t.Fatalf("keyed and empty handles must differ")
 	}
-	again := InstanceHandle("weld_test__msg__Keyed", key)
+	again := InstanceHandle("concord_test__msg__Keyed", key)
 	if got != again {
 		t.Fatalf("handle is not pure across calls")
 	}
@@ -263,15 +263,15 @@ func TestKeyedInstanceHandleGolden(t *testing.T) {
 
 // TestKeyedInstanceHandleForPayload pins the extract plus handle one step path.
 func TestKeyedInstanceHandleForPayload(t *testing.T) {
-	got, err := InstanceHandleForPayload("weld_test__msg__Keyed", keyedFlatPayload(t), types.KeyedTestMembers())
+	got, err := InstanceHandleForPayload("concord_test__msg__Keyed", keyedFlatPayload(t), types.KeyedTestMembers())
 	if err != nil {
 		t.Fatalf("handle for payload: %v", err)
 	}
-	want := "aa800d2de33ad88e3afc08b6ef406686"
+	want := "b69c7355467c2ada0b0801a14fb1c290"
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("payload handle = %s, want %s", hex.EncodeToString(got[:]), want)
 	}
-	_, err = InstanceHandleForPayload("weld_test__msg__Keyed", []byte{0x00}, types.KeyedTestMembers())
+	_, err = InstanceHandleForPayload("concord_test__msg__Keyed", []byte{0x00}, types.KeyedTestMembers())
 	if !errors.Is(err, ErrKeyedDecodeFail) {
 		t.Fatalf("short payload handle error = %v, want keyed sentinel", err)
 	}
@@ -287,8 +287,8 @@ func keyedTestReader(keyed bool, hash string) SEDPEndpoint {
 		ID:       SEDPGUID{Entity: entity},
 		ROSTopic: "/keyed",
 		DDSTopic: "rt/keyed",
-		TypeDDS:  "weld_test::msg::dds_::Keyed_",
-		TypeIDL:  "weld_test__msg__Keyed",
+		TypeDDS:  "concord_test::msg::dds_::Keyed_",
+		TypeIDL:  "concord_test__msg__Keyed",
 		TypeHash: hash,
 		IsReader: true,
 		DomainID: 42,
@@ -305,8 +305,8 @@ func keyedTestWriter(keyed bool, hash string) SEDPEndpoint {
 		ID:       SEDPGUID{Entity: entity},
 		ROSTopic: "/keyed",
 		DDSTopic: "rt/keyed",
-		TypeDDS:  "weld_test::msg::dds_::Keyed_",
-		TypeIDL:  "weld_test__msg__Keyed",
+		TypeDDS:  "concord_test::msg::dds_::Keyed_",
+		TypeIDL:  "concord_test__msg__Keyed",
 		TypeHash: hash,
 		IsReader: false,
 		DomainID: 42,

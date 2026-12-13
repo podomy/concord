@@ -13,7 +13,7 @@ import (
 func TestConnectRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	packet, err := EncodeConnect(ConnectOptions{ClientID: "weld-test", KeepAlive: 30})
+	packet, err := EncodeConnect(ConnectOptions{ClientID: "concord-test", KeepAlive: 30})
 	if err != nil {
 		t.Fatalf("encode connect: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestPublishQoS0RoundTrip(t *testing.T) {
 	props := Properties{TypeHash: "RIHS01_abc"}
 	payload := []byte{0x00, 0x01, 0x02}
 
-	packet, err := EncodePublish(Version5, "weld/0/rt/chatter", 0, 0, false, props, payload)
+	packet, err := EncodePublish(Version5, "concord/0/rt/chatter", 0, 0, false, props, payload)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestPublishQoS0RoundTrip(t *testing.T) {
 		t.Fatalf("used = %d, want %d", used, len(packet))
 	}
 
-	if decoded.Topic != "weld/0/rt/chatter" {
+	if decoded.Topic != "concord/0/rt/chatter" {
 		t.Fatalf("topic = %q", decoded.Topic)
 	}
 
@@ -137,7 +137,7 @@ func TestPublishQoS0RoundTrip(t *testing.T) {
 func TestPublishQoS1RoundTrip(t *testing.T) {
 	t.Parallel()
 
-	packet, err := EncodePublish(Version5, "weld/0/rq/svc", 41, 1, true, Properties{}, []byte{0x09})
+	packet, err := EncodePublish(Version5, "concord/0/rq/svc", 41, 1, true, Properties{}, []byte{0x09})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestPublishQoS1RoundTrip(t *testing.T) {
 		t.Fatalf("fresh publish dup is true, want false")
 	}
 
-	dup, err := EncodePublishDup(Version5, "weld/0/rq/svc", 41, 1, true, true, Properties{}, []byte{0x09})
+	dup, err := EncodePublishDup(Version5, "concord/0/rq/svc", 41, 1, true, true, Properties{}, []byte{0x09})
 	if err != nil {
 		t.Fatalf("encode dup: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestPublishQoS2RoundTrip(t *testing.T) {
 func checkQoS2Version(t *testing.T, version Version, name string) {
 	t.Helper()
 
-	packet, err := EncodePublishDup(version, "weld/0/rt/a", 41, 2, false, true, Properties{TypeHash: "RIHS01_qos2"}, []byte{0x01})
+	packet, err := EncodePublishDup(version, "concord/0/rt/a", 41, 2, false, true, Properties{TypeHash: "RIHS01_qos2"}, []byte{0x01})
 	if err != nil {
 		t.Fatalf("encode %s: %v", name, err)
 	}
@@ -214,11 +214,11 @@ func checkQoS2Version(t *testing.T, version Version, name string) {
 func checkQoS2Rejects(t *testing.T) {
 	t.Helper()
 
-	if _, err := EncodePublish(Version5, "weld/0/rt/a", 1, 3, false, Properties{}, nil); err == nil {
+	if _, err := EncodePublish(Version5, "concord/0/rt/a", 1, 3, false, Properties{}, nil); err == nil {
 		t.Fatalf("encode qos 3 succeeded, want error")
 	}
 
-	packet, err := EncodePublish(Version5, "weld/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
+	packet, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -235,7 +235,7 @@ func checkQoS2Rejects(t *testing.T) {
 func TestPublishRejectsDupQoS0(t *testing.T) {
 	t.Parallel()
 
-	packet, err := EncodePublish(Version5, "weld/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
+	packet, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestPubAckSubscribeEncode(t *testing.T) {
 		t.Fatalf("puback id = %d, want 7", id)
 	}
 
-	sub, err := EncodeSubscribe(Version5, 9, "weld/0/rt/#", 0)
+	sub, err := EncodeSubscribe(Version5, 9, "concord/0/rt/#", 0)
 	if err != nil {
 		t.Fatalf("encode subscribe: %v", err)
 	}
@@ -355,7 +355,7 @@ func TestPublishV311RoundTrip(t *testing.T) {
 
 	payload := []byte{0x0A, 0x0B}
 
-	packet, err := EncodePublish(Version311, "weld/0/rt/chatter", 0, 0, false, Properties{TypeHash: "RIHS01_abc"}, payload)
+	packet, err := EncodePublish(Version311, "concord/0/rt/chatter", 0, 0, false, Properties{TypeHash: "RIHS01_abc"}, payload)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -369,7 +369,7 @@ func TestPublishV311RoundTrip(t *testing.T) {
 		t.Fatalf("used = %d, want %d", used, len(packet))
 	}
 
-	if decoded.Topic != "weld/0/rt/chatter" {
+	if decoded.Topic != "concord/0/rt/chatter" {
 		t.Fatalf("topic = %q", decoded.Topic)
 	}
 
@@ -422,12 +422,12 @@ func TestConnAckV311(t *testing.T) {
 func TestSubscribeV311(t *testing.T) {
 	t.Parallel()
 
-	v5, err := EncodeSubscribe(Version5, 9, "weld/0/rt/#", 0)
+	v5, err := EncodeSubscribe(Version5, 9, "concord/0/rt/#", 0)
 	if err != nil {
 		t.Fatalf("encode v5: %v", err)
 	}
 
-	v3, err := EncodeSubscribe(Version311, 9, "weld/0/rt/#", 0)
+	v3, err := EncodeSubscribe(Version311, 9, "concord/0/rt/#", 0)
 	if err != nil {
 		t.Fatalf("encode v3: %v", err)
 	}
@@ -440,7 +440,7 @@ func TestSubscribeV311(t *testing.T) {
 		t.Fatalf("subscribe type = %d", v3[0]>>4)
 	}
 
-	_, err = EncodeSubscribe(Version(99), 9, "weld/0/rt/#", 0)
+	_, err = EncodeSubscribe(Version(99), 9, "concord/0/rt/#", 0)
 	if err == nil {
 		t.Fatalf("unknown version subscribe succeeded, want error")
 	}
@@ -480,17 +480,17 @@ func TestPingReqFraming(t *testing.T) {
 func TestPublishVersionReject(t *testing.T) {
 	t.Parallel()
 
-	_, err := EncodePublish(Version(99), "weld/0/rt/a", 0, 0, false, Properties{}, nil)
+	_, err := EncodePublish(Version(99), "concord/0/rt/a", 0, 0, false, Properties{}, nil)
 	if err == nil {
 		t.Fatalf("unknown version encode succeeded, want error")
 	}
 
-	_, err = EncodePublishDup(Version(99), "weld/0/rt/a", 0, 0, false, false, Properties{}, nil)
+	_, err = EncodePublishDup(Version(99), "concord/0/rt/a", 0, 0, false, false, Properties{}, nil)
 	if err == nil {
 		t.Fatalf("unknown version dup encode succeeded, want error")
 	}
 
-	good, err := EncodePublish(Version5, "weld/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
+	good, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
 	if err != nil {
 		t.Fatalf("encode v5: %v", err)
 	}
@@ -706,12 +706,12 @@ func TestQoS2AcksRoundTrip(t *testing.T) {
 func encodeUnsubscribePair(t *testing.T) ([]byte, []byte) {
 	t.Helper()
 
-	v5, err := EncodeUnsubscribe(Version5, 33, "weld/0/rt/#")
+	v5, err := EncodeUnsubscribe(Version5, 33, "concord/0/rt/#")
 	if err != nil {
 		t.Fatalf("encode v5: %v", err)
 	}
 
-	v3, err := EncodeUnsubscribe(Version311, 33, "weld/0/rt/#")
+	v3, err := EncodeUnsubscribe(Version311, 33, "concord/0/rt/#")
 	if err != nil {
 		t.Fatalf("encode v3: %v", err)
 	}
@@ -745,7 +745,7 @@ func checkUnsubscribeDecode(t *testing.T, v5, v3 []byte) {
 		t.Fatalf("decode v5: %v", err)
 	}
 
-	if id != 33 || filter != "weld/0/rt/#" {
+	if id != 33 || filter != "concord/0/rt/#" {
 		t.Fatalf("v5 = %d %q, want 33 filter", id, filter)
 	}
 
@@ -754,7 +754,7 @@ func checkUnsubscribeDecode(t *testing.T, v5, v3 []byte) {
 		t.Fatalf("decode v3: %v", err)
 	}
 
-	if id != 33 || filter != "weld/0/rt/#" {
+	if id != 33 || filter != "concord/0/rt/#" {
 		t.Fatalf("v3 = %d %q, want 33 filter", id, filter)
 	}
 }
@@ -763,7 +763,7 @@ func checkUnsubscribeDecode(t *testing.T, v5, v3 []byte) {
 func checkUnsubscribeVersionReject(t *testing.T, v5 []byte) {
 	t.Helper()
 
-	_, err := EncodeUnsubscribe(Version(99), 33, "weld/0/rt/#")
+	_, err := EncodeUnsubscribe(Version(99), 33, "concord/0/rt/#")
 	if err == nil {
 		t.Fatalf("unknown version encode succeeded, want error")
 	}
@@ -948,7 +948,7 @@ func TestDecodeRejectsZeroPacketID(t *testing.T) {
 	t.Parallel()
 
 	for _, qos := range []byte{1, 2} {
-		packet, err := EncodePublish(Version5, "weld/0/rt/a", 7, qos, false, Properties{}, []byte{0x01})
+		packet, err := EncodePublish(Version5, "concord/0/rt/a", 7, qos, false, Properties{}, []byte{0x01})
 		if err != nil {
 			t.Fatalf("encode qos %d: %v", qos, err)
 		}
@@ -956,7 +956,7 @@ func TestDecodeRejectsZeroPacketID(t *testing.T) {
 		// Patch the packet id to zero: header is 2 bytes here
 		// (remaining length under 128), then topic length plus topic.
 		patched := append([]byte(nil), packet...)
-		idOff := 2 + 2 + len("weld/0/rt/a")
+		idOff := 2 + 2 + len("concord/0/rt/a")
 		patched[idOff] = 0
 		patched[idOff+1] = 0
 
@@ -1036,24 +1036,24 @@ func TestDecodeRejectsZeroAckID(t *testing.T) {
 func TestEncodeRejectsZeroPacketID(t *testing.T) {
 	t.Parallel()
 
-	if _, err := EncodeSubscribe(Version5, 0, "weld/0/rt/#", 0); err == nil {
+	if _, err := EncodeSubscribe(Version5, 0, "concord/0/rt/#", 0); err == nil {
 		t.Fatalf("encode subscribe id zero succeeded, want error")
 	}
 
-	if _, err := EncodeUnsubscribe(Version5, 0, "weld/0/rt/#"); err == nil {
+	if _, err := EncodeUnsubscribe(Version5, 0, "concord/0/rt/#"); err == nil {
 		t.Fatalf("encode unsubscribe id zero succeeded, want error")
 	}
 
-	if _, err := EncodePublishDup(Version5, "weld/0/rt/a", 0, 1, false, false, Properties{}, []byte{0x01}); err == nil {
+	if _, err := EncodePublishDup(Version5, "concord/0/rt/a", 0, 1, false, false, Properties{}, []byte{0x01}); err == nil {
 		t.Fatalf("encode qos1 publish id zero succeeded, want error")
 	}
 
-	if _, err := EncodePublishDup(Version5, "weld/0/rt/a", 0, 2, false, false, Properties{}, []byte{0x01}); err == nil {
+	if _, err := EncodePublishDup(Version5, "concord/0/rt/a", 0, 2, false, false, Properties{}, []byte{0x01}); err == nil {
 		t.Fatalf("encode qos2 publish id zero succeeded, want error")
 	}
 
 	// QoS 0 carries no id, so zero stays legal there.
-	if _, err := EncodePublishDup(Version5, "weld/0/rt/a", 0, 0, false, false, Properties{}, []byte{0x01}); err != nil {
+	if _, err := EncodePublishDup(Version5, "concord/0/rt/a", 0, 0, false, false, Properties{}, []byte{0x01}); err != nil {
 		t.Fatalf("encode qos0 publish id zero failed: %v", err)
 	}
 
@@ -1078,7 +1078,7 @@ func TestEncodeRejectsZeroPacketID(t *testing.T) {
 func TestEncodeRejectsDupQoS0(t *testing.T) {
 	t.Parallel()
 
-	if _, err := EncodePublishDup(Version5, "weld/0/rt/a", 0, 0, false, true, Properties{}, []byte{0x01}); err == nil {
+	if _, err := EncodePublishDup(Version5, "concord/0/rt/a", 0, 0, false, true, Properties{}, []byte{0x01}); err == nil {
 		t.Fatalf("encode dup qos0 succeeded, want error")
 	}
 }
@@ -1090,7 +1090,7 @@ func TestEncodeRejectsV311ExtraProps(t *testing.T) {
 
 	props := Properties{Extra: map[string]string{"k": "v"}}
 
-	if _, err := EncodePublishDup(Version311, "weld/0/rt/a", 0, 0, false, false, props, []byte{0x01}); err == nil {
+	if _, err := EncodePublishDup(Version311, "concord/0/rt/a", 0, 0, false, false, props, []byte{0x01}); err == nil {
 		t.Fatalf("encode v311 extra props succeeded, want error")
 	}
 }

@@ -117,7 +117,7 @@ func (s InstanceStateKind) String() string {
 // SourceTimestamp is the sender time when known, else the reception time:
 // v1 DATA frames carry no source stamp, so both stamps coincide there and
 // stay documented as reception bound. PublicationHandle holds the writer
-// GUID bytes. SampleSequence is a Weld extension carrying the per-writer
+// GUID bytes. SampleSequence is a Concord extension carrying the per-writer
 // DATA sequence, documented as such.
 type SampleInfo struct {
 	// SampleState is read once returned by read or take.

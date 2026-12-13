@@ -1,6 +1,6 @@
 ---- MODULE takelegs ----
 (*
-  Take-path leg buffering for the weld MQTT backend.
+  Take-path leg buffering for the concord MQTT backend.
 
   Models backend.go stageWire/pump plus the two take paths and the two
   leg buffers, with the request/reply distinction abstracted to one

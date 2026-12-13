@@ -3,7 +3,7 @@
 
 // Per-profile writer QoS translation for the CycloneDDS SEDP path.
 //
-// Weld always announced reliable plus transient local depth 100 for every
+// Concord always announced reliable plus transient local depth 100 for every
 // topic endpoint while services carved out volatile readers, so exotic
 // requested profiles misbehaved natively: a best effort writer still
 // announced reliable and a volatile writer still announced transient local.
@@ -1109,7 +1109,7 @@ func EncodeLatencyBudget(d WireDuration) []byte {
 //
 // The first occurrence of each QoS PID wins; unknown PIDs are ignored so
 // vendor extensions never break parsing. Reliability, durability, and
-// history are required because Weld has always announced them and matching
+// history are required because Concord has always announced them and matching
 // without them is meaningless; absent deadline, lifespan, or liveliness
 // maps to DDS infinite, which core matching treats exactly like the
 // unspecified default. Malformed value lengths refuse loudly with a typed
@@ -1193,8 +1193,8 @@ func ParseWireQoSEndian(params []rtps.Param, littleEndian bool) (WireQoS, error)
 // semantics) and transient local otherwise. This differs from the DDS spec
 // defaults for absent QoS (best-effort, volatile, keep-last depth 1 per DDS
 // 1.4 2.2.3), which ParseWireQoSsedp3WithDefaults applies to peers that omit
-// PIDs: the facade is Weld's chosen interop offer, not the spec default,
-// so a blank peer decodes to best-effort while Weld announces reliable,
+// PIDs: the facade is Concord's chosen interop offer, not the spec default,
+// so a blank peer decodes to best-effort while Concord announces reliable,
 // and the blank-peer matrix stays asymmetric by design.
 func sedp3FacadeWireQoSsedp3(volatile bool) WireQoS {
 	durability := sedpDurabilityTransientLocal

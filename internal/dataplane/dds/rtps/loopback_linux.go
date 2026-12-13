@@ -52,7 +52,7 @@ const soReusePort = 15
 //
 // SO_REUSEADDR alone is deliberate: every group binder then receives every
 // multicast datagram by fanout. SO_REUSEPORT must stay off: on Linux it
-// load-balances inbound datagrams across same-host sockets, so two Weld
+// load-balances inbound datagrams across same-host sockets, so two Concord
 // participants on one domain would split discovery and DATA by flow hash
 // and one side would starve while the other receives everything.
 func setReuseOptions(fd uintptr, first *error) {

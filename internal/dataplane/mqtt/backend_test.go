@@ -16,7 +16,7 @@ import (
 // testConfig returns a minimal valid config for contract tests.
 func testConfig() mqtt.MqttConfig {
 	return mqtt.MqttConfig{
-		TopicPrefix: "weld",
+		TopicPrefix: "concord",
 		QoS:         0,
 		DomainID:    0,
 	}
@@ -432,12 +432,12 @@ func TestTopicRoundTrip(t *testing.T) {
 func checkTopicRoundTrip(t *testing.T, domain uint32, kind mqtt.Kind, rosTopic string) {
 	t.Helper()
 
-	wire, err := mqtt.EncodeTopic("weld", domain, kind, rosTopic)
+	wire, err := mqtt.EncodeTopic("concord", domain, kind, rosTopic)
 	if err != nil {
 		t.Fatalf("encode %d %s %s: %v", domain, string(kind), rosTopic, err)
 	}
 
-	gotDomain, gotKind, gotROS, err := mqtt.DecodeTopic("weld", wire)
+	gotDomain, gotKind, gotROS, err := mqtt.DecodeTopic("concord", wire)
 	if err != nil {
 		t.Fatalf("decode %q: %v", wire, err)
 	}
@@ -462,16 +462,16 @@ func TestTopicRejectsWildcards(t *testing.T) {
 	badROS := []string{"/a+b", "/a#b", "/a b", "chatter", "", "/a//b", "/a/", "/a\xff", "/a\x00"}
 
 	for _, rosTopic := range badROS {
-		_, err := mqtt.EncodeTopic("weld", 0, mqtt.KindData, rosTopic)
+		_, err := mqtt.EncodeTopic("concord", 0, mqtt.KindData, rosTopic)
 		if err == nil {
 			t.Fatalf("encode %q succeeded, want error", rosTopic)
 		}
 	}
 
-	badWire := []string{"weld/0/rt/a+b", "weld/0/rt/a#b", "weld/0/rt/a b", "weld/0/xx/a", "other/0/rt/a", "weld/999/rt/a"}
+	badWire := []string{"concord/0/rt/a+b", "concord/0/rt/a#b", "concord/0/rt/a b", "concord/0/xx/a", "other/0/rt/a", "concord/999/rt/a"}
 
 	for _, wire := range badWire {
-		_, _, _, err := mqtt.DecodeTopic("weld", wire)
+		_, _, _, err := mqtt.DecodeTopic("concord", wire)
 		if err == nil {
 			t.Fatalf("decode %q succeeded, want error", wire)
 		}
@@ -482,9 +482,9 @@ func TestTopicRejectsWildcards(t *testing.T) {
 func TestConfigValidate(t *testing.T) {
 	t.Parallel()
 
-	normalized := mqtt.NormalizePrefix("  /weld/  ")
-	if normalized != "weld" {
-		t.Fatalf("normalized = %q, want %q", normalized, "weld")
+	normalized := mqtt.NormalizePrefix("  /concord/  ")
+	if normalized != "concord" {
+		t.Fatalf("normalized = %q, want %q", normalized, "concord")
 	}
 
 	normalized = mqtt.NormalizePrefix("")
@@ -501,7 +501,7 @@ func TestConfigValidate(t *testing.T) {
 	checkConfigRejected(t, bad, "domain 999")
 
 	bad = testConfig()
-	bad.TopicPrefix = "weld/+"
+	bad.TopicPrefix = "concord/+"
 	checkConfigRejected(t, bad, "plus prefix")
 
 	bad = testConfig()
@@ -547,7 +547,7 @@ func TestConfigValidate(t *testing.T) {
 
 	good := testConfig()
 	good.Username = "fleet"
-	good.Will.Topic = "weld/0/sdp/fleet"
+	good.Will.Topic = "concord/0/sdp/fleet"
 	checkConfigAccepted(t, good)
 
 	id, err := good.ResolveDomain()
@@ -624,7 +624,7 @@ func TestBackendLeaveDiscoveryGuards(t *testing.T) {
 
 	ctx := context.Background()
 
-	fresh, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "weld", DomainID: 0})
+	fresh, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "concord", DomainID: 0})
 	if err != nil {
 		t.Fatalf("new: %v", err)
 	}
@@ -651,7 +651,7 @@ func TestAnnounceRejectKeepsGeneration(t *testing.T) {
 
 	ctx := context.Background()
 
-	backend, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "weld", DomainID: 0})
+	backend, err := mqtt.New(mqtt.MqttConfig{TopicPrefix: "concord", DomainID: 0})
 	if err != nil {
 		t.Fatalf("new: %v", err)
 	}

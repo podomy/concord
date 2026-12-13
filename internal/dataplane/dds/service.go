@@ -378,7 +378,7 @@ type ServiceUserdata struct {
 	DDSTopic string
 	// HasDDSTopic is true when the DDS topic echo was present.
 	HasDDSTopic bool
-	// Domain is the Weld domain ID when present.
+	// Domain is the Concord domain ID when present.
 	Domain uint32
 	// HasDomain is true when the domain was present.
 	HasDomain bool
