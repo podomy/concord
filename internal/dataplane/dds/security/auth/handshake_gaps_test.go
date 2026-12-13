@@ -472,3 +472,36 @@ func TestSeenCapFailsClosedauth7(t *testing.T) {
 		t.Fatal("unbounded inbound ids never tripped the cap")
 	}
 }
+
+// A revoked peer fails verification and secret release even with a
+// valid chain: revocation is consulted at verify time and again on
+// every SharedSecret call, so post-authentication revocation still
+// closes the tap.
+func TestRevokedPeerFailsVerifyAndSecret(t *testing.T) {
+	t.Parallel()
+
+	managerA, managerB := signedLoopbackManagers(t)
+	now := time.Now()
+	_, _, final := signedLoopbackRequest(t, managerA, managerB, now)
+	signedLoopbackFinal(t, managerA, managerB, 3, final)
+
+	if !managerB.Authenticated("participant-A") {
+		t.Fatal("expected authenticated session before revocation")
+	}
+
+	peerDER := managerB.sessions["participant-A"].PeerCertDER
+	peerCert, err := x509.ParseCertificate(peerDER)
+	if err != nil {
+		t.Fatalf("parse peer cert: %v", err)
+	}
+	managerB.SetRevoked(map[string]struct{}{
+		revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String()): {},
+	})
+
+	if _, err := managerB.SharedSecret("participant-A"); err == nil {
+		t.Fatal("secret released for revoked peer")
+	}
+	if managerB.Authenticated("participant-A") {
+		t.Fatal("revoked peer still reports authenticated")
+	}
+}
