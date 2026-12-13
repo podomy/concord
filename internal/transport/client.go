@@ -305,9 +305,14 @@ func (c *Client) evict(sess *pooledSession) {
 	c.evictLocked(sess)
 }
 
-// evictLocked drops and closes sess when pooled. The caller holds sessMu.
+// evictLocked drops and closes sess when pooled and idle. The caller holds sessMu.
+// An in-flight session is left for the releaser to evict so a concurrent
+// Sync is never closed underfoot.
 func (c *Client) evictLocked(sess *pooledSession) {
 	if current, ok := c.sessions[sess.key]; !ok || current != sess {
+		return
+	}
+	if sess.refs > 0 {
 		return
 	}
 	delete(c.sessions, sess.key)
@@ -349,7 +354,7 @@ func (c *Client) roundTrip(sess *pooledSession, httpReq *http.Request) (int, []b
 // decodeResponse validates one capped sync page body.
 // expectedCursor is the request cursor the empty page must echo; see
 // validateSyncResponse. A regressive NextCursor keeps the current cursor
-// with a warn instead of failing; see clampRegressiveCursor.
+// with a warn instead of failing; see noteRegressiveCursor.
 func (c *Client) decodeResponse(peer netip.AddrPort, status int, body []byte, expectedCursor string) (SyncResponse, error) {
 	if status != http.StatusOK {
 		return SyncResponse{}, fmt.Errorf("sync %s: status %d: %s", peer, status, bytes.TrimSpace(body))
@@ -364,7 +369,7 @@ func (c *Client) decodeResponse(peer netip.AddrPort, status int, body []byte, ex
 		return SyncResponse{}, fmt.Errorf("sync %s: %w", peer, err)
 	}
 	resp.Events, _ = filterSyncEvents(peer, c.logger, resp.Events)
-	resp, _ = clampRegressiveCursor(expectedCursor, resp, c.logger)
+	noteRegressiveCursor(expectedCursor, resp, c.logger)
 	c.noteDecodeSuccess()
 	return resp, nil
 }
@@ -455,27 +460,26 @@ func checkEmptyEcho(peer netip.AddrPort, resp SyncResponse, expected string) err
 	return nil
 }
 
-// clampRegressiveCursor keeps the cursor monotonic when request and
-// response cursors are comparable. UUIDs carry no order, so backward is
-// only observable in two shapes: a foreign id on an empty page is rejected
-// by validation, and an echo of the request cursor on a non-empty page is a
-// replay of already-held events. The replay keeps the current cursor with
-// a warn instead of failing: the events still apply idempotently, and the
-// caller's advance becomes a no-op instead of a rewind. It reports whether
-// the page was a replay.
-func clampRegressiveCursor(expected string, resp SyncResponse, logger *logs.Logger) (SyncResponse, bool) {
+// noteRegressiveCursor logs a replayed cursor for observability. UUIDs
+// carry no order, so backward is only observable in two shapes: a foreign
+// id on an empty page is rejected by validation, and an echo of the
+// request cursor on a non-empty page is a replay of already-held events.
+// It mutates nothing: the replay break in applyPage stops the pull, and
+// the cursor advance is idempotent, so a replayed page advances to the
+// same value it already held. The bool reports whether a replay was seen.
+func noteRegressiveCursor(expected string, resp SyncResponse, logger *logs.Logger) bool {
 	if len(resp.Events) == 0 {
-		return resp, false
+		return false
 	}
 	want := normalizeCursor(expected)
 	if want == "" || resp.NextCursor != want {
-		return resp, false
+		return false
 	}
 	logger.Warn("sync regressive cursor, keeping current",
 		logs.String("cursor", want),
 		logs.Int("events", len(resp.Events)),
 	)
-	return resp, true
+	return true
 }
 
 // validateSyncEvent checks one page event: identity, clock, payload, dup.

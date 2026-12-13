@@ -185,6 +185,12 @@ func (c MqttConfig) Validate() error {
 	if err != nil {
 		return err
 	}
+	if len(c.ClientID) > maxUTF8 {
+		return fmt.Errorf("mqtt: client id %d bytes above maximum %d", len(c.ClientID), maxUTF8)
+	}
+	if c.ClientID != "" && !utf8.ValidString(c.ClientID) {
+		return errors.New("mqtt: client id carries invalid utf-8") //nolint:wrapcheck // new error, nothing to wrap
+	}
 
 	err = checkPrefix(NormalizePrefix(c.TopicPrefix))
 	if err != nil {
@@ -213,7 +219,9 @@ func (c MqttConfig) Validate() error {
 	return nil
 }
 
-// checkCredentials validates the username plus password pair.
+// checkCredentials validates the username plus password pair. Length and
+// UTF-8 shape are enforced here so misconfig fails at Validate instead of
+// late at the codec; the password never appears in errors.
 func checkCredentials(username, password string) error {
 	err := checkNoWhitespace("username", username)
 	if err != nil {
@@ -222,6 +230,16 @@ func checkCredentials(username, password string) error {
 
 	if strings.ContainsRune(username, 0) || strings.ContainsRune(password, 0) {
 		return errors.New("mqtt: credentials carry null character") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	if len(username) > maxUTF8 {
+		return fmt.Errorf("mqtt: username %d bytes above maximum %d", len(username), maxUTF8)
+	}
+	if len(password) > maxUTF8 {
+		return fmt.Errorf("mqtt: password above maximum %d bytes", maxUTF8)
+	}
+	if !utf8.ValidString(username) || (password != "" && !utf8.ValidString(password)) {
+		return errors.New("mqtt: credentials carry invalid utf-8") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	if password != "" && username == "" {

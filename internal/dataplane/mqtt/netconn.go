@@ -95,6 +95,11 @@ type netConn struct {
 	reconMu sync.Mutex
 	// queue holds received PUBLISH samples in arrival order.
 	queue []ConnMessage
+	// queuedBytes tracks queued payload bytes so a hostile broker
+	// sending max-size samples cannot grow memory without bound: the
+	// count cap alone allows 1024 * 40MiB. Eviction is oldest-first
+	// with every loss counted in dropped.
+	queuedBytes uint64
 	// dropped counts receive queue evictions when takes fall behind.
 	// Best-effort ack write failures after the first per connection
 	// count here too (see noteAckDrop) instead of logging every one.
@@ -981,6 +986,7 @@ func (c *netConn) Receive(ctx context.Context) (ConnMessage, error) {
 
 		if len(c.queue) > 0 {
 			msg := c.queue[0]
+			c.queuedBytes -= queuedSize(msg.Topic, msg.Payload)
 			c.queue = append(c.queue[:0], c.queue[1:]...)
 
 			return msg, nil
@@ -1026,6 +1032,17 @@ func (c *netConn) Close() error {
 	c.failWaitersLocked(fmt.Errorf("mqtt: close: %w", dataplane.ErrBackendClosed))
 	clearBytes(c.connect.Password)
 	clearBytes(c.connect.WillPayload)
+	// Wipe queued payloads and in-flight publish bytes so session
+	// secrets do not linger in heap memory after teardown.
+	for i := range c.queue {
+		clearBytes(c.queue[i].Payload)
+		c.queue[i].Topic = ""
+	}
+	c.queue = nil
+	c.queuedBytes = 0
+	for _, p := range c.inflight {
+		clearBytes(p.payload)
+	}
 	c.mu.Unlock()
 
 	c.stop()

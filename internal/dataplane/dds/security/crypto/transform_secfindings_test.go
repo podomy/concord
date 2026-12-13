@@ -126,3 +126,57 @@ func TestTransformRejectsSupersededSession(t *testing.T) {
 		t.Fatalf("superseded session accepted, want ErrReplay, got %v", err)
 	}
 }
+
+// ResetStream clears the session floor so a re-created key family
+// starts clean instead of rejecting its first session as replay.
+func TestTransformResetStreamClearsFloor(t *testing.T) {
+	t.Parallel()
+
+	var sender [16]byte
+	copy(sender[:], "reset-stream-peer")
+	salt := bytes.Repeat([]byte{0x0d}, 32)
+	key := bytes.Repeat([]byte{0x0c}, 32)
+
+	storeA := NewKeyStore()
+	storeB := NewKeyStore()
+	rec := MasterRecord{Sender: sender, KeyID: 7, Revision: 1, Kind: TransformAES256GCM, Salt: salt, SenderKey: key, Session: 1}
+	if err := storeA.Store(rec); err != nil {
+		t.Fatalf("store A: %v", err)
+	}
+	if err := storeB.Store(rec); err != nil {
+		t.Fatalf("store B: %v", err)
+	}
+	encA, err := NewTransform(storeA)
+	if err != nil {
+		t.Fatalf("new transform A: %v", err)
+	}
+	decB, err := NewTransform(storeB)
+	if err != nil {
+		t.Fatalf("new transform B: %v", err)
+	}
+	headerOld, ctOld, err := encA.Encode(sender, 7, 1, []byte("before-rollover"), nil)
+	if err != nil {
+		t.Fatalf("encode old: %v", err)
+	}
+	rec.Session = 2
+	if err := storeA.Store(rec); err != nil {
+		t.Fatalf("re-store A: %v", err)
+	}
+	if err := storeB.Store(rec); err != nil {
+		t.Fatalf("re-store B: %v", err)
+	}
+	headerNew, ctNew, err := encA.Encode(sender, 7, 1, []byte("after-rollover"), nil)
+	if err != nil {
+		t.Fatalf("encode new: %v", err)
+	}
+	if _, err := decB.Decode(sender, 7, 1, headerNew, ctNew, nil); err != nil {
+		t.Fatalf("decode new: %v", err)
+	}
+	if _, err := decB.Decode(sender, 7, 1, headerOld, ctOld, nil); !errors.Is(err, ErrReplay) {
+		t.Fatalf("superseded session accepted, want ErrReplay, got %v", err)
+	}
+	decB.ResetStream(sender, 7, 1)
+	if _, err := decB.Decode(sender, 7, 1, headerOld, ctOld, nil); err != nil {
+		t.Fatalf("decode after reset: %v", err)
+	}
+}

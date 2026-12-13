@@ -133,7 +133,7 @@ func (r *JSONLReader) ReadWithOffset(ctx context.Context) (*journal.Event, int64
 				r.offset = start
 				return nil, 0, io.EOF
 			}
-			return nil, 0, fmt.Errorf("unmarshal journal event: %w", err)
+			return nil, 0, fmt.Errorf("unmarshal journal event at offset %d: %w (repair: remove or fix the line, then restart)", start, err)
 		}
 
 		return &event, start, nil

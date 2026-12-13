@@ -35,6 +35,11 @@ func (c cursorSet) lookup(peer uuid.UUID) string {
 // advance moves peer's cursor to next, unless next is empty. An empty
 // NextCursor means the peer had nothing new, so the stored cursor
 // must be kept, never cleared. It reports whether the cursor moved.
+// It is intentionally not monotonic: cursors are opaque UUIDs with no
+// order, so a backward check is impossible here. Safety comes from the
+// server binding NextCursor to the last event ID plus the replay break
+// in applyPage and the maxPagesPerTick cap, which bound any replay to
+// already-seen pages.
 func (c cursorSet) advance(peer uuid.UUID, next string) bool {
 	if next == "" {
 		return false

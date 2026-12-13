@@ -352,6 +352,69 @@ func (t *Transform) advanceFloor(stream streamKey, session uint32) {
 	}
 }
 
+// ResetStream drops replay state for one stream so a re-created key
+// family starts clean. Call when the master is removed: the floor and
+// seen nonces belong to the old epoch and must not reject the new one.
+func (t *Transform) ResetStream(sender [16]byte, keyID, revision uint32) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	stream := streamKey{sender: sender, keyID: keyID, revision: revision}
+	delete(t.minSession, stream)
+	for k := range t.seen {
+		if matchesStream(k, sender, keyID, revision) {
+			delete(t.seen, k)
+		}
+	}
+	t.compactOrderLocked()
+}
+
+// ResetSender drops replay state for every stream of one sender.
+func (t *Transform) ResetSender(sender [16]byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for stream := range t.minSession {
+		if stream.sender == sender {
+			delete(t.minSession, stream)
+		}
+	}
+	for k := range t.seen {
+		if len(k) == 36 && k[:16] == string(sender[:]) {
+			delete(t.seen, k)
+		}
+	}
+	t.compactOrderLocked()
+}
+
+// matchesStream reports whether a seen key belongs to one stream.
+func matchesStream(key string, sender [16]byte, keyID, revision uint32) bool {
+	if len(key) != 36 {
+		return false
+	}
+	if key[:16] != string(sender[:]) {
+		return false
+	}
+	return binary.BigEndian.Uint32([]byte(key[16:20])) == keyID &&
+		binary.BigEndian.Uint32([]byte(key[20:24])) == revision
+}
+
+// compactOrderLocked drops evicted keys from the order slice. The caller
+// holds mu.
+func (t *Transform) compactOrderLocked() {
+	kept := t.order[:0]
+	for _, k := range t.order {
+		if _, ok := t.seen[k]; ok {
+			kept = append(kept, k)
+		}
+	}
+	for i := len(kept); i < len(t.order); i++ {
+		t.order[i] = ""
+	}
+	t.order = kept
+	if t.start > len(t.order) {
+		t.start = len(t.order)
+	}
+}
+
 // openWithKey derives one session key and opens one payload.
 func openWithKey(keyBytes, salt []byte, kind, session uint32, nonce [12]byte, fullAAD, ciphertext []byte) ([]byte, error) {
 	sessionKey, err := DeriveSessionKey(keyBytes, salt, session, "SessionKey")

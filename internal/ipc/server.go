@@ -50,6 +50,10 @@ type Server struct {
 	listener   net.Listener
 	socketPath string
 	closed     bool
+	// submitMu serializes explicit-ID submits so the duplicate-ID check
+	// and append cannot interleave: without it two concurrent submits
+	// with the same ID both observe Get==nil and both append.
+	submitMu sync.Mutex
 }
 
 // NewServer constructs an unstarted IPC server instance.

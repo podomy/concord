@@ -278,6 +278,9 @@ func takeDNSServer() *dns.Server {
 // Serves UDP only: no TCP listener and no EDNS. Oversized answers truncate
 // with TC set; see maxUDPResponse.
 func Start(ctx context.Context, memberService *peerdiscovery.MemberService, logger *logs.Logger, addr string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("dns start: %w", err)
+	}
 	if addr == "" {
 		addr = ":" + DNSPort
 	}

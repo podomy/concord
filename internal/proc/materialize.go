@@ -129,6 +129,12 @@ func stageOne(ctx context.Context, fetch func(ctx context.Context, digest, dest 
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return fmt.Errorf("stage file make parent: %w", err)
 	}
+	// Re-check after MkdirAll: it follows links, so a link planted
+	// between the prefix walk and the write would otherwise redirect the
+	// fetch outside staging.
+	if err := rejectSymlinkPrefix(filepath.Dir(target), staging); err != nil {
+		return err
+	}
 	if err := checkTargetClear(target, f.Path); err != nil {
 		return err
 	}
