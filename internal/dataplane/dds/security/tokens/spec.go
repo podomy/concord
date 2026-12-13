@@ -1382,7 +1382,7 @@ func CryptoKindFromWire(wire uint32) (uint32, error) {
 // package parses.
 //
 // Supported and verified: excise-bytes canonicalization
-// (urn:weld:xmlsig:excise-bytes-sha256), SHA-256 and SHA-512 digests,
+// (urn:concord:xmlsig:excise-bytes-sha256), SHA-256 and SHA-512 digests,
 // RSA PKCS1v15 with SHA-256, ECDSA with SHA-256 or SHA-512, RSA-PSS
 // with SHA-256 or SHA-512, prefixed ds:/dsig: Signature forms, and
 // multi-reference envelopes whose first reference carries the
