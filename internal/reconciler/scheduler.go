@@ -23,6 +23,15 @@ import (
 
 // MemberSource lists current membership (memberlist).
 // *peerdiscovery.MemberService implements it.
+//
+// Assumed contract, relied on by leader election and orphan detection:
+// the library excludes dead and left nodes before they arrive here, so
+// only alive and suspect entries are ever seen; suspect entries are
+// transient and resolve to alive or dead within the suspicion timeout.
+// Election filters further to alive only. If a memberlist upgrade ever
+// started returning dead nodes, a dead lowest UUID would win every
+// election and stall all scheduling with no log, so that upgrade path
+// must re-check this filter.
 type MemberSource interface {
 	Members() ([]peerdiscovery.Node, error)
 }
