@@ -4,7 +4,6 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -19,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/journal"
+	"github.com/podomy/concord/internal/logs"
 )
 
 // Nil verifier on the responder side fails closed with no handshake.
@@ -88,52 +88,6 @@ func syncValidationCases() []syncValidationCase {
 				return SyncResponse{}
 			},
 			want: "",
-		},
-		{
-			name: "zero timestamp rejected",
-			build: func() SyncResponse {
-				resp := boundSyncResponse()
-				resp.Events[0].Timestamp = time.Time{}
-				return resp
-			},
-			want: "zero timestamp",
-		},
-		{
-			name: "far future timestamp rejected",
-			build: func() SyncResponse {
-				resp := boundSyncResponse()
-				resp.Events[1].Timestamp = time.Now().Add(2 * time.Hour)
-				return resp
-			},
-			want: "beyond skew",
-		},
-		{
-			name: "nil payload rejected",
-			build: func() SyncResponse {
-				resp := boundSyncResponse()
-				resp.Events[0].Payload = nil
-				return resp
-			},
-			want: "nil payload",
-		},
-		{
-			name: "oversize payload rejected",
-			build: func() SyncResponse {
-				resp := boundSyncResponse()
-				resp.Events[0].Payload = bytes.Repeat([]byte("a"), maxSyncEventPayload+1)
-				return resp
-			},
-			want: "over max",
-		},
-		{
-			name: "duplicate ids rejected",
-			build: func() SyncResponse {
-				resp := boundSyncResponse()
-				resp.Events[1].ID = resp.Events[0].ID
-				resp.NextCursor = resp.Events[0].ID.String()
-				return resp
-			},
-			want: "duplicated",
 		},
 		{
 			name: "cursor mismatch rejected",
@@ -346,5 +300,46 @@ func TestNoiseConnEmptyFrameCap(t *testing.T) {
 	}
 	if werr := <-writeCh; werr != nil {
 		t.Fatalf("writer: %v", werr)
+	}
+}
+
+// Filter drops invalid events with a count and keeps the survivors, so
+// one bad line stalls neither the page nor the peer. Page-shape rules
+// stay fail-closed in validateSyncResponse; only per-event validity
+// filters here.
+func TestFilterSyncEventsDropsInvalidKeepsValid(t *testing.T) {
+	t.Parallel()
+
+	peer := netip.MustParseAddrPort("127.0.0.1:8443")
+	logger := logs.NewNop()
+
+	good := testEvent("good")
+	badTime := testEvent("bad-time")
+	badTime.Timestamp = time.Time{}
+	badPayload := testEvent("bad-payload")
+	badPayload.Payload = nil
+	dup := good
+	events := []journal.Event{good, badTime, badPayload, dup}
+
+	kept, dropped := filterSyncEvents(peer, logger, events)
+	if dropped != 3 {
+		t.Fatalf("dropped = %d, want 3", dropped)
+	}
+	if len(kept) != 1 || kept[0].ID != good.ID {
+		t.Fatalf("kept = %v, want only the good event", kept)
+	}
+}
+
+// A fully poisoned page filters to empty without error; the caller
+// advances past it instead of retrying forever.
+func TestFilterSyncEventsAllPoisoned(t *testing.T) {
+	t.Parallel()
+
+	peer := netip.MustParseAddrPort("127.0.0.1:8443")
+	bad := testEvent("bad")
+	bad.Timestamp = time.Now().Add(2 * time.Hour)
+	kept, dropped := filterSyncEvents(peer, logs.NewNop(), []journal.Event{bad})
+	if dropped != 1 || len(kept) != 0 {
+		t.Fatalf("kept = %d, dropped = %d, want 0 and 1", len(kept), dropped)
 	}
 }

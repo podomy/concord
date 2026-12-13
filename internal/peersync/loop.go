@@ -5,6 +5,7 @@ package peersync
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"time"
@@ -172,8 +173,8 @@ func pullTick(
 	}
 
 	current := membersExceptSelf(selfID, list)
-	synced := pullMeet(ctx, logger, state, previous, current)
-	pullPeriodic(ctx, logger, state, current, synced)
+	attempted := pullMeet(ctx, logger, state, previous, current)
+	pullPeriodic(ctx, logger, state, current, attempted)
 	return current
 }
 
@@ -190,23 +191,23 @@ func membersExceptSelf(selfID uuid.UUID, members []peerdiscovery.Node) map[uuid.
 }
 
 // pullMeet Syncs peers that became alive this tick (first sight or dead→alive).
-// Returns the set of peer IDs successfully synced so periodic can skip them.
+// Returns every attempted ID; the periodic pass skips them so one tick
+// never dials a peer twice, failed or not (the next tick retries).
 func pullMeet(
 	ctx context.Context,
 	logger *logs.Logger,
 	state pullState,
 	previous, current map[uuid.UUID]peerdiscovery.Node,
 ) map[uuid.UUID]struct{} {
-	synced := map[uuid.UUID]struct{}{}
+	attempted := map[uuid.UUID]struct{}{}
 	for id, member := range current {
 		if !becameAlive(previous, id, member) {
 			continue
 		}
-		if syncOne(ctx, logger, state, member) {
-			synced[id] = struct{}{}
-		}
+		attempted[id] = struct{}{}
+		syncOne(ctx, logger, state, member)
 	}
-	return synced
+	return attempted
 }
 
 // becameAlive reports a meet edge: member is alive now and was not alive before
@@ -219,20 +220,21 @@ func becameAlive(previous map[uuid.UUID]peerdiscovery.Node, id uuid.UUID, member
 	return !seen || old.State != peerdiscovery.NodeStateAlive
 }
 
-// pullPeriodic Syncs every currently alive peer that was not already synced
-// this tick (avoids double Sync on the meet tick).
+// pullPeriodic Syncs every currently alive peer that was not already
+// touched this tick (avoids double Sync on the meet tick, including
+// meet attempts that failed: the next tick retries them).
 func pullPeriodic(
 	ctx context.Context,
 	logger *logs.Logger,
 	state pullState,
 	current map[uuid.UUID]peerdiscovery.Node,
-	syncedThisTick map[uuid.UUID]struct{},
+	attemptedThisTick map[uuid.UUID]struct{},
 ) {
 	for id, member := range current {
 		if member.State != peerdiscovery.NodeStateAlive {
 			continue
 		}
-		if _, ok := syncedThisTick[id]; ok {
+		if _, ok := attemptedThisTick[id]; ok {
 			continue
 		}
 		syncOne(ctx, logger, state, member)
@@ -279,30 +281,13 @@ func syncOne(
 			return page > 0
 		}
 
-		newEvents, err := ApplyEvents(ctx, state.journal, state.views, state.byID, res.Events)
+		pageApplied, stop, err := applyPage(ctx, logger, state, member, req, res)
 		if err != nil {
-			logger.Warn("peer sync apply failed",
-				logs.String("peer_id", member.ID.String()),
-				logs.String("addr", addr.String()),
-				logs.Error(err),
-			)
 			return page > 0
 		}
-
-		moved := state.cursors.advance(member.ID, res.NextCursor)
-		if moved && state.cursorStore != nil {
-			serr := state.cursorStore.save(member.ID, res.NextCursor)
-			if serr != nil {
-				logger.Warn("persist cursor failed",
-					logs.String("peer_id", member.ID.String()),
-					logs.Error(serr),
-				)
-			}
-		}
-
 		events += len(res.Events)
-		applied += newEvents
-		if len(res.Events) < defaultSyncLimit {
+		applied += pageApplied
+		if stop {
 			break
 		}
 	}
@@ -315,6 +300,46 @@ func syncOne(
 		logs.String("next_cursor", state.cursors.lookup(member.ID)),
 	)
 	return true
+}
+
+// applyPage applies one fetched page and advances the cursor past it.
+// It reports newly applied events, whether the pull should stop, and
+// any apply failure. Stopping covers the short page (no more waiting)
+// and the echoed cursor (a replay of already-held events): both end
+// the run instead of burning the remaining page budget.
+func applyPage(
+	ctx context.Context,
+	logger *logs.Logger,
+	state pullState,
+	member peerdiscovery.Node,
+	req transport.SyncRequest,
+	res transport.SyncResponse,
+) (applied int, stop bool, err error) {
+	newEvents, err := ApplyEvents(ctx, state.journal, state.views, state.byID, res.Events)
+	if err != nil {
+		logger.Warn("peer sync apply failed",
+			logs.String("peer_id", member.ID.String()),
+			logs.String("addr", member.Address.String()),
+			logs.Error(err),
+		)
+		return 0, false, fmt.Errorf("apply peer page: %w", err)
+	}
+
+	moved := state.cursors.advance(member.ID, res.NextCursor)
+	if moved && state.cursorStore != nil {
+		serr := state.cursorStore.save(member.ID, res.NextCursor)
+		if serr != nil {
+			logger.Warn("persist cursor failed",
+				logs.String("peer_id", member.ID.String()),
+				logs.Error(serr),
+			)
+		}
+	}
+
+	if res.NextCursor == req.Cursor || len(res.Events) < defaultSyncLimit {
+		return newEvents, true, nil
+	}
+	return newEvents, false, nil
 }
 
 // noisePeer converts a member's gossiped Noise identity into the transport

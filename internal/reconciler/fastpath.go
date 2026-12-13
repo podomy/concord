@@ -120,8 +120,15 @@ func runHealthChecks(ctx context.Context, logger *logs.Logger, running map[uuid.
 		// Check readiness and resources.
 		switch entry.Spec.HealthAction {
 		case workload.HealthActionRestart:
+			// RestartNever means the operator wants no automated
+			// restarts: a failing probe leaves the process running
+			// (and still signaled if HealthAction says so) instead
+			// of SIGTERMing something that will never come back.
+			if entry.Spec.Restart == workload.RestartNever {
+				continue
+			}
 			logger.Warn("restarting unhealthy workload")
-			destroyContainer(logger, entry.Spec, running)
+			stopWorkloadProcess(logger, entry.Spec, running)
 		case workload.HealthActionSignal:
 			signalUnhealthy(ctx, logger, entry, j, views, nodeID)
 		}
@@ -204,7 +211,11 @@ func signalUnhealthy(ctx context.Context, logger *logs.Logger, entry *WorkloadEn
 // samplePressure refreshes host and per-workload utilization and gossips the
 // host trio for placement. Sampling failures keep previous readings and log
 // at debug: /proc either works or is permanently broken, never flaky.
+// A nil sampler disables sampling: tests drive runFastTick without one.
 func samplePressure(logger *logs.Logger, sampler *node.Sampler, running map[uuid.UUID]*WorkloadEntry, peerService *peerdiscovery.MemberService) {
+	if sampler == nil {
+		return
+	}
 	pressure, err := sampler.SampleHost()
 	if err != nil {
 		logger.Debug("sample host pressure", logs.Error(err))

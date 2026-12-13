@@ -16,8 +16,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
@@ -59,7 +61,7 @@ type WorkloadEntry struct {
 	unhealthyReported bool
 	// done closes when handleExitEvent records the exit. The SIGKILL timer
 	// watches it and cancels on early exit, so no dead-handle signal fires.
-	// Main goroutine only: created in destroyContainer, closed in
+	// Main goroutine only: created in stopWorkloadProcess, closed in
 	// handleExitEvent. Nil means pre-change entry; timer then waits out
 	// the timeout.
 	done chan struct{}
@@ -182,6 +184,7 @@ func RunLoop(
 	for {
 		select {
 		case <-ctx.Done():
+			stopAllProcesses(logger, running)
 			drainExitEvents(ctx, logger, j, nodeID, exitEvents, running, peerService, views)
 			return
 
@@ -201,6 +204,19 @@ func RunLoop(
 		case <-historyTicker.C:
 			sampler.CaptureTrend()
 		}
+	}
+}
+
+// stopAllProcesses SIGTERMs every live entry on shutdown. The armed
+// SIGKILL timers escalate stragglers even as teardown proceeds, so no
+// child survives the daemon by ignoring SIGTERM. Already exited entries
+// are left alone.
+func stopAllProcesses(logger *logs.Logger, running map[uuid.UUID]*WorkloadEntry) {
+	for _, entry := range running {
+		if entry == nil || entry.ExitStatus != nil {
+			continue
+		}
+		stopWorkloadProcess(logger, entry.Spec, running)
 	}
 }
 
@@ -346,12 +362,12 @@ func reapDisplaced(
 			continue
 		}
 		if entry.ExitStatus == nil && !entry.Stopping {
-			destroyContainer(logger, entry.Spec, running)
+			stopWorkloadProcess(logger, entry.Spec, running)
 			continue
 		}
 		if entry.ExitStatus != nil {
 			delete(running, id)
-			peerService.SetWorkloadCount(countRunning(running))
+			peerService.SetWorkloadCount(countLiveEntries(running))
 		}
 	}
 }
@@ -465,14 +481,15 @@ func reconcileRemovedSpec(
 	peerService *peerdiscovery.MemberService,
 ) {
 	if entry == nil {
+		delete(running, spec.ID)
 		return
 	}
 	if !entry.Stopping && entry.ExitStatus == nil {
-		destroyContainer(logger, spec, running)
+		stopWorkloadProcess(logger, spec, running)
 	}
 	if entry.ExitStatus != nil {
 		delete(running, spec.ID)
-		peerService.SetWorkloadCount(countRunning(running))
+		peerService.SetWorkloadCount(countLiveEntries(running))
 	}
 }
 
@@ -541,10 +558,8 @@ func reconcileWorkloadSpec(
 // stopOnDrift stops a running process whose spec differs from the
 // view, reporting whether it acted. The exited entry picks up the new
 // spec through the normal exit path on a later tick.
-// Drift covers image plus HostPort, ContainerPort, Files, and Resources:
-// same-image edits to those fields restart through this same path.
-// Other fields (command, env, QoS, health, etc.) do not trigger a
-// restart here; they take effect on the next natural restart.
+// Drift covers image, ports, files, resources, command, env, health,
+// stop timeout, and QoS: any of those restarts through this same path.
 func stopOnDrift(
 	logger *logs.Logger,
 	spec workload.Spec,
@@ -557,14 +572,20 @@ func stopOnDrift(
 	}
 	logger.Info("spec update, stopping old process",
 		logs.String("id", spec.ID.String()))
-	destroyContainer(logger, entry.Spec, running)
+	stopWorkloadProcess(logger, entry.Spec, running)
 	return true
 }
 
 // specDrifted reports whether the live spec needs a restart to converge:
-// image, ports, files, or resources changed. Same-image edits to ports,
-// files, or resources restart through the image-drift path.
+// image, ports, files, resources, command, env, health, stop timeout,
+// or QoS changed. Same-image edits restart through this same path.
 func specDrifted(old, next workload.Spec) bool {
+	return specDriftedPlacement(old, next) || specDriftedRuntime(old, next)
+}
+
+// specDriftedPlacement covers the placement-shaped fields: image, ports,
+// files, and resources.
+func specDriftedPlacement(old, next workload.Spec) bool {
 	if old.Image != next.Image {
 		return true
 	}
@@ -585,6 +606,31 @@ func specDrifted(old, next workload.Spec) bool {
 	return false
 }
 
+// specDriftedRuntime covers the in-process fields: a changed command,
+// env, health check, stop timeout, or QoS needs a fresh process to
+// converge, since the fast beat only reads the running spec.
+func specDriftedRuntime(old, next workload.Spec) bool {
+	if !slices.Equal(old.Command, next.Command) {
+		return true
+	}
+	if !maps.Equal(old.Env, next.Env) {
+		return true
+	}
+	if old.HealthAction != next.HealthAction ||
+		old.HealthProbe != next.HealthProbe ||
+		!slices.Equal(old.HealthCommand, next.HealthCommand) ||
+		old.HealthPath != next.HealthPath {
+		return true
+	}
+	if old.StopTimeoutSeconds != next.StopTimeoutSeconds {
+		return true
+	}
+	if old.QoS != next.QoS {
+		return true
+	}
+	return false
+}
+
 // handleExitedEntry processes an exited entry and reports whether to
 // start a fresh process now. An explicit spec update (ports, files, or
 // resources) drops policy but keeps the backoff: the operator ordered a
@@ -599,7 +645,7 @@ func handleExitedEntry(entry *WorkloadEntry, spec workload.Spec, running map[uui
 			return false
 		}
 		delete(running, spec.ID)
-		peerService.SetWorkloadCount(countRunning(running))
+		peerService.SetWorkloadCount(countLiveEntries(running))
 		return true
 	}
 	return evaluateRestart(entry, spec, running, peerService)
@@ -618,7 +664,7 @@ func evaluateRestart(entry *WorkloadEntry, spec workload.Spec, running map[uuid.
 	}
 
 	delete(running, spec.ID) // Policy allows restart; clear old entry for new process start.
-	peerService.SetWorkloadCount(countRunning(running))
+	peerService.SetWorkloadCount(countLiveEntries(running))
 	return true
 }
 
@@ -695,7 +741,7 @@ func startProcess(
 		done:      make(chan struct{}),
 	}
 	running[spec.ID] = &entry
-	peerService.SetWorkloadCount(countRunning(running))
+	peerService.SetWorkloadCount(countLiveEntries(running))
 
 	// Spawn background exit monitor so both natural process exits and forced shutdowns
 	// forward process termination events back to the main loop via exitEvents channel.
@@ -732,13 +778,12 @@ func stopTimeout(spec workload.Spec) time.Duration {
 	return 60 * time.Second
 }
 
-// destroyContainer initiates asynchronous shutdown of a host process by sending SIGTERM.
-// The name stays for churn; the target is a process, not a container.
+// stopWorkloadProcess initiates asynchronous shutdown of a host process by sending SIGTERM.
 // If SIGTERM times out after stopTimeout(spec), a SIGKILL fallback is sent
 // unless the target already exited: the timer watches the entry done
 // channel closed by handleExitEvent and cancels on early exit, so no
 // dead-handle signal fires and no PID-reuse risk remains.
-func destroyContainer(
+func stopWorkloadProcess(
 	logger *logs.Logger,
 	spec workload.Spec,
 	running map[uuid.UUID]*WorkloadEntry,
@@ -758,16 +803,16 @@ func destroyContainer(
 		logger.Error("SIGTERM failed", logs.String("id", spec.ID.String()), logs.Error(err))
 	}
 
-	handle := entry.Handle
-	id := spec.ID
-	timeout := stopTimeout(spec)
+	armSigkill(logger, spec.ID, entry.Handle, done, stopTimeout(spec))
+}
 
-	// Launch background fallback timer for SIGKILL escalation if SIGTERM times out.
-	// Detached from ctx on purpose: daemon shutdown cancels ctx, and
-	// aborting the timer there would strand SIGTERM-ignoring processes as
-	// orphans with no escalation. The timer also watches done: a clean
-	// exit before the timeout cancels escalation, so SIGKILL never fires
-	// at a dead handle or a recycled PID.
+// armSigkill launches the background fallback timer for SIGKILL
+// escalation if SIGTERM times out. Detached from ctx on purpose: daemon
+// shutdown cancels ctx, and aborting the timer there would strand
+// SIGTERM-ignoring processes as orphans with no escalation. The timer
+// also watches done: a clean exit before the timeout cancels escalation,
+// so SIGKILL never fires at a dead handle or a recycled PID.
+func armSigkill(logger *logs.Logger, id uuid.UUID, handle proc.Handle, done <-chan struct{}, timeout time.Duration) {
 	go func() {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
@@ -779,6 +824,16 @@ func destroyContainer(
 		}
 		select {
 		case <-done:
+			return
+		default:
+		}
+		// Re-check the handle itself before escalating: done closes only
+		// when handleExitEvent records the exit, and a dropped monitor
+		// send (full queue at shutdown) leaves done open while the
+		// outcome already sits in the buffered Exited channel. Killing
+		// without this check could SIGKILL a recycled PID.
+		select {
+		case <-handle.Exited():
 			return
 		default:
 		}
@@ -853,11 +908,13 @@ func handleExitEvent(
 	}
 
 	recordInstanceEvent(ctx, logger, j, views, entry.Spec, nodeID, workload.StateStopped, 0)
-	peerService.SetWorkloadCount(countRunning(running))
+	peerService.SetWorkloadCount(countLiveEntries(running))
 }
 
-// countRunning returns the number of active, non-exited workloads in the running map.
-func countRunning(running map[uuid.UUID]*WorkloadEntry) int {
+// countLiveEntries counts entries without a recorded exit. Stopping
+// entries still count: they hold the port and memory until the exit
+// lands, so gossip must not promise their resources early.
+func countLiveEntries(running map[uuid.UUID]*WorkloadEntry) int {
 	count := 0
 	for _, entry := range running {
 		if entry != nil && entry.ExitStatus == nil {
@@ -952,6 +1009,9 @@ func stageDirPath(specID uuid.UUID) (string, error) {
 // backOff computes an exponential backoff duration based on restart attempts, capped at 60s.
 func backOff(restartCount int) time.Duration {
 	maxBackoff := time.Second * 60
+	if restartCount > 30 {
+		return maxBackoff
+	}
 
 	duration := time.Duration(restartCount*2) * time.Second
 

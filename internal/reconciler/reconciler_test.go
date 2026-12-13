@@ -218,7 +218,7 @@ func TestReconcilerDestroyProcessAsync(t *testing.T) {
 
 	go monitorProcessExit(t.Context(), spec.ID, handle, exitEvents)
 
-	destroyContainer(logs.NewTest(t), spec, running)
+	stopWorkloadProcess(logs.NewTest(t), spec, running)
 
 	if !entry.Stopping {
 		t.Error("expected entry.Stopping to be true")

@@ -404,15 +404,17 @@ func TestValidateSyncResponseBadCursor(t *testing.T) {
 	}
 }
 
-// Sync response validation rejects events with nil IDs.
+// Sync response validation drops events with nil IDs instead of
+// failing the page, so one poison line never wedges the peer.
 func TestValidateSyncResponseNilID(t *testing.T) {
 	peer := netip.MustParseAddrPort("127.0.0.1:8443")
 	r2 := SyncResponse{}
 	bad := testEvent("e")
 	bad.ID = uuid.Nil
 	r2.Events = append(r2.Events, bad)
-	if err := validateSyncResponse(peer, r2); err == nil {
-		t.Fatal("nil event id accepted")
+	kept, dropped := filterSyncEvents(peer, logs.NewNop(), r2.Events)
+	if dropped != 1 || len(kept) != 0 {
+		t.Fatalf("kept = %d, dropped = %d, want 0 and 1", len(kept), dropped)
 	}
 }
 

@@ -852,12 +852,13 @@ func (b *BlobSyncer) fetchWantedRoots(ctx context.Context, wanted []string, peer
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	failed := make(map[string]error)
+	done := make(map[string]struct{})
 	workers := min(blobMaxConcurrent, len(wanted))
 	for w := range workers {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			b.blobWorker(ctx, worker, peers, jobs, &mu, failed)
+			b.blobWorker(ctx, worker, peers, jobs, &mu, failed, done)
 		}(w)
 	}
 	go func() {
@@ -871,6 +872,9 @@ func (b *BlobSyncer) fetchWantedRoots(ctx context.Context, wanted []string, peer
 		}
 	}()
 	wg.Wait()
+	if ctx.Err() != nil {
+		markCancelledMissing(ctx, &mu, failed, done, wanted)
+	}
 	return failed
 }
 
@@ -895,7 +899,7 @@ func (b *BlobSyncer) missingWithoutPeers(ctx context.Context, wanted []string) m
 // the job index so load spreads across peers instead of converging on
 // the sorted first peer. Start staggers by worker slot plus 0-200ms
 // jitter so restarts do not burst in lockstep.
-func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPeer, jobs <-chan string, mu *sync.Mutex, failed map[string]error) {
+func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPeer, jobs <-chan string, mu *sync.Mutex, failed map[string]error, done map[string]struct{}) {
 	slept := false
 	index := 0
 	for root := range jobs {
@@ -913,6 +917,9 @@ func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPee
 		ordered := rotateBlobPeers(peers, index)
 		index++
 		if b.fetchOneRoot(ctx, root, ordered) {
+			mu.Lock()
+			done[root] = struct{}{}
+			mu.Unlock()
 			continue
 		}
 		b.markRootIncomplete(ctx, root, ordered, mu, failed)
@@ -932,6 +939,23 @@ func awaitWorkerStagger(ctx context.Context, worker int) error {
 		return fmt.Errorf("context cancelled: %w", ctx.Err())
 	case <-timer.C:
 		return nil
+	}
+}
+
+// markCancelledMissing records every wanted root that no worker proved
+// complete before cancellation. Without it a cancelled dispatch returns
+// success for roots that never arrived, and the caller starts workloads
+// missing blobs.
+func markCancelledMissing(ctx context.Context, mu *sync.Mutex, failed map[string]error, done map[string]struct{}, wanted []string) {
+	mu.Lock()
+	defer mu.Unlock()
+	for _, root := range wanted {
+		if _, ok := done[root]; ok {
+			continue
+		}
+		if _, ok := failed[root]; !ok {
+			failed[root] = fmt.Errorf("blob %s: %w", root, ctx.Err())
+		}
 	}
 }
 
@@ -1099,8 +1123,21 @@ func (b *BlobSyncer) fetchManifestRoot(ctx context.Context, peer blobPeer, root 
 	if ferr != nil {
 		return ferr
 	}
-	if m.Root != root {
-		verr := verifyBlobContent(ctx, b.store, m.Chunks, root)
+	return b.publishFetchedManifest(ctx, peer, root, raw, dm, m.Chunks, m.Root)
+}
+
+// publishFetchedManifest verifies and publishes a fetched manifest:
+// presence first (a saved cursor can claim chunks that disk loss has
+// since removed), then the root binding (proof by content hash for
+// alias tags, manifest self-description for true roots), then the
+// manifest bytes and the tag. A missing chunk or a mismatched root
+// fails instead of publishing a false binding.
+func (b *BlobSyncer) publishFetchedManifest(ctx context.Context, peer blobPeer, root string, raw []byte, dm string, chunks []string, manifestRoot string) error {
+	if !b.haveAllChunks(chunks) {
+		return fmt.Errorf("blob %s missing chunks after fetch from %s", root, peer.id)
+	}
+	if manifestRoot != root {
+		verr := verifyBlobContent(ctx, b.store, chunks, root)
 		if verr != nil {
 			return verr
 		}

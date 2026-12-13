@@ -44,6 +44,26 @@ func TestRunFastTickRestartDestroysUnhealthy(t *testing.T) {
 	}
 }
 
+// RestartNever plus a restart action leaves the process alone: the
+// operator asked for no automated restarts, so a failing probe neither
+// SIGTERMs nor parks the workload.
+func TestRunFastTickRestartNeverKeepsUnhealthy(t *testing.T) {
+	// TCP without a host port is unhealthy without touching a process.
+	sick := workload.Spec{ID: uuid.New(), Restart: workload.RestartNever, HealthAction: workload.HealthActionRestart, HealthProbe: workload.HealthProbeTCP}
+	handle := &mockHandle{exited: make(chan proc.ExitStatus, 1), pid: 1 << 30}
+	entry := &WorkloadEntry{Handle: handle, Spec: sick}
+	running := map[uuid.UUID]*WorkloadEntry{sick.ID: entry}
+
+	runFastTick(t.Context(), logs.NewTest(t), node.NewSampler(), running, &mockJournal{}, nil, uuid.New(), nil)
+
+	if entry.Stopping {
+		t.Fatal("RestartNever entry must not stop on a failing probe")
+	}
+	if len(handle.signals) != 0 {
+		t.Fatalf("signals = %v, want none", handle.signals)
+	}
+}
+
 // openUnhealthyViews opens a scratch journal and an events-by-ID view for
 // counting workload.unhealthy edges in fastpath tests.
 func openUnhealthyViews(t *testing.T) (journal.Journal, *journalview.EventsByID, []journalview.View) {

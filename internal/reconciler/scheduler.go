@@ -195,14 +195,21 @@ func schedulePending(
 	}
 	spec.AssignedNodeID = chosenMember.ID
 	if spec.Resources.MemoryMB > 0 {
-		reserved[chosenMember.ID] += uint64(spec.Resources.MemoryMB)
+		reserved[chosenMember.ID] += reservationBytes(spec.Resources.MemoryMB)
 	}
 	if initial {
-		recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec assigned")
+		if err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec assigned"); err != nil {
+			reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
+			return
+		}
 		return
 	}
 	spec.AssignmentEpoch++
-	recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec reassigned")
+	if err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec reassigned"); err != nil {
+		reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
+		spec.AssignmentEpoch--
+		return
+	}
 }
 
 // maxEvictionsPerTick caps preemption evictions per scheduler tick. One
@@ -300,10 +307,15 @@ func tryPreempt(
 	}
 
 	evicted := &specs[victim]
-	recordEviction(evicted.ID)
+	prevNode, prevEpoch := evicted.AssignedNodeID, evicted.AssignmentEpoch
 	evicted.AssignedNodeID = uuid.Nil
 	evicted.AssignmentEpoch++
-	recordAssignment(ctx, logger, j, views, nodeID, *evicted, "workload.spec preempted")
+	if err := recordAssignment(ctx, logger, j, views, nodeID, *evicted, "workload.spec preempted"); err != nil {
+		evicted.AssignedNodeID = prevNode
+		evicted.AssignmentEpoch = prevEpoch
+		return false
+	}
+	recordEviction(evicted.ID)
 	return true
 }
 
@@ -377,14 +389,26 @@ func aliveNodeIDs(members []peerdiscovery.Node) map[uuid.UUID]struct{} {
 	return alive
 }
 
+// reservationBytes converts a non-negative memory request to bytes for
+// the per-tick reservation ledger. Non-positive requests reserve
+// nothing, so the uint64 conversion below never wraps.
+func reservationBytes(memoryMB int64) uint64 {
+	if memoryMB <= 0 {
+		return 0
+	}
+	return uint64(memoryMB)
+}
+
 // recordAssignment writes one workload.spec copy carrying its current
 // assignment. The message names the action so initial assignments and
-// orphan reassignments read apart in logs.
-func recordAssignment(ctx context.Context, logger *logs.Logger, j journal.Journal, views []journalview.View, nodeID uuid.UUID, spec workload.Spec, message string) {
+// orphan reassignments read apart in logs. It reports write failures so
+// callers never advance reservations or eviction budgets on a lost
+// write.
+func recordAssignment(ctx context.Context, logger *logs.Logger, j journal.Journal, views []journalview.View, nodeID uuid.UUID, spec workload.Spec, message string) error {
 	payload, err := json.Marshal(spec)
 	if err != nil {
 		logger.Error("json marshal", logs.Error(err))
-		return
+		return fmt.Errorf("marshal assignment: %w", err)
 	}
 
 	event := journal.NewEvent(nodeID, journalview.EventTypeWorkloadSpec, payload)
@@ -394,7 +418,9 @@ func recordAssignment(ctx context.Context, logger *logs.Logger, j journal.Journa
 	)
 	if err != nil {
 		logger.Error("record workload.spec event", logs.Error(err))
+		return fmt.Errorf("record assignment: %w", err)
 	}
+	return nil
 }
 
 // pickNode selects the alive peer with the lowest pressure that fits the
