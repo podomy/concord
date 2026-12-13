@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/memberlist"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	"github.com/podomy/concord/internal/logs"
 
@@ -804,8 +805,10 @@ func (m *MemberService) warnSkip(msg string, err error, name string) {
 // sanitizeNodeMeta re-validates remote gossip metadata on the Members read
 // path and returns a sanitized copy. Pressure percents clamp to 0-100,
 // negative workload counts floor at zero, and a position that fails Valid
-// resets to unknown (0, 0). The delegate snapshot is never mutated; the
-// local write path stays authoritative for what this node sends.
+// resets to unknown (0, 0). Identity material is shape-checked by
+// sanitizeIdentity, capacity figures by sanitizeCapacity. The
+// delegate snapshot is never mutated; the local write path stays
+// authoritative for what this node sends.
 func sanitizeNodeMeta(meta NodeMetadata) NodeMetadata {
 	if meta.CPUPercent > 100 {
 		meta.CPUPercent = 100
@@ -822,6 +825,37 @@ func sanitizeNodeMeta(meta NodeMetadata) NodeMetadata {
 	if !(geo.Point{Lat: meta.Lat, Lon: meta.Lon}.Valid()) {
 		meta.Lat = 0
 		meta.Lon = 0
+	}
+	meta = sanitizeIdentity(meta)
+	return sanitizeCapacity(meta)
+}
+
+// sanitizeIdentity drops identity material that can never complete a
+// handshake: a noise key that is neither empty nor 32 bytes (plus its
+// generation), and an unparseable WireGuard key, so no caller dials on
+// garbage or pins a malformed key.
+func sanitizeIdentity(meta NodeMetadata) NodeMetadata {
+	if len(meta.NoisePublicKey) != 0 && len(meta.NoisePublicKey) != 32 {
+		meta.NoisePublicKey = nil
+		meta.NoiseGeneration = 0
+	}
+	if meta.WireGuardPublicKey != "" {
+		if _, err := wgtypes.ParseKey(meta.WireGuardPublicKey); err != nil {
+			meta.WireGuardPublicKey = ""
+		}
+	}
+	return meta
+}
+
+// sanitizeCapacity clamps capacity figures to plausible ceilings so
+// placement cannot be steered by fantasy numbers gossiped from a
+// compromised peer.
+func sanitizeCapacity(meta NodeMetadata) NodeMetadata {
+	if math.IsNaN(meta.CPUMHz) || meta.CPUMHz < 0 || meta.CPUMHz > 100000 {
+		meta.CPUMHz = 0
+	}
+	if meta.MemoryMB > 1<<40 {
+		meta.MemoryMB = 0
 	}
 	return meta
 }

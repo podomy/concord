@@ -4,6 +4,7 @@
 package peerdiscovery
 
 import (
+	"bytes"
 	"reflect"
 	"strings"
 	"testing"
@@ -69,12 +70,17 @@ func TestSanitizeNodeMetaKeepsValid(t *testing.T) {
 	t.Parallel()
 
 	meta := NodeMetadata{
-		CPUPercent:  30,
-		MemPercent:  40,
-		DiskPercent: 50,
-		Workloads:   2,
-		Lat:         47.6,
-		Lon:         8.9,
+		CPUPercent:         30,
+		MemPercent:         40,
+		DiskPercent:        50,
+		Workloads:          2,
+		Lat:                47.6,
+		Lon:                8.9,
+		NoisePublicKey:     bytes.Repeat([]byte{0x09}, 32),
+		NoiseGeneration:    3,
+		WireGuardPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		CPUMHz:             2400,
+		MemoryMB:           8192,
 	}
 	if got := sanitizeNodeMeta(meta); !reflect.DeepEqual(got, meta) {
 		t.Fatalf("got %+v, want %+v", got, meta)
@@ -99,5 +105,34 @@ func TestNodeMetaEnforcesLimit(t *testing.T) {
 	}
 	if got := delegate.NodeMeta(len(full) - 1); got != nil {
 		t.Fatalf("over-limit meta = %q, want nil", got)
+	}
+}
+
+// Malformed identity material and absurd capacities sanitize on read:
+// a short noise key drops with its generation, an unparseable WireGuard
+// key clears, and fantasy numbers clamp, so gossip cannot steer
+// placement or wedge the handshake path.
+func TestSanitizeNodeMetaStripsBadIdentity(t *testing.T) {
+	t.Parallel()
+
+	meta := NodeMetadata{
+		NoisePublicKey:     []byte{1, 2, 3},
+		NoiseGeneration:    7,
+		WireGuardPublicKey: "not-a-key!!",
+		CPUMHz:             1e12,
+		MemoryMB:           1 << 50,
+	}
+	got := sanitizeNodeMeta(meta)
+	if got.NoisePublicKey != nil || got.NoiseGeneration != 0 {
+		t.Fatalf("noise key = %x gen %d, want dropped", got.NoisePublicKey, got.NoiseGeneration)
+	}
+	if got.WireGuardPublicKey != "" {
+		t.Fatalf("wg key = %q, want cleared", got.WireGuardPublicKey)
+	}
+	if got.CPUMHz != 0 {
+		t.Fatalf("cpu = %v, want 0", got.CPUMHz)
+	}
+	if got.MemoryMB != 0 {
+		t.Fatalf("mem = %d, want 0", got.MemoryMB)
 	}
 }

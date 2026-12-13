@@ -48,6 +48,11 @@ const busPublishTimeout = 2 * time.Second
 // promptly when ctx ends.
 const busRelayBackoff = 50 * time.Millisecond
 
+// maxAnnouncementBytes caps one decoded discovery payload. Honest
+// announcements are a UUID, an address, and a counter; anything larger
+// is a malformed or hostile blast and never reaches the peer table.
+const maxAnnouncementBytes = 4096
+
 // busAnnouncement is the wire shape of one presence announcement. Addr is
 // the node's memberlist endpoint as text; Generation orders repeat
 // announcements from one node so a delayed duplicate never moves the
@@ -198,7 +203,8 @@ func (bd *BusDiscovery) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
 			delete(bd.peers, id)
 			continue
 		}
-		if !p.addr.IsValid() {
+		if !dialableAnnounced(p.addr, bd.selfAddr) {
+			delete(bd.peers, id)
 			continue
 		}
 		out = append(out, p.addr)
@@ -321,6 +327,9 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 	if topic != DiscoveryTopic {
 		return
 	}
+	if len(payload) > maxAnnouncementBytes {
+		return
+	}
 	var wire busAnnouncement
 	err := json.Unmarshal(payload, &wire)
 	if err != nil {
@@ -337,7 +346,10 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 	if err != nil {
 		return
 	}
-	if !addr.IsValid() {
+	// Undialable announcements never enter the table: no loopback,
+	// link-local, multicast, overlay, zero-port, or self endpoints,
+	// so a hostile bus cannot plant join targets.
+	if !dialableAnnounced(addr, bd.selfAddr) {
 		return
 	}
 	bd.mu.Lock()
