@@ -227,8 +227,10 @@ func RecordKeyPin(ctx context.Context, j journal.Journal, views []View, selfID u
 		return fmt.Errorf("marshal key pin: %w", err)
 	}
 
+	// Pins are local trust, not data to hint: RecordEventSilent keeps a
+	// handshake pin from waking a full mesh pull for every peer.
 	event := journal.NewEvent(selfID, EventTypePeerKeyPinned, payload)
-	if err := RecordEvent(ctx, j, views, event); err != nil {
+	if err := RecordEventSilent(ctx, j, views, event); err != nil {
 		return fmt.Errorf("record key pin: %w", err)
 	}
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func startFileartCompatRegistry(t *testing.T) (context.Context, *sdkfileart.Clie
 		t.Fatalf("new registry: %v", err)
 	}
 	ctx := t.Context()
-	err = reg.Start(ctx, peerService, logs.NewNop())
+	err = reg.Start(ctx, peerService, logs.NewNop(), &sync.WaitGroup{})
 	if err != nil {
 		t.Fatalf("start registry: %v", err)
 	}

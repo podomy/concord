@@ -130,7 +130,7 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 	}
 	logger.Info("DNS server started")
 
-	client, err := setupSyncTransport(runCtx, logger, *nodeConfig, staticKey, noiseIdentity, st.journal, views, pinned, st.kv)
+	client, err := setupSyncTransport(runCtx, logger, *nodeConfig, staticKey, noiseIdentity, st.journal, views, pinned, st.kv, &bg)
 	if err != nil {
 		abort()
 		return err
@@ -395,6 +395,7 @@ func startWorkloadInfrastructure(
 		nodeID,
 		peerService,
 		logger,
+		bg,
 	)
 	if err != nil {
 		return nil, err
@@ -552,6 +553,7 @@ func startTransport(
 	identity peerdiscovery.NoiseIdentity,
 	verify transport.Verifier,
 	kv *kvstore.KVStore,
+	bg *sync.WaitGroup,
 ) (*transport.Client, error) {
 	parcel := transport.EncodeParcel(nodeConfig.ID, identity.Generation, identity.Signature)
 
@@ -564,6 +566,7 @@ func startTransport(
 		parcel,
 		verify,
 		offsetIndex,
+		bg,
 	)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -599,6 +602,7 @@ func setupSyncTransport(
 	views []journalview.View,
 	pinned *journalview.PinnedKeys,
 	kv *kvstore.KVStore,
+	bg *sync.WaitGroup,
 ) (*transport.Client, error) {
 	// First-seen pinning wraps the CA check for both handshake directions.
 	// Pins persist in the journal, so restarts re-pin from replay.
@@ -607,7 +611,7 @@ func setupSyncTransport(
 		return nil, err
 	}
 
-	return startTransport(ctx, logger, nodeConfig, static, identity, verify, kv)
+	return startTransport(ctx, logger, nodeConfig, static, identity, verify, kv, bg)
 }
 
 // ensureNodeKeys ensures every key this node needs: the WireGuard pair for
@@ -987,12 +991,13 @@ func startOCIRegistry(
 	nodeID uuid.UUID,
 	peerService *peerdiscovery.MemberService,
 	logger *logs.Logger,
+	bg *sync.WaitGroup,
 ) (*registry.Registry, error) {
 	ocireg, err := registry.New(nodeID)
 	if err != nil {
 		return nil, fmt.Errorf("oci registry new: %w", err)
 	}
-	err = ocireg.Start(ctx, peerService, logger)
+	err = ocireg.Start(ctx, peerService, logger, bg)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"oci registry start: %w",
