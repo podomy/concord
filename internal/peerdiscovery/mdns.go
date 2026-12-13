@@ -103,31 +103,14 @@ func entryToAddrPort(entry *mdns.ServiceEntry) (netip.AddrPort, bool) {
 }
 
 // entryToAddrPortEx extracts a dialable netip.AddrPort from an mDNS service
-// entry. It returns false for anything peers must not Join: missing or out
-// of range ports, undecodable IPs, loopback, link-local, unspecified,
-// multicast, zoned IPv6, and our overlay range (mDNS must carry underlay
-// addresses; an overlay address leaks a local bridge). A valid self drops
-// too so a node never joins itself.
+// entry. It shares the dialableAddr gate with the bus discovery path so
+// both channels admit exactly the same addresses.
 func entryToAddrPortEx(entry *mdns.ServiceEntry, self netip.AddrPort) (netip.AddrPort, bool) {
 	ip, ok := mdnsEntryIP(entry)
 	if !ok {
 		return netip.AddrPort{}, false
 	}
-
-	if entry.Port < 0 || entry.Port > 65535 {
-		return netip.AddrPort{}, false
-	}
-
-	addr, ok := usableAddr(ip)
-	if !ok {
-		return netip.AddrPort{}, false
-	}
-
-	out := netip.AddrPortFrom(addr, uint16(entry.Port))
-	if self.IsValid() && out == self {
-		return netip.AddrPort{}, false
-	}
-	return out, true
+	return dialableAddr(ip, entry.Port, self)
 }
 
 // mdnsEntryIP prefers the entry's IPv4 address and falls back to IPv6.
@@ -147,27 +130,6 @@ func mdnsEntryIP(entry *mdns.ServiceEntry) (net.IP, bool) {
 		return entry.AddrV6IPAddr.IP, true
 	}
 	return nil, false
-}
-
-// usableAddr normalizes a discovered IP and reports whether peers may dial
-// it. Unmap turns IPv4-mapped IPv6 (::ffff:a.b.c.d) into plain IPv4 so the
-// result compares equal with underlay addresses elsewhere. Loopback,
-// link-local, unspecified, multicast, and our overlay range never become
-// Join candidates.
-func usableAddr(ip net.IP) (netip.Addr, bool) {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return netip.Addr{}, false
-	}
-	addr = addr.Unmap()
-	if !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
-		addr.IsUnspecified() || addr.IsMulticast() {
-		return netip.Addr{}, false
-	}
-	if OverlayPrefix.Contains(addr) {
-		return netip.Addr{}, false
-	}
-	return addr, true
 }
 
 // mdnsBrowse sends a multicast mDNS query for the Concord service and returns

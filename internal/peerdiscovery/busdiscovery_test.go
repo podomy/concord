@@ -142,6 +142,17 @@ func openTestDiscovery(t *testing.T, hub *testHub, id uuid.UUID, addr string) *B
 	return bd
 }
 
+// announcePeer records one announcement for id and fails the test on
+// marshal error, so round-trip and ordering tests share one helper.
+func announcePeer(t *testing.T, bd *BusDiscovery, id uuid.UUID, addr string, gen uint64) {
+	t.Helper()
+	wire, err := json.Marshal(busAnnouncement{NodeID: id.String(), Addr: addr, Generation: gen}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd.record(DiscoveryTopic, wire)
+}
+
 // TestBusDiscoveryRoundTrip records one well formed announcement and
 // resolves its address back.
 func TestBusDiscoveryRoundTrip(t *testing.T) {
@@ -149,11 +160,7 @@ func TestBusDiscoveryRoundTrip(t *testing.T) {
 
 	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
 	peer := uuid.New()
-	wire, err := json.Marshal(busAnnouncement{NodeID: peer.String(), Addr: "10.1.2.3:7946", Generation: 7}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
-	if err != nil {
-		t.Fatal(err)
-	}
-	bd.record(DiscoveryTopic, wire)
+	announcePeer(t, bd, peer, "10.1.2.3:7946", 7)
 
 	addrs, err := bd.Resolve(context.Background())
 	if err != nil {
@@ -185,6 +192,11 @@ func TestBusDiscoveryIgnoresJunk(t *testing.T) {
 		{"bad uuid", DiscoveryTopic, `{"node_id":"nope","addr":"10.1.2.3:7946","generation":1}`},
 		{"missing addr", DiscoveryTopic, `{"node_id":"` + peer + `","generation":1}`},
 		{"bad addr", DiscoveryTopic, `{"node_id":"` + peer + `","addr":"nope","generation":1}`},
+		{"multicast addr", DiscoveryTopic, `{"node_id":"` + peer + `","addr":"224.0.0.9:7946","generation":1}`},
+		{"unspecified addr", DiscoveryTopic, `{"node_id":"` + peer + `","addr":"0.0.0.0:7946","generation":1}`},
+		{"overlay addr", DiscoveryTopic, `{"node_id":"` + peer + `","addr":"10.0.5.6:7946","generation":1}`},
+		{"zero port", DiscoveryTopic, `{"node_id":"` + peer + `","addr":"10.1.2.3:0","generation":1}`},
+		{"oversize payload", DiscoveryTopic, strings.Repeat("x", 4097)},
 		{"self echo", DiscoveryTopic, `{"node_id":"` + self.String() + `","addr":"10.9.9.9:7946","generation":99}`},
 	}
 	for _, tc := range cases {
@@ -239,7 +251,7 @@ func TestBusDiscoverySnapshotSorted(t *testing.T) {
 	t.Parallel()
 
 	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
-	for i, addr := range []string{"10.0.0.9:7946", "10.0.0.2:7946", "10.0.0.5:7946"} {
+	for i, addr := range []string{"192.168.0.9:7946", "192.168.0.2:7946", "192.168.0.5:7946"} {
 		wire, err := json.Marshal(busAnnouncement{NodeID: uuid.New().String(), Addr: addr, Generation: uint64(i + 1)}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
 		if err != nil {
 			t.Fatal(err)
@@ -251,12 +263,31 @@ func TestBusDiscoverySnapshotSorted(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []netip.AddrPort{
-		netip.MustParseAddrPort("10.0.0.2:7946"),
-		netip.MustParseAddrPort("10.0.0.5:7946"),
-		netip.MustParseAddrPort("10.0.0.9:7946"),
+		netip.MustParseAddrPort("192.168.0.2:7946"),
+		netip.MustParseAddrPort("192.168.0.5:7946"),
+		netip.MustParseAddrPort("192.168.0.9:7946"),
 	}
 	if fmt.Sprint(addrs) != fmt.Sprint(want) {
 		t.Fatalf("addrs = %v, want %v", addrs, want)
+	}
+}
+
+// TestBusDiscoveryAcceptsLoopbackPeers allows loopback endpoints naming
+// a remote node: two Concord nodes may share one host, so loopback is
+// dialable on the bus even though mDNS rejects it.
+func TestBusDiscoveryAcceptsLoopbackPeers(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	peer := uuid.New()
+	announcePeer(t, bd, peer, "127.0.0.1:19447", 1)
+
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddrPort("127.0.0.1:19447") {
+		t.Fatalf("addrs = %v, want [127.0.0.1:19447]", addrs)
 	}
 }
 
