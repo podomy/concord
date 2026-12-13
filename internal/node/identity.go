@@ -37,6 +37,11 @@ type NodeConfig struct {
 	// Anchors are rendezvous addresses tried in order (nearest first when
 	// Position is known). Empty means LAN-only discovery via mDNS.
 	Anchors []AnchorEntry `json:"anchors,omitempty"`
+	// MQTTBroker is the MQTT broker URL for dataplane discovery. Empty
+	// means in-memory mode, which discovers nothing off-process and
+	// keeps the MQTT source off. Provisioned with concord
+	// --mqtt-broker.
+	MQTTBroker string `json:"mqtt_broker,omitempty"`
 }
 
 // AnchorEntry is one rendezvous anchor: a stable reachable address plus

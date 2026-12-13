@@ -2,6 +2,13 @@ Changelog
 
 Unreleased
 
+- Dataplane peer discovery: DDS and MQTT join the discovery sources
+  alongside mDNS and anchors. Nodes announce their memberlist
+  endpoint on /concord/discovery and join what they hear; one failing
+  source never stops the others. MQTT needs a broker, provisioned once
+  with concord --mqtt-broker. Pinned by tests including a live DDS
+  round trip.
+
 - Hint bus is in-tree: the DDS plus MQTT dataplane
   (internal/dataplane) merged from weld history with ROS interop
   removed and CONCORD_DOMAIN_ID replacing ROS_DOMAIN_ID. No external

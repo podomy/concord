@@ -137,6 +137,9 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 	}
 	hintCh, cleanupHints := attachHintBus(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, &bg)
 	defer cleanupHints()
+	localAddr, _ := peerService.LocalAddr() //nolint:errcheck // invalid address disables announcements until the first round refreshes it
+	busSources, cleanupDiscovery := attachBusDiscovery(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, nodeConfig.MQTTBroker, localAddr)
+	defer cleanupDiscovery()
 	// Peerdiscovery is split: ObserveMemberlistPeers is
 	// passive, it only polls the already-joined memberlist
 	// and records peer.seen/updated/lost. runDiscoveryLoop
@@ -157,7 +160,7 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 		)
 	})
 	goBackground(&bg, func() {
-		runDiscoveryLoop(runCtx, logger, peerService, nodeConfig.Anchors, sampler)
+		runDiscoveryLoop(runCtx, logger, peerService, nodeConfig.Anchors, sampler, busSources)
 	})
 	goBackground(&bg, func() {
 		peersync.RunPullLoop(
@@ -737,8 +740,9 @@ func runDiscoveryLoop(
 	peerService *peerdiscovery.MemberService,
 	anchors []node.AnchorEntry,
 	sampler *node.Sampler,
+	extra []peerdiscovery.Resolver,
 ) {
-	discoverAndJoin(ctx, logger, peerService, anchors, sampler)
+	discoverAndJoin(ctx, logger, peerService, anchors, sampler, extra)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -746,7 +750,7 @@ func runDiscoveryLoop(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			discoverAndJoin(ctx, logger, peerService, anchors, sampler)
+			discoverAndJoin(ctx, logger, peerService, anchors, sampler, extra)
 		}
 	}
 }
@@ -766,15 +770,17 @@ func refreshAnchors(logger *logs.Logger, fallbackAnchors []node.AnchorEntry) []n
 }
 
 // discoverAndJoin performs one discovery round: mDNS LAN candidates plus
-// configured anchors ordered nearest-first, filtered, and Join. Anchors
-// reload from config every round; position arrives over IPC instead, so
-// the file is never polled for it. See docs/trail.
+// configured anchors ordered nearest-first plus dataplane announcements,
+// filtered, and Join. Anchors reload from config every round; position
+// arrives over IPC instead, so the file is never polled for it. See
+// docs/trail.
 func discoverAndJoin(
 	ctx context.Context,
 	logger *logs.Logger,
 	peerService *peerdiscovery.MemberService,
 	anchors []node.AnchorEntry,
 	sampler *node.Sampler,
+	extra []peerdiscovery.Resolver,
 ) {
 	// Anchor edits take effect without a restart; a boot snapshot is
 	// never used past the first round's fallback.
@@ -826,6 +832,7 @@ func discoverAndJoin(
 		return
 	}
 	addrs = append(addrs, anchorAddrs...)
+	addrs = append(addrs, resolveExtraSources(ctx, logger, localAddress, extra)...)
 	addrs = dedupeAddrs(addrs)
 	if len(addrs) == 0 {
 		logger.Debug("peer discovery: no candidates")

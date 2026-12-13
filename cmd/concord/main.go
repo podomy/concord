@@ -38,8 +38,9 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Leading flags belong to the daemon (currently only --anchor, which
-	// marks this node as a rendezvous anchor). Anything else goes
+	// Leading flags belong to the daemon (--anchor marks this node as a
+	// rendezvous anchor, --mqtt-broker provisions the MQTT broker for
+	// dataplane discovery). Anything else goes
 	// to the CLI, including -h, -help, and --help in any position:
 	// a help flag anywhere routes to the CLI so combined forms such
 	// as --anchor --help show help instead of failing as undefined.
@@ -81,6 +82,15 @@ func runDaemon(ctx context.Context, args []string) error {
 		}
 		if changed {
 			_, _ = fmt.Fprintln(os.Stdout, "provisioned as rendezvous anchor") //nolint:errcheck // startup output
+		}
+	}
+	if flags.mqttBroker != "" {
+		changed, err := provisionMQTTBroker(flags.mqttBroker)
+		if err != nil {
+			return err
+		}
+		if changed {
+			_, _ = fmt.Fprintln(os.Stdout, "provisioned mqtt broker for dataplane discovery") //nolint:errcheck // startup output
 		}
 	}
 
