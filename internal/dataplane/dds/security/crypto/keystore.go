@@ -149,7 +149,16 @@ func NewKeyStoreWithLimit(maxBlocks uint64) *KeyStore {
 	return &KeyStore{masters: make(map[string]*MasterRecord), maxBlocks: maxBlocks}
 }
 
-// Store installs one master record, copying key bytes.
+// Store installs one master record, copying key bytes. Re-storing the
+// same master never moves the session epoch backward: the stored
+// session carries forward so a re-handshake without a revision bump
+// cannot replay suffixes under an old epoch.
+//
+// Restarts need fresh masters, not this path: a new handshake derives
+// new key material, so session 1 after reboot pairs with a key never
+// used before. Reusing one master across a restart with the same
+// session epoch would reuse (key, nonce) pairs and break AES-GCM;
+// callers must re-handshake instead.
 func (s *KeyStore) Store(record MasterRecord) error {
 	err := validateMaster(record)
 	if err != nil {
@@ -168,7 +177,13 @@ func (s *KeyStore) Store(record MasterRecord) error {
 		s.masters = make(map[string]*MasterRecord)
 	}
 
-	s.masters[keyIndex(record.Sender, record.KeyID, record.Revision)] = &cloned
+	key := keyIndex(record.Sender, record.KeyID, record.Revision)
+	if old, ok := s.masters[key]; ok && old.Session > cloned.Session {
+		cloned.Session = old.Session
+		cloned.NextSuffix = 0
+		cloned.Blocks = 0
+	}
+	s.masters[key] = &cloned
 
 	return nil
 }

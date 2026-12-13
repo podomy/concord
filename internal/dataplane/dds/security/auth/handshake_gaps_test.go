@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -403,5 +404,71 @@ func TestGapsUnsignedInitiatorCannotAuthauth7(t *testing.T) {
 
 	if unsigned.Authenticated("B") {
 		t.Fatalf("unsigned initiator must not authenticate")
+	}
+}
+
+// TestSeenCapFailsClosedauth7 pins the inbound id bound: thousands of
+// distinct request ids trip fail-closed instead of growing the session
+// map without limit, and the failure mentions the cap.
+func TestSeenCapFailsClosedauth7(t *testing.T) {
+	t.Parallel()
+
+	authB, err := NewAuthenticator(KAgreeP256)
+	if err != nil {
+		t.Fatalf("auth B: %v", err)
+	}
+
+	managerB, err := NewManager("participant-B", authB)
+	if err != nil {
+		t.Fatalf("manager B: %v", err)
+	}
+
+	ca, caKey, pool := gapsCA(t, "gaps-seen-cap-ca")
+	managerB.SetTrustPool(pool)
+
+	certB, keyB := gapsLeaf(t, ca, caKey, "bind-B-seen", 20)
+	derB, err := x509.MarshalECPrivateKey(keyB)
+	if err != nil {
+		t.Fatalf("marshal B: %v", err)
+	}
+	pdataB := gapsPData(t, certB)
+	if err := managerB.SetIdentityMaterial(certB, []byte("perms-B"), pdataB, derB); err != nil {
+		t.Fatalf("identity B: %v", err)
+	}
+
+	certA, _ := gapsLeaf(t, ca, caKey, "bind-A-seen", 21)
+	authA, err := NewAuthenticator(KAgreeP256)
+	if err != nil {
+		t.Fatalf("auth A: %v", err)
+	}
+	dh1, err := authA.PublicKey()
+	if err != nil {
+		t.Fatalf("dh1: %v", err)
+	}
+	pdataA := gapsPData(t, certA)
+
+	capped := false
+	for id := uint64(1); id <= maxSeenHandshakeIDs+10; id++ {
+		challenge, err := NewChallenge()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := tokens.HandshakeRequestToken{
+			Challenge1:      challenge,
+			DH1:             append([]byte(nil), dh1...),
+			KeyAgreeAlgo:    KAgreeP256,
+			SignAlgo:        tokens.DSignAlgoECDSA,
+			IdentityCert:    append([]byte(nil), certA...),
+			Permissions:     []byte("perms-A"),
+			ParticipantData: pdataA,
+		}
+		_, _, err = managerB.HandleRequest("participant-A", req, id, time.Now())
+		if err != nil && strings.Contains(err.Error(), "too many handshake ids") {
+			capped = true
+			break
+		}
+	}
+	if !capped {
+		t.Fatal("unbounded inbound ids never tripped the cap")
 	}
 }

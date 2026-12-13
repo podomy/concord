@@ -636,6 +636,9 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 		return out, 0, fmt.Errorf("auth: replay request %d from %s: %w", inboundID, remote, ErrStaleHandshake)
 	}
 
+	if len(session.Seen) >= maxSeenHandshakeIDs {
+		return out, 0, m.failLocked(session, errTooManyHandshakeIDs)
+	}
 	session.Seen[inboundID] = struct{}{}
 
 	if session.State == StateFailed {
@@ -662,11 +665,7 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 
 	secret, err := m.auth.SharedSecret(request.DH1)
 	if err != nil {
-		session.State = StateFailed
-		session.Result = ValidationFailed
-		session.FailReason = err.Error()
-
-		return out, 0, err
+		return out, 0, m.failLocked(session, err)
 	}
 
 	msgID := m.nextMessageIDLocked()
@@ -694,11 +693,7 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 
 	signature, err := m.signReplyLocked(session, request, public)
 	if err != nil {
-		session.State = StateFailed
-		session.Result = ValidationFailed
-		session.FailReason = err.Error()
-
-		return out, 0, err
+		return out, 0, m.failLocked(session, err)
 	}
 
 	out = tokens.HandshakeReplyToken{
@@ -783,16 +778,37 @@ func (m *Manager) checkRequestLocked(session *Session, request tokens.HandshakeR
 	return checkRequestPeerauth7(m, session, request)
 }
 
-// failLocked marks one session failed with a loud reason.
+// failLocked marks one session failed with a loud reason. It zeroes the
+// ECDHE secret so failed handshakes do not retain key material for the
+// life of the session table.
 //
 // The caller holds m.mu.
 func (m *Manager) failLocked(session *Session, err error) error {
 	session.State = StateFailed
 	session.Result = ValidationFailed
 	session.FailReason = err.Error()
+	clearBytes(session.Secret)
+	session.Secret = nil
 
 	return err
 }
+
+// clearBytes zeroes b in place. Callers drop the slice afterwards; the
+// zeroing limits how long key material lingers in heap memory.
+func clearBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+// maxSeenHandshakeIDs caps the per-session inbound id set. Legitimate
+// handshakes exchange a handful of messages, so a peer stuffing
+// thousands of ids is either broken or flooding; failing closed bounds
+// the map instead of growing it without limit.
+const maxSeenHandshakeIDs = 4096
+
+// errTooManyHandshakeIDs fails a session whose inbound id set overflows.
+var errTooManyHandshakeIDs = errors.New("auth: too many handshake ids")
 
 // signReplyLocked signs the reply content when identity is installed.
 //
@@ -879,6 +895,9 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 		return out, 0, fmt.Errorf("auth: replay reply %d from %s: %w", inboundID, remote, ErrStaleHandshake)
 	}
 
+	if len(session.Seen) >= maxSeenHandshakeIDs {
+		return out, 0, m.failLocked(session, errTooManyHandshakeIDs)
+	}
 	session.Seen[inboundID] = struct{}{}
 
 	if session.State != StateReqSent {
@@ -892,11 +911,7 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 
 	secret, err := m.auth.SharedSecret(reply.DH2)
 	if err != nil {
-		session.State = StateFailed
-		session.Result = ValidationFailed
-		session.FailReason = err.Error()
-
-		return out, 0, err
+		return out, 0, m.failLocked(session, err)
 	}
 
 	public, err := m.auth.PublicKey()
@@ -906,11 +921,7 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 
 	err = m.verifyReplyLocked(session, reply, public)
 	if err != nil {
-		session.State = StateFailed
-		session.Result = ValidationFailed
-		session.FailReason = err.Error()
-
-		return out, 0, err
+		return out, 0, m.failLocked(session, err)
 	}
 
 	msgID := m.nextMessageIDLocked()
@@ -933,11 +944,7 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 	if m.haveIdentity {
 		signature, err = m.signFinalLocked(session, public)
 		if err != nil {
-			session.State = StateFailed
-			session.Result = ValidationFailed
-			session.FailReason = err.Error()
-
-			return out, 0, err
+			return out, 0, m.failLocked(session, err)
 		}
 	}
 
@@ -1067,6 +1074,9 @@ func (m *Manager) HandleFinal(remote string, final tokens.HandshakeFinalToken, i
 		return fmt.Errorf("auth: replay final %d from %s: %w", inboundID, remote, ErrStaleHandshake)
 	}
 
+	if len(session.Seen) >= maxSeenHandshakeIDs {
+		return m.failLocked(session, errTooManyHandshakeIDs)
+	}
 	session.Seen[inboundID] = struct{}{}
 
 	if session.State != StateRepSent {
@@ -1075,20 +1085,12 @@ func (m *Manager) HandleFinal(remote string, final tokens.HandshakeFinalToken, i
 
 	err := VerifyChallengeEcho(session.Challenge2, final.Challenge2Echo)
 	if err != nil {
-		session.State = StateFailed
-		session.Result = ValidationFailed
-		session.FailReason = err.Error()
-
-		return err
+		return m.failLocked(session, err)
 	}
 
 	err = m.verifyFinalLocked(session, final)
 	if err != nil {
-		session.State = StateFailed
-		session.Result = ValidationFailed
-		session.FailReason = err.Error()
-
-		return err
+		return m.failLocked(session, err)
 	}
 
 	session.State = StateAuthenticated
@@ -1286,4 +1288,6 @@ func (m *Manager) Fail(remote, reason string) {
 	session.State = StateFailed
 	session.Result = ValidationFailed
 	session.FailReason = reason
+	clearBytes(session.Secret)
+	session.Secret = nil
 }

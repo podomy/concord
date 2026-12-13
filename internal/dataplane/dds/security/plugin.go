@@ -2013,7 +2013,7 @@ func loadRevoked(crlPath string, cas []*x509.Certificate) (map[string]struct{}, 
 	}
 
 	for i := range lists {
-		err = collectRevoked(out, lists[i], cas, i)
+		err = collectRevoked(out, lists[i], cas, i, time.Now())
 		if err != nil {
 			return nil, err
 		}
@@ -2023,8 +2023,10 @@ func loadRevoked(crlPath string, cas []*x509.Certificate) (map[string]struct{}, 
 }
 
 // collectRevoked verifies one CRL against the identity CAs and merges
-// its entries into the revoked set.
-func collectRevoked(out map[string]struct{}, list *x509.RevocationList, cas []*x509.Certificate, index int) error {
+// its entries into the revoked set. Freshness is enforced: a CRL used
+// past its NextUpdate (or before its ThisUpdate) is rejected, since an
+// expired list can hide revocations that happened after it lapsed.
+func collectRevoked(out map[string]struct{}, list *x509.RevocationList, cas []*x509.Certificate, index int, now time.Time) error {
 	authority := false
 
 	for _, ca := range cas {
@@ -2036,6 +2038,13 @@ func collectRevoked(out map[string]struct{}, list *x509.RevocationList, cas []*x
 
 	if !authority {
 		return fmt.Errorf("security: CRL %d carries no verifiable signature: %w", index, ErrInvalidSuiteConfig)
+	}
+
+	if !list.ThisUpdate.IsZero() && now.Before(list.ThisUpdate) {
+		return fmt.Errorf("security: CRL %d not yet valid: %w", index, ErrInvalidSuiteConfig)
+	}
+	if !list.NextUpdate.IsZero() && !now.Before(list.NextUpdate) {
+		return fmt.Errorf("security: CRL %d expired: %w", index, ErrInvalidSuiteConfig)
 	}
 
 	for _, revoked := range list.RevokedCertificateEntries {
