@@ -359,6 +359,7 @@ func CheckCompatibility(offered, requested QoSProfile) CompatibilityReport {
 // so it is ignored here and rejected loudly by Validate instead. This guard runs
 // first so skipped validation still fails loudly in matching.
 func checkNegativeDurations(offered, requested QoSProfile, report *CompatibilityReport) {
+	checkSaturatingDurations(offered, requested, report)
 	if offered.Deadline.Seconds < 0 || requested.Deadline.Seconds < 0 {
 		report.Errors = append(report.Errors, CompatibilityIssue{
 			Kind:   PolicyDeadline,
@@ -384,6 +385,32 @@ func checkNegativeDurations(offered, requested QoSProfile, report *Compatibility
 		})
 	}
 	checkLatencyBudgetShape(offered, requested, report)
+}
+
+// checkSaturatingDurations records an error when either side carries a
+// duration that overflows int64: two distinct huge durations both
+// collapse to MaxInt64 and would compare equal, silently passing an
+// incompatible pair. InfiniteDuration itself is legitimate and exempt;
+// only non-canonical saturating values fail here.
+func checkSaturatingDurations(offered, requested QoSProfile, report *CompatibilityReport) {
+	if isSaturatingToInfinite(offered.Deadline) || isSaturatingToInfinite(requested.Deadline) {
+		report.Errors = append(report.Errors, CompatibilityIssue{
+			Kind:   PolicyDeadline,
+			Detail: "saturating deadline overflows int64 and compares equal to any other saturating duration; normalize with NewDuration first",
+		})
+	}
+	if isSaturatingToInfinite(offered.LeaseDuration) || isSaturatingToInfinite(requested.LeaseDuration) {
+		report.Errors = append(report.Errors, CompatibilityIssue{
+			Kind:   PolicyLeaseDuration,
+			Detail: "saturating lease overflows int64 and compares equal to any other saturating duration; normalize with NewDuration first",
+		})
+	}
+	if isSaturatingToInfinite(offered.LatencyBudget.Duration) || isSaturatingToInfinite(requested.LatencyBudget.Duration) {
+		report.Errors = append(report.Errors, CompatibilityIssue{
+			Kind:   PolicyLatencyBudget,
+			Detail: "saturating latency budget overflows int64 and compares equal to any other saturating duration; normalize with NewDuration first",
+		})
+	}
 }
 
 // checkLatencyBudgetShape records an error when either side carries a
