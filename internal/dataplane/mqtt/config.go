@@ -172,18 +172,8 @@ func (c MqttConfig) ResolveDomain() (uint32, error) {
 // time, not here; the codec is the second layer (Dial always validates
 // first).
 func (c MqttConfig) Validate() error {
-	if c.QoS > maxQoS {
-		return fmt.Errorf("mqtt: qos %d above maximum %d", c.QoS, maxQoS)
-	}
-
-	switch c.Version {
-	case Version5, Version311:
-	default:
-		return fmt.Errorf("mqtt: version %d unknown, want 5.0 or 3.1.1", int(c.Version))
-	}
-
-	if c.DomainID > dataplane.MaxDomainID {
-		return fmt.Errorf("mqtt: domain id %d above maximum %d", c.DomainID, dataplane.MaxDomainID)
+	if err := checkTransportOptions(c.QoS, c.Version, c.DomainID, c.KeepAliveSecs); err != nil {
+		return err
 	}
 
 	err := checkNoWhitespace("broker url", c.BrokerURL)
@@ -211,6 +201,10 @@ func (c MqttConfig) Validate() error {
 		return err
 	}
 
+	if err := checkBrokerTLS(c.BrokerURL, c.TLS); err != nil {
+		return err
+	}
+
 	err = checkWill(c.Will)
 	if err != nil {
 		return err
@@ -226,6 +220,10 @@ func checkCredentials(username, password string) error {
 		return err
 	}
 
+	if strings.ContainsRune(username, 0) || strings.ContainsRune(password, 0) {
+		return errors.New("mqtt: credentials carry null character") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
 	if password != "" && username == "" {
 		return errors.New("mqtt: password without username") //nolint:wrapcheck // new error, nothing to wrap
 	}
@@ -239,6 +237,23 @@ func checkTLS(tls MqttTLS) error {
 		return errors.New("mqtt: tls cert and key must be set together") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
+	return nil
+}
+
+// checkBrokerTLS rejects TLS settings on a plaintext broker URL: certs
+// that can never be used mean a misconfigured scheme, not defense in
+// depth. Empty broker URLs skip the check for in-memory mode.
+func checkBrokerTLS(raw string, tls MqttTLS) error {
+	if raw == "" {
+		return nil
+	}
+	ep, err := parseBrokerAddr(raw)
+	if err != nil {
+		return err
+	}
+	if !ep.useTLS && tls != (MqttTLS{}) {
+		return errors.New("mqtt: tls configured for a plaintext broker url; use a tls scheme or clear the tls block") //nolint:wrapcheck // new error, nothing to wrap
+	}
 	return nil
 }
 
@@ -283,6 +298,32 @@ func checkWill(will MqttWill) error {
 
 	if will.QoS > maxQoS {
 		return fmt.Errorf("mqtt: will qos %d above maximum %d", will.QoS, maxQoS)
+	}
+
+	return nil
+}
+
+// checkTransportOptions validates the transport-level fields that need
+// no broker contact: QoS range, protocol version, DDS domain, and the
+// keepalive upper bound (a huge interval silently disables dead peer
+// detection, which operators debug as a hang).
+func checkTransportOptions(qos byte, version Version, domainID uint32, keepAlive uint16) error {
+	if qos > maxQoS {
+		return fmt.Errorf("mqtt: qos %d above maximum %d", qos, maxQoS)
+	}
+
+	switch version {
+	case Version5, Version311:
+	default:
+		return fmt.Errorf("mqtt: version %d unknown, want 5.0 or 3.1.1", int(version))
+	}
+
+	if domainID > dataplane.MaxDomainID {
+		return fmt.Errorf("mqtt: domain id %d above maximum %d", domainID, dataplane.MaxDomainID)
+	}
+
+	if keepAlive > 3600 {
+		return fmt.Errorf("mqtt: keep alive %d above maximum 3600", keepAlive)
 	}
 
 	return nil
@@ -334,6 +375,14 @@ func checkPrefix(prefix string) error {
 
 	if strings.HasPrefix(prefix, "$") {
 		return errors.New("mqtt: topic prefix collides with broker $ namespace") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	if !utf8.ValidString(prefix) {
+		return errors.New("mqtt: topic prefix carries invalid utf-8") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	if strings.ContainsRune(prefix, 0) {
+		return errors.New("mqtt: topic prefix carries null character") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	return nil

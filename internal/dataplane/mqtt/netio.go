@@ -293,11 +293,25 @@ func (c *netConn) sendAckBestEffort(packet []byte, op string) {
 	}
 }
 
+// noteMalformedDrop counts one malformed inbound packet and logs only
+// the first per connection. A hostile broker controls inbound rate, so
+// logging every failure would hand it a log-fill dial; counting the
+// rest in dropped (exposed via Dropped) keeps the signal without the
+// spam.
+func (c *netConn) noteMalformedDrop(op string, err error) {
+	c.mu.Lock()
+	first := !c.malformedLogged
+	c.malformedLogged = true
+	c.dropped++
+	c.mu.Unlock()
+
+	if first {
+		log.Printf("mqtt: malformed %s dropped, further drops counted not logged: %v", op, err)
+	}
+}
+
 // noteAckDrop counts one best-effort ack failure and logs only the
-// first per connection. A hostile broker controls inbound publish
-// rate, so logging every failure would hand it a log-fill dial;
-// counting the rest in dropped (exposed via Dropped) keeps the signal
-// without the spam. Lock order follows writeMu then mu.
+// first per connection. Lock order follows writeMu then mu.
 func (c *netConn) noteAckDrop(op string, err error) {
 	c.mu.Lock()
 	first := !c.ackDropLogged
@@ -395,6 +409,7 @@ func (c *netConn) dispatchPacket(ctx context.Context, packet []byte) {
 func (c *netConn) dispatchPublish(packet []byte) {
 	decoded, _, err := DecodePublish(c.version, packet)
 	if err != nil {
+		c.noteMalformedDrop("publish", err)
 		return
 	}
 

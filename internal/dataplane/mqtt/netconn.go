@@ -102,6 +102,9 @@ type netConn struct {
 	// ackDropLogged marks the first best-effort ack failure already
 	// logged for this connection; later ones only bump dropped.
 	ackDropLogged bool
+	// malformedLogged marks the first malformed inbound packet already
+	// logged for this connection; later ones only bump dropped.
+	malformedLogged bool
 	// waiters maps packet ids to ack channels for QoS 1, QoS 2, and subscribe.
 	waiters map[uint16]chan error
 	// inflight maps packet ids to unacked QoS 1 and QoS 2 samples for republish.
@@ -448,7 +451,7 @@ func (c *netConn) handshake(ctx context.Context, raw net.Conn) error {
 // in use by a waiter or an unacked publish. IDs wrap the 16 bit space;
 // skipping live IDs prevents a new SUBSCRIBE or PUBLISH from completing
 // a stale waiter with the wrong ack type.
-func (c *netConn) nextPacketID() uint16 {
+func (c *netConn) nextPacketID() (uint16, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -466,15 +469,10 @@ func (c *netConn) nextPacketID() uint16 {
 			continue
 		}
 
-		return id
+		return id, nil
 	}
 
-	id := uint16(c.nextID.Add(1) % 65536)
-	if id == 0 {
-		id = 1
-	}
-
-	return id
+	return 0, errors.New("mqtt: packet id space exhausted") //nolint:wrapcheck // new error, no wrap target
 }
 
 // failWaitersLocked completes every waiter with a close error so no
@@ -561,6 +559,20 @@ func (c *netConn) Publish(ctx context.Context, topic string, qos byte, retained 
 	return c.publishQoS1(ctx, topic, qos, retained, payload, props)
 }
 
+// ackWaitTimeout bounds one ack wait when the caller sets no deadline.
+// A malicious or wedged broker that never answers would otherwise pin
+// the inflight entry (and its waiter) forever on a Background context.
+const ackWaitTimeout = 30 * time.Second
+
+// ackWaitCtx returns ctx unchanged when it already carries a deadline,
+// else a derived context that times out after ackWaitTimeout.
+func ackWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, ackWaitTimeout)
+}
+
 // publishQoS2 sends one sample through the exactly-once handshake and
 // waits for its PUBCOMP.
 //
@@ -574,7 +586,10 @@ func (c *netConn) Publish(ctx context.Context, topic string, qos byte, retained 
 // caller owns the retry. The deferred registerInflight cleanup removes
 // the waiter identity checked.
 func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retained bool, payload []byte, props Properties) error {
-	packetID := c.nextPacketID()
+	packetID, err := c.nextPacketID()
+	if err != nil {
+		return err
+	}
 
 	packet, err := EncodePublish(c.version, topic, packetID, qos, retained, props, payload)
 	if err != nil {
@@ -596,9 +611,11 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
+	waitCtx, cancel := ackWaitCtx(ctx)
+	defer cancel()
 	select {
-	case <-ctx.Done():
-		err := ctx.Err()
+	case <-waitCtx.Done():
+		err := waitCtx.Err()
 
 		return fmt.Errorf("mqtt: publish ack context: %w", err)
 	case err := <-ack:
@@ -612,7 +629,10 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 
 // publishQoS1 sends one sample and waits for its PUBACK.
 func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retained bool, payload []byte, props Properties) error {
-	packetID := c.nextPacketID()
+	packetID, err := c.nextPacketID()
+	if err != nil {
+		return err
+	}
 
 	packet, err := EncodePublish(c.version, topic, packetID, qos, retained, props, payload)
 	if err != nil {
@@ -632,9 +652,11 @@ func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
+	waitCtx, cancel := ackWaitCtx(ctx)
+	defer cancel()
 	select {
-	case <-ctx.Done():
-		err := ctx.Err()
+	case <-waitCtx.Done():
+		err := waitCtx.Err()
 		c.abandonInflight(packetID, ack)
 
 		return fmt.Errorf("mqtt: publish ack context: %w", err)
@@ -788,7 +810,10 @@ func (c *netConn) Subscribe(ctx context.Context, filter string, qos byte) error 
 
 // subscribeOnce sends one SUBSCRIBE and waits for its SUBACK.
 func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) error {
-	id := c.nextPacketID()
+	id, err := c.nextPacketID()
+	if err != nil {
+		return err
+	}
 
 	packet, err := EncodeSubscribe(c.version, id, filter, qos)
 	if err != nil {
@@ -863,7 +888,10 @@ func (c *netConn) Unsubscribe(ctx context.Context, filter string) error {
 
 // unsubscribeOnce sends one UNSUBSCRIBE and waits for its UNSUBACK.
 func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
-	id := c.nextPacketID()
+	id, err := c.nextPacketID()
+	if err != nil {
+		return err
+	}
 
 	packet, err := EncodeUnsubscribe(c.version, id, filter)
 	if err != nil {

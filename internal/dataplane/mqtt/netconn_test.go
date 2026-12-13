@@ -1092,11 +1092,17 @@ func TestNextPacketIDSkipsLive(t *testing.T) {
 		inflight: make(map[uint16]pendingPublish),
 	}
 
-	first := conn.nextPacketID()
+	first, err := conn.nextPacketID()
+	if err != nil {
+		t.Fatalf("nextPacketID: %v", err)
+	}
 	conn.waiters[first] = make(chan error, 1)
 	conn.inflight[first+1] = pendingPublish{}
 
-	second := conn.nextPacketID()
+	second, err := conn.nextPacketID()
+	if err != nil {
+		t.Fatalf("nextPacketID: %v", err)
+	}
 	if second == first || second == first+1 {
 		t.Fatalf("nextPacketID = %d reuses live %d or %d", second, first, first+1)
 	}

@@ -5,6 +5,8 @@ package mqtt
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"maps"
@@ -56,6 +58,10 @@ func (c *netConn) reconnect(ctx context.Context) bool {
 		}
 
 		delay = backoffNext(delay)
+		// Jitter the next wait so a fleet of dropped clients does not
+		// redial the restarted broker in lockstep and thundering-herd
+		// it: half the computed backoff plus up to half again random.
+		delay = delay/2 + backoffJitter(delay/2+1)
 	}
 }
 
@@ -91,6 +97,21 @@ func (c *netConn) closeQuietly(raw net.Conn, what string) {
 	if err := raw.Close(); err != nil {
 		log.Printf("mqtt: close failed %s: %v", what, err)
 	}
+}
+
+// backoffJitter draws a uniform random bound in [0, bound] from crypto
+// randomness for reconnect jitter. A short read falls back to no
+// jitter; exact distribution does not matter, only decorrelation.
+func backoffJitter(bound time.Duration) time.Duration {
+	if bound <= 0 {
+		return 0
+	}
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return 0
+	}
+	// The modulo result is below bound+1 nanos, far inside int64 range.
+	return time.Duration(binary.BigEndian.Uint64(raw[:]) % (uint64(bound) + 1)) //nolint:gosec // bounded by a few seconds in nanos
 }
 
 // backoffNext doubles one delay up to the reconnect cap.
@@ -296,7 +317,10 @@ func (c *netConn) currentConn() net.Conn {
 // PUBLISH packets that arrived while awaiting its SUBACK, plus the
 // count dropped past the resume buffer bound.
 func (c *netConn) subscribeOn(ctx context.Context, raw net.Conn, filter string, qos byte) ([][]byte, int, error) {
-	id := c.nextPacketID()
+	id, err := c.nextPacketID()
+	if err != nil {
+		return nil, 0, err
+	}
 
 	packet, err := EncodeSubscribe(c.version, id, filter, qos)
 	if err != nil {
