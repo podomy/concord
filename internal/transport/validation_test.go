@@ -6,6 +6,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/podomy/concord/internal/journal"
 	"github.com/podomy/concord/internal/logs"
+	"github.com/podomy/concord/internal/noise"
 )
 
 // Nil verifier on the responder side fails closed with no handshake.
@@ -185,14 +187,15 @@ func TestNewTransportServerIdleTimeout(t *testing.T) {
 	}
 }
 
-// Exhaustion detection matches the noise terminal error text.
+// Exhaustion detection matches the noise terminal sentinel via
+// errors.Is: message rewording must not break the fail-closed path.
 func TestIsNonceExhausted(t *testing.T) {
 	t.Parallel()
 
-	if !isNonceExhausted(errors.New("noise: transport nonce exhausted")) {
+	if !isNonceExhausted(noise.ErrNonceExhausted) {
 		t.Fatal("exhaustion not detected")
 	}
-	if !isNonceExhausted(errors.New("noise decrypt: noise: transport nonce exhausted")) {
+	if !isNonceExhausted(fmt.Errorf("decrypt: %w", noise.ErrNonceExhausted)) {
 		t.Fatal("wrapped exhaustion not detected")
 	}
 	if isNonceExhausted(nil) {
@@ -209,7 +212,7 @@ func TestCloseOnTerminalClosesConn(t *testing.T) {
 	t.Cleanup(func() { _ = c2.Close() }) //nolint:errcheck // best-effort test cleanup
 
 	nc := &noiseConn{conn: c1}
-	cause := errors.New("noise: transport nonce exhausted")
+	cause := noise.ErrNonceExhausted
 	if err := c2.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("set deadline: %v", err)
 	}

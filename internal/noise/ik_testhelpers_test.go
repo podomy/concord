@@ -78,7 +78,7 @@ func mustReadResponse(t *testing.T, init *IKInitiator, msg []byte) ([]byte, *Tra
 // mustRekey rekeys a transport or fails the test.
 func mustRekey(t *testing.T, tr *Transport, _ string) {
 	t.Helper()
-	tr.Rekey()
+	tr.rekey()
 }
 
 // mustEncrypt encrypts plaintext or fails the test.

@@ -72,3 +72,28 @@ func TestEnsureGenerationCounterRejectsWorldReadable(t *testing.T) {
 		t.Fatalf("expected permission error, got: %v", err)
 	}
 }
+
+// TestEnsureStaticKeyRejectsWorldReadableDir checks the parent, not just
+// the file: a group-accessible directory leaks key material through
+// listing and creation regardless of 0600 files inside.
+func TestEnsureStaticKeyRejectsWorldReadableDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+
+	noiseDir := filepath.Join(tmpDir, "concord", "noise")
+	if err := os.MkdirAll(noiseDir, 0o700); err != nil {
+		t.Fatalf("make noise dir: %v", err)
+	}
+	if _, err := EnsureStaticKey(); err != nil {
+		t.Fatalf("generate noise key: %v", err)
+	}
+	if err := os.Chmod(noiseDir, 0o755); err != nil { // #nosec G302: deliberately permissive to test fail-closed dir handling
+		t.Fatalf("chmod noise dir: %v", err)
+	}
+
+	if _, err := EnsureStaticKey(); err == nil {
+		t.Fatal("expected error for world-readable noise dir")
+	} else if !strings.Contains(err.Error(), "0700") {
+		t.Fatalf("expected directory permission error, got: %v", err)
+	}
+}

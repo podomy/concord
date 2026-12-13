@@ -7,11 +7,22 @@ import (
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
+
+// isZeroBytes reports whether b holds all zero bytes in constant time,
+// so zero-key checks do not leak key bytes through timing.
+func isZeroBytes(b []byte) bool {
+	var acc byte
+	for _, c := range b {
+		acc |= c
+	}
+	return subtle.ConstantTimeByteEq(acc, 0) == 1
+}
 
 // dhX25519 performs X25519 DH between priv and pub per Noise section 4.
 func dhX25519(priv, pub [32]byte) ([32]byte, error) {
@@ -31,6 +42,9 @@ func dhX25519(priv, pub [32]byte) ([32]byte, error) {
 	if err != nil {
 		err = fmt.Errorf("noise: ecdh failed: %w", err)
 		return out, err
+	}
+	if isZeroBytes(shared) {
+		return out, fmt.Errorf("noise: dh produced zero shared secret") //nolint:perfsprint // plain error, no wrap target
 	}
 	copy(out[:], shared)
 	return out, nil

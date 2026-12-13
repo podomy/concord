@@ -4,8 +4,8 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 
@@ -97,7 +97,7 @@ func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64,
 		return fmt.Errorf("peer %s presents stale generation %d, pinned %d", id, generation, pinned.Generation)
 	}
 
-	if !bytes.Equal(pinned.PublicKey, pub) {
+	if subtle.ConstantTimeCompare(pinned.PublicKey, pub) != 1 {
 		p.logger.Warn("peer key pin mismatch: pinned key sticks",
 			logs.String("peer_id", id.String()),
 			logs.Uint64("generation", generation),
