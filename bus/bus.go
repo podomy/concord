@@ -14,9 +14,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/concord/internal/transports"
-	"github.com/podomy/concord/internal/transports/dds"
-	"github.com/podomy/concord/internal/transports/mqtt"
+	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/dds"
+	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
 // Backend carries serialized messages across one transport.

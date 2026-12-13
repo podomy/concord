@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/podomy/concord/internal/transports"
+	transports "github.com/podomy/concord/internal/dataplane"
 )
 
 // ForwardOnce takes one message from src and publishes it to dst.

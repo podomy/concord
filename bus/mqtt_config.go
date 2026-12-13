@@ -4,7 +4,7 @@
 package bus
 
 import (
-	"github.com/podomy/concord/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
 // MqttTLS carries TLS settings for mqtts sessions.
