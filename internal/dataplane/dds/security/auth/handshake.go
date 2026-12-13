@@ -133,6 +133,10 @@ type Manager struct {
 	// loopback (see allowUnauthenticated); all other nil-pool paths fail
 	// closed in verifyRemoteIdentityauth7.
 	caPool *x509.CertPool
+	// revoked holds issuer-plus-serial keys of revoked certificates.
+	// Empty means no revocations loaded; verification consults it after
+	// chain validation so a revoked-but-unexpired peer fails closed.
+	revoked map[string]struct{}
 	// allowUnauthenticated permits explicitly unauthenticated loopback
 	// with empty c.id, c.perm, and c.pdata and no trust pool. Default
 	// false (deny): unsigned emission plus nil-pool skips fail closed
@@ -217,6 +221,22 @@ func (m *Manager) SetTrustPool(pool *x509.CertPool) {
 	m.caPool = pool
 }
 
+// SetRevoked installs the revoked-issuer-plus-serial set checked on
+// every handshake step after chain validation. Pass nil or an empty map
+// to clear. Keys match revocationKey: raw issuer bytes plus serial.
+func (m *Manager) SetRevoked(revoked map[string]struct{}) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.revoked = revoked
+}
+
+// revocationKey names one certificate by issuer plus serial, matching
+// the plugin-side revocation index.
+func revocationKey(issuer []byte, serial string) string {
+	return string(issuer) + "\x00" + serial
+}
+
 // verifyRemoteIdentityauth7 validates one peer certificate plus material.
 //
 // A nil pool fails closed per 9.4.2.8 whenever the peer presents any
@@ -235,15 +255,7 @@ func verifyRemoteIdentityauth7(m *Manager, peerCertDER, peerPerm, peerPData []by
 	}
 
 	if m.caPool == nil {
-		if len(peerCertDER) == 0 && len(peerPerm) == 0 && len(peerPData) == 0 {
-			if m.allowUnauthenticated {
-				return nil
-			}
-
-			return fmt.Errorf("auth: unauthenticated handshake requires explicit loopback opt-in: %w", ErrHandshakeFailed)
-		}
-
-		return fmt.Errorf("auth: remote identity without trust pool: %w", ErrHandshakeFailed)
+		return checkUnauthenticatedLoopback(m, peerCertDER, peerPerm, peerPData)
 	}
 
 	if len(peerCertDER) == 0 {
@@ -268,6 +280,38 @@ func verifyRemoteIdentityauth7(m *Manager, peerCertDER, peerPerm, peerPData []by
 		return fmt.Errorf("auth: remote identity unverified: %w", err)
 	}
 
+	if err := m.checkRevoked(peerCert); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// checkUnauthenticatedLoopback admits only explicitly opted-in empty
+// handshakes when no trust pool is installed. Anything carrying
+// identity material without a pool to verify it against fails closed.
+func checkUnauthenticatedLoopback(m *Manager, peerCertDER, peerPerm, peerPData []byte) error {
+	if len(peerCertDER) == 0 && len(peerPerm) == 0 && len(peerPData) == 0 {
+		if m.allowUnauthenticated {
+			return nil
+		}
+
+		return fmt.Errorf("auth: unauthenticated handshake requires explicit loopback opt-in: %w", ErrHandshakeFailed)
+	}
+
+	return fmt.Errorf("auth: remote identity without trust pool: %w", ErrHandshakeFailed)
+}
+
+// checkRevoked rejects certificates on the revocation list. Chain
+// validation already ran; this is the freshness check that a valid but
+// withdrawn identity still fails closed.
+func (m *Manager) checkRevoked(peerCert *x509.Certificate) error {
+	if peerCert.SerialNumber == nil {
+		return nil
+	}
+	if _, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]; revoked {
+		return fmt.Errorf("auth: peer certificate revoked: %w", ErrHandshakeFailed)
+	}
 	return nil
 }
 
@@ -1182,7 +1226,9 @@ func (m *Manager) PeerCertificate(remote string) ([]byte, error) {
 
 // SharedSecret returns the derived ECDHE secret for an authenticated peer.
 // It fails closed when no peer identity certificate was verified, so a
-// ValidationOK without identity can never release key material.
+// ValidationOK without identity can never release key material. A peer
+// revoked after authentication is refused as well: the revocation check
+// runs on every release, not just at handshake time.
 func (m *Manager) SharedSecret(remote string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1198,6 +1244,16 @@ func (m *Manager) SharedSecret(remote string) ([]byte, error) {
 
 	if len(session.PeerCertDER) == 0 {
 		return nil, fmt.Errorf("auth: secret without peer identity for %s: %w", remote, ErrHandshakeFailed)
+	}
+
+	peerCert, err := ParseCertificatePEM(session.PeerCertDER)
+	if err != nil {
+		return nil, fmt.Errorf("auth: secret peer certificate: %w", err)
+	}
+	if peerCert.SerialNumber != nil {
+		if _, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]; revoked {
+			return nil, fmt.Errorf("auth: secret for revoked peer %s: %w", remote, ErrHandshakeFailed)
+		}
 	}
 
 	return append([]byte(nil), session.Secret...), nil
@@ -1236,6 +1292,16 @@ func (m *Manager) Authenticated(remote string) bool {
 
 	if len(session.PeerCertDER) == 0 {
 		return false
+	}
+
+	peerCert, err := ParseCertificatePEM(session.PeerCertDER)
+	if err != nil {
+		return false
+	}
+	if peerCert.SerialNumber != nil {
+		if _, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]; revoked {
+			return false
+		}
 	}
 
 	return session.Result == ValidationOK || session.Result == ValidationOKFinalMessage

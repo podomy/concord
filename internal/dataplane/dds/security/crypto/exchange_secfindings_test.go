@@ -55,7 +55,7 @@ func TestKxSealRoundtrip(t *testing.T) {
 	if bytes.Contains(sealed, key) {
 		t.Fatalf("sealed envelope leaks key material in clear")
 	}
-	opened, err := exchB.OpenVolatile(sealed, sender)
+	opened, err := exchB.OpenVolatile(sealed, sender, remote)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestKxSealRoundtrip(t *testing.T) {
 		t.Fatalf("sealed create without material allowed, want deny")
 	}
 	// Wrong source fails closed.
-	if _, err := exchB.OpenVolatile(sealed, remote); err == nil {
+	if _, err := exchB.OpenVolatile(sealed, remote, remote); err == nil {
 		t.Fatalf("open with wrong source allowed, want deny")
 	}
 	_ = tokens.TokenIdentity

@@ -110,8 +110,11 @@ func (e *KeyExchange) CreateSealedLocalTokens(source, destination [16]byte, keyI
 //
 // The envelope encodes via tokens.EncodeVolatile, then AES-GCM seals it
 // with the destination Kx key and a fresh random nonce; output is nonce
-// plus ciphertext. GUIDs verify after open fail-closed. Missing Kx
-// sessions fail closed with ErrNoKxSession instead of sending clear.
+// plus ciphertext. The source and destination GUIDs bind as associated
+// data, so a ciphertext cut from one peer pair does not open for
+// another: cross-destination forwarding fails authentication instead of
+// merely failing the post-decrypt GUID check. Missing Kx sessions fail
+// closed with ErrNoKxSession instead of sending clear.
 func (e *KeyExchange) SealVolatile(envelope tokens.VolatileEnvelope) ([]byte, error) {
 	e.mu.Lock()
 	keys, ok := e.kx[envelope.DestinationGUID]
@@ -135,7 +138,10 @@ func (e *KeyExchange) SealVolatile(envelope tokens.VolatileEnvelope) ([]byte, er
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, fmt.Errorf("crypto: seal volatile nonce: %w", err)
 	}
-	sealed := gcm.Seal(nil, nonce[:], plain, nil)
+	var aad [32]byte
+	copy(aad[:16], envelope.SourceGUID[:])
+	copy(aad[16:], envelope.DestinationGUID[:])
+	sealed := gcm.Seal(nil, nonce[:], plain, aad[:])
 	out := make([]byte, 0, len(nonce)+len(sealed))
 	out = append(out, nonce[:]...)
 	out = append(out, sealed...)
@@ -145,9 +151,12 @@ func (e *KeyExchange) SealVolatile(envelope tokens.VolatileEnvelope) ([]byte, er
 // OpenVolatile opens one Kx-sealed volatile envelope per 10.5.2.1.2.
 //
 // It selects the Kx key by the expected source peer, opens the
-// nonce-prefixed ciphertext, and decodes the envelope. Source mismatch
-// or missing Kx sessions fail closed without installing keys.
-func (e *KeyExchange) OpenVolatile(sealed []byte, expectedSource [16]byte) (tokens.VolatileEnvelope, error) {
+// nonce-prefixed ciphertext with the source and destination GUIDs as
+// associated data, and decodes the envelope. Source mismatch, a wrong
+// destination, or missing Kx sessions fail closed without installing
+// keys. Callers pass their own GUID as local so cross-destination
+// forwards fail authentication instead of decoding under a foreign key.
+func (e *KeyExchange) OpenVolatile(sealed []byte, expectedSource, local [16]byte) (tokens.VolatileEnvelope, error) {
 	var out tokens.VolatileEnvelope
 	if len(sealed) < 12 {
 		return out, fmt.Errorf("crypto: open volatile truncated: %w", ErrNoKxSession)
@@ -168,7 +177,10 @@ func (e *KeyExchange) OpenVolatile(sealed []byte, expectedSource [16]byte) (toke
 	if err != nil {
 		return out, fmt.Errorf("crypto: open volatile gcm: %w", err)
 	}
-	plain, err := gcm.Open(nil, nonce[:], sealed[12:], nil)
+	var aad [32]byte
+	copy(aad[:16], expectedSource[:])
+	copy(aad[16:], local[:])
+	plain, err := gcm.Open(nil, nonce[:], sealed[12:], aad[:])
 	if err != nil {
 		return out, fmt.Errorf("crypto: open volatile: %w", err)
 	}
