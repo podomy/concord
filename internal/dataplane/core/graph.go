@@ -13,9 +13,8 @@
 // deterministically without a vote.
 //
 // Boundary: this file is the write path truth for the graph index.
-// Discovery mutations, generation, and hook live here. Internal/graph is
-// the read snapshot view for tools and populates its view via FromCore
-// conversion in internal/graph/from_core.go without mutating this index.
+// Discovery mutations, generation, and hook live here. No read snapshot
+// view exists separately today; readers query this index directly.
 package core
 
 import (
@@ -29,7 +28,7 @@ import (
 
 // GID identifies one endpoint or participant.
 //
-// It holds the 16 byte RMW GID: the DDS participant GUID bytes.
+// It holds the 16 byte participant GUID in DDS wire form.
 // The zero value means unset.
 type GID [16]byte
 

@@ -112,8 +112,9 @@ func Decode(in bus.IncomingMessage) (Hint, bool) {
 }
 
 // RunRelay takes bus messages and forwards hints to out. It blocks
-// until ctx ends. Take failures other than cancellation log and retry
-// after a short backoff so a broken backend cannot spin or flood logs.
+// until ctx ends. Take failures other than cancellation log at debug
+// and retry after a short backoff: a relay failure fires every round on
+// a down backend, and a warning that fires forever warns about nothing.
 // Malformed or off topic messages skip quietly. Sends never block:
 // a queued hint already covers the newcomer.
 func RunRelay(ctx context.Context, logger *logs.Logger, backend bus.Backend, out chan<- Hint) {
@@ -128,7 +129,7 @@ func RunRelay(ctx context.Context, logger *logs.Logger, backend bus.Backend, out
 			if err2 != nil {
 				return
 			}
-			logger.Warn("hints relay take failed", logs.Error(err))
+			logger.Debug("hints relay take failed", logs.Error(err))
 			timer := time.NewTimer(relayRetryBackoff)
 			select {
 			case <-ctx.Done():

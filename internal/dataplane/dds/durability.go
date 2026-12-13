@@ -4,7 +4,7 @@
 // Durability-service QoS plus depth normalization for CycloneDDS interop.
 //
 // Concord advertises transient-local depth 100 on the wire (see
-// FacadeHistoryDepth in internal/core/facade.go) while CycloneDDS uses
+// FacadeHistoryDepth in internal/dataplane/core/facade.go) while CycloneDDS uses
 // depth 1 and negotiates durability-service (history kind and depth plus
 // resource limits). Late-joiner replay therefore differs cross vendor.
 // This file owns the durability-service parameter value codec with a
@@ -61,8 +61,8 @@ const (
 // An unset keep-last depth (zero) means something different per layer:
 // CycloneDDS maps it to 1, while core normalizes
 // to 10 before entity creation (see DefaultHistoryDepth in
-// internal/core/matcher.go) and the Concord facade advertises 100 (see
-// FacadeHistoryDepth in internal/core/facade.go).
+// internal/dataplane/core/matcher.go) and the Concord facade advertises 100 (see
+// FacadeHistoryDepth in internal/dataplane/core/facade.go).
 const (
 	// CycloneUnsetDepth is the keep-last depth CycloneDDS assumes when unset.
 	CycloneUnsetDepth uint64 = 1
@@ -842,7 +842,7 @@ func SweepLifespan[T any](nowNanos int64, lifespan core.Duration, samples []T, s
 //     and lifespan stay RxO neutral there as today.
 //  5. actual-QoS getter: surface NegotiateDepth through an EffectiveDepth
 //     field on the endpoint actual profile shape (see ActualQoS in
-//     internal/core/endpoint.go:169) without changing RequestedQoS.
+//     internal/dataplane/core/endpoint.go:169) without changing RequestedQoS.
 
 // Lifespan expiry (DDS 1.4 section 2.2.3.16): ExpiredByLifespan plus
 // SweepLifespan above implement the pure expiry predicate and filter.

@@ -19,7 +19,7 @@ type Router = dataplane.Router
 const (
 	// DomainEnvVar names the environment variable carrying the DDS domain id.
 	DomainEnvVar = dataplane.DomainEnvVar
-	// MaxDomainID is the largest accepted domain id on the ROS wire.
+	// MaxDomainID is the largest accepted domain id on the DDS wire.
 	MaxDomainID = dataplane.MaxDomainID
 )
 

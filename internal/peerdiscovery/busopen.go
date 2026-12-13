@@ -1,0 +1,71 @@
+// Copyright (C) 2026 Forge Universal LLC.
+// SPDX-License-Identifier: BUSL-1.1
+
+package peerdiscovery
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/podomy/concord/internal/dataplane/bus"
+	nodepackage "github.com/podomy/concord/internal/node"
+)
+
+// FirstAnchorHost returns the first valid non-loopback anchor IP for DDS
+// unicast, or empty when no anchors exist and the backend stays loopback
+// only. Hints and discovery share it so both planes meet the same peers.
+func FirstAnchorHost(anchors []nodepackage.AnchorEntry) string {
+	for _, a := range anchors {
+		if !a.Addr.IsValid() {
+			continue
+		}
+		ip := a.Addr.Addr()
+		if !ip.IsValid() {
+			continue
+		}
+		if ip.IsLoopback() {
+			continue
+		}
+		return ip.String()
+	}
+	return ""
+}
+
+// OpenDDSBackend opens one DDS backend scoped to localhost, plus anchor
+// unicast when anchors exist. Discovery is scoped the same way for every
+// caller so all planes meet the same peers.
+func OpenDDSBackend(ctx context.Context, participant string, anchors []nodepackage.AnchorEntry) (bus.Backend, error) {
+	cfg := bus.DefaultDDSConfig()
+	cfg.Range = bus.DiscoveryRangeLocalhost
+	if host := FirstAnchorHost(anchors); host != "" {
+		cfg.PeerAddress = host
+	}
+	info := bus.DiscoveryInfo{
+		ParticipantName: participant,
+		DomainID:        cfg.DomainID,
+		Range:           cfg.Range,
+	}
+	backend, err := bus.OpenDDS(ctx, cfg, info)
+	if err != nil {
+		return nil, fmt.Errorf("open dds backend: %w", err)
+	}
+	return backend, nil
+}
+
+// OpenMQTTBackend opens one MQTT backend for the given broker URL. An
+// empty URL selects in-memory mode; callers skip MQTT when they need
+// off-process peers and no broker is provisioned.
+func OpenMQTTBackend(ctx context.Context, participant, brokerURL string) (bus.Backend, error) {
+	cfg := bus.DefaultMQTTConfig()
+	cfg.BrokerURL = brokerURL
+	info := bus.DiscoveryInfo{
+		ParticipantName: participant,
+		DomainID:        0,
+		Range:           bus.DiscoveryRangeLocalhost,
+	}
+	backend, err := bus.OpenMQTT(ctx, cfg, info)
+	if err != nil {
+		return nil, fmt.Errorf("open mqtt backend: %w", err)
+	}
+	return backend, nil
+}

@@ -33,7 +33,7 @@ func attachBusDiscovery(
 
 	dds, err := peerdiscovery.OpenDDSBusDiscovery(runCtx, logger, nodeID, selfAddr, anchors)
 	if err != nil {
-		logger.Warn("dds discovery unavailable, hints still run", logs.Error(err))
+		logger.Warn("dds discovery unavailable", logs.Error(err))
 	} else {
 		sources = append(sources, dds)
 		discovered = append(discovered, dds)
@@ -58,27 +58,27 @@ func attachBusDiscovery(
 	}
 }
 
-// selfAddrUpdater is implemented by discovery sources that track our
+// selfEndpointTracker is implemented by discovery sources that track our
 // endpoint across rounds. The discovery loop pushes the current
 // memberlist address before resolving so a changed address propagates
 // without a restart.
-type selfAddrUpdater interface {
+type selfEndpointTracker interface {
 	UpdateSelfAddr(netip.AddrPort)
 }
 
-// resolveExtraSources collects join candidates from the dataplane
+// collectBusCandidates collects join candidates from the dataplane
 // sources. Each source fails independently with a debug note, exactly
 // like mDNS: a down data plane must never stall anchor-based joins.
 // Sources tracking our endpoint observe the round's local address first.
-func resolveExtraSources(
+func collectBusCandidates(
 	ctx context.Context,
 	logger *logs.Logger,
 	localAddress netip.AddrPort,
-	extra []peerdiscovery.Resolver,
+	discoverySources []peerdiscovery.Resolver,
 ) []netip.AddrPort {
 	var out []netip.AddrPort
-	for _, src := range extra {
-		if updater, ok := src.(selfAddrUpdater); ok {
+	for _, src := range discoverySources {
+		if updater, ok := src.(selfEndpointTracker); ok {
 			updater.UpdateSelfAddr(localAddress)
 		}
 		addrs, err := src.Resolve(ctx)

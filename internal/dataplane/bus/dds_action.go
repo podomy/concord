@@ -176,7 +176,7 @@ func GetResultServiceName(action string) (string, error) {
 	return name, nil
 }
 
-// FeedbackTopicName returns the ROS topic name for feedback.
+// FeedbackTopicName returns the topic name for feedback.
 func FeedbackTopicName(action string) (string, error) {
 	name, err := dds.FeedbackTopicName(action)
 	if err != nil {
@@ -186,7 +186,7 @@ func FeedbackTopicName(action string) (string, error) {
 	return name, nil
 }
 
-// StatusTopicName returns the ROS topic name for status.
+// StatusTopicName returns the topic name for status.
 func StatusTopicName(action string) (string, error) {
 	name, err := dds.StatusTopicName(action)
 	if err != nil {

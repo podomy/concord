@@ -68,7 +68,7 @@ func EffectivePeer(cfg DDSConfig) string {
 	return cfg.EffectivePeer()
 }
 
-// TopicName maps a ROS topic name to its DDS topic name.
+// TopicName maps a topic name to its DDS topic name.
 //
 // For example /chatter maps to rt/chatter. When avoidConventions is true
 // the bare stripped name is returned with no rt prefix, per the
@@ -111,7 +111,7 @@ func ReplyTopic(serviceName string, avoidConventions bool) (string, error) {
 	return name, nil
 }
 
-// ParseTopicName maps a DDS topic name back to its ROS name and kind.
+// ParseTopicName maps a DDS topic name back to its topic name and kind.
 //
 // It accepts rt, rq, and rr prefixed names plus bare names with no
 // prefix. Prefixed requests require the Request suffix and prefixed

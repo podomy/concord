@@ -12,7 +12,7 @@ import (
 
 // ForwardOnce takes one message from src and publishes it to dst.
 //
-// The ROS topic, type name, and payload carry over unchanged. Request legs
+// The topic, type name, and payload carry over unchanged. Request legs
 // stay requests and replies stay replies, so services bridge without a
 // second path. The returned message is the sample that was forwarded.
 // Context cancellation aborts either leg and reports ctx.Err.

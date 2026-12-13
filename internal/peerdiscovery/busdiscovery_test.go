@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,18 +30,22 @@ type testHub struct {
 	subs map[*testBackend]chan bus.IncomingMessage
 }
 
+// errHubPublishFailed is the canned publish fault of the test hub.
+var errHubPublishFailed = errors.New("hub publish failed")
+
 func newTestHub() *testHub {
 	return &testHub{subs: map[*testBackend]chan bus.IncomingMessage{}}
 }
 
 // testBackend is a bus.Backend over a testHub. JoinDiscovery subscribes,
 // Close unsubscribes, and Takes before Join report ErrNotJoined like the
-// real backends.
+// real backends. Set failPublish to simulate a broken publish path.
 type testBackend struct {
 	hub    *testHub
 	ch     chan bus.IncomingMessage
 	joined atomic.Bool
 	closed atomic.Bool
+	fail   atomic.Bool
 }
 
 func (h *testHub) join() *testBackend {
@@ -57,6 +62,9 @@ func (b *testBackend) PublishBytes(_ context.Context, msg bus.OutgoingMessage) e
 	}
 	if !b.joined.Load() {
 		return bus.ErrNotJoined
+	}
+	if b.fail.Load() {
+		return errHubPublishFailed //nolint:wrapcheck // test sentinel, no wrap target
 	}
 	b.hub.mu.Lock()
 	defer b.hub.mu.Unlock()
@@ -158,43 +166,40 @@ func TestBusDiscoveryRoundTrip(t *testing.T) {
 
 // TestBusDiscoveryIgnoresJunk drops everything that is not a well formed
 // remote announcement: wrong topics, broken JSON, bad IDs, bad or
-// missing addresses, and our own echo.
+// missing addresses, and our own echo. Each case resolves alone so a
+// failure names the poisoned input.
 func TestBusDiscoveryIgnoresJunk(t *testing.T) {
 	t.Parallel()
 
 	self := uuid.New()
-	bd := NewBusDiscovery(newTestHub().join(), self, netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
 	peer := uuid.New().String()
-	cases := map[string]string{
-		"wrong topic":   "",
-		"empty payload": "",
-		"broken json":   "{oops",
-		"missing node":  `{"addr":"10.1.2.3:7946","generation":1}`,
-		"bad uuid":      `{"node_id":"nope","addr":"10.1.2.3:7946","generation":1}`,
-		"missing addr":  `{"node_id":"` + peer + `","generation":1}`,
-		"bad addr":      `{"node_id":"` + peer + `","addr":"nope","generation":1}`,
-		"self echo":     `{"node_id":"` + self.String() + `","addr":"10.9.9.9:7946","generation":99}`,
+	cases := []struct {
+		name    string
+		topic   string
+		payload string
+	}{
+		{"wrong topic", "/concord/hints", ""},
+		{"empty payload", DiscoveryTopic, ""},
+		{"broken json", DiscoveryTopic, "{oops"},
+		{"missing node", DiscoveryTopic, `{"addr":"10.1.2.3:7946","generation":1}`},
+		{"bad uuid", DiscoveryTopic, `{"node_id":"nope","addr":"10.1.2.3:7946","generation":1}`},
+		{"missing addr", DiscoveryTopic, `{"node_id":"` + peer + `","generation":1}`},
+		{"bad addr", DiscoveryTopic, `{"node_id":"` + peer + `","addr":"nope","generation":1}`},
+		{"self echo", DiscoveryTopic, `{"node_id":"` + self.String() + `","addr":"10.9.9.9:7946","generation":99}`},
 	}
-	topics := map[string]string{
-		"wrong topic": "/concord/hints",
-	}
-	for name, payload := range cases {
-		topic := DiscoveryTopic
-		if override, ok := topics[name]; ok {
-			topic = override
-		}
-		if payload == "" && name == "empty payload" {
-			bd.record(DiscoveryTopic, nil)
-			continue
-		}
-		bd.record(topic, []byte(payload))
-	}
-	addrs, err := bd.Resolve(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(addrs) != 0 {
-		t.Fatalf("addrs = %v, want empty", addrs)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bd := NewBusDiscovery(newTestHub().join(), self, netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+			bd.record(tc.topic, []byte(tc.payload))
+			addrs, err := bd.Resolve(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(addrs) != 0 {
+				t.Fatalf("addrs = %v, want empty", addrs)
+			}
+		})
 	}
 }
 
@@ -255,13 +260,15 @@ func TestBusDiscoverySnapshotSorted(t *testing.T) {
 	}
 }
 
-// TestBusDiscoveryExpiry drops peers that stop announcing. A refreshed
-// peer survives while a silent one ages out after the TTL.
+// TestBusDiscoveryExpiry drops peers that stop announcing. It backdates
+// one entry past the TTL instead of sleeping: the refreshed peer
+// survives by recency while the silent one ages out, deterministically
+// and without a clock race.
 func TestBusDiscoveryExpiry(t *testing.T) {
 	t.Parallel()
 
 	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
-	bd.EntryTTL = 60 * time.Millisecond
+	bd.EntryTTL = time.Minute
 	fluent := uuid.New()
 	stale := uuid.New()
 	announce := func(id uuid.UUID, gen uint64) {
@@ -274,9 +281,11 @@ func TestBusDiscoveryExpiry(t *testing.T) {
 	}
 	announce(stale, 1)
 	announce(fluent, 1)
-	time.Sleep(30 * time.Millisecond)
-	announce(fluent, 2)
-	time.Sleep(50 * time.Millisecond)
+	bd.mu.Lock()
+	entry := bd.peers[stale]
+	entry.lastSeen = time.Now().Add(-2 * time.Minute)
+	bd.peers[stale] = entry
+	bd.mu.Unlock()
 
 	addrs, err := bd.Resolve(context.Background())
 	if err != nil {
@@ -287,6 +296,9 @@ func TestBusDiscoveryExpiry(t *testing.T) {
 	}
 	if n := len(bd.peers); n != 1 {
 		t.Fatalf("peers = %d, want 1 (stale entry pruned)", n)
+	}
+	if _, ok := bd.peers[fluent]; !ok {
+		t.Fatal("refreshed peer pruned, want kept")
 	}
 }
 
@@ -476,15 +488,18 @@ func TestOpenMQTTBusDiscoveryBadBroker(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for whitespace broker URL")
 	}
+	if got := err.Error(); !strings.Contains(got, "mqtt") {
+		t.Fatalf("error = %q, want mqtt context", got)
+	}
 }
 
-// TestBusAnchorHostPrefersNonLoopback mirrors the hint scoping: the
-// first routable anchor IP wins, loopback and invalid entries skip, and
-// empty anchors mean loopback only.
-func TestBusAnchorHostPrefersNonLoopback(t *testing.T) {
+// TestFirstAnchorHostPrefersNonLoopback pins the shared DDS scoping:
+// the first routable anchor IP wins, loopback and invalid entries skip,
+// and empty anchors mean loopback only.
+func TestFirstAnchorHostPrefersNonLoopback(t *testing.T) {
 	t.Parallel()
 
-	if got := busAnchorHost(nil); got != "" {
+	if got := FirstAnchorHost(nil); got != "" {
 		t.Fatalf("host = %q, want empty", got)
 	}
 	anchors := []nodepackage.AnchorEntry{
@@ -492,7 +507,114 @@ func TestBusAnchorHostPrefersNonLoopback(t *testing.T) {
 		{Addr: netip.AddrPort{}},
 		{Addr: netip.MustParseAddrPort("10.7.0.9:7946")},
 	}
-	if got := busAnchorHost(anchors); got != "10.7.0.9" {
+	if got := FirstAnchorHost(anchors); got != "10.7.0.9" {
 		t.Fatalf("host = %q, want 10.7.0.9", got)
+	}
+}
+
+// TestBusDiscoveryCloseUnblocksTake closes while the collector blocks in
+// TakeBytes: the live context cancels, the loops drain, and Close
+// returns instead of hanging on wg.Wait.
+func TestBusDiscoveryCloseUnblocksTake(t *testing.T) {
+	t.Parallel()
+
+	hub := newTestHub()
+	backend := hub.join()
+	if err := backend.JoinDiscovery(context.Background(), bus.DiscoveryInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	bd := NewBusDiscovery(backend, uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.AnnounceInterval = time.Hour
+	bd.Go(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		done <- bd.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("close = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung with collector blocked in TakeBytes")
+	}
+	if err := bd.Close(); err != nil {
+		t.Fatalf("second close = %v, want nil", err)
+	}
+}
+
+// TestBusDiscoveryAnnounceFailureDropsQuietly keeps a broken publish
+// path from poisoning peers: the failed announcement records nothing
+// and the next healthy one still lands.
+func TestBusDiscoveryAnnounceFailureDropsQuietly(t *testing.T) {
+	t.Parallel()
+
+	hub := newTestHub()
+	backend := hub.join()
+	if err := backend.JoinDiscovery(context.Background(), bus.DiscoveryInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	bd := NewBusDiscovery(backend, uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+
+	backend.fail.Store(true)
+	bd.announce(context.Background())
+	if addrs, err := bd.Resolve(context.Background()); err != nil {
+		t.Fatal(err)
+	} else if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty after failed announce", addrs)
+	}
+
+	backend.fail.Store(false)
+	bd.announce(context.Background())
+	peer := uuid.New()
+	wire, err := json.Marshal(busAnnouncement{NodeID: peer.String(), Addr: "10.1.2.3:7946", Generation: 1}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd.record(DiscoveryTopic, wire)
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 {
+		t.Fatalf("addrs = %v, want the healthy peer", addrs)
+	}
+}
+
+// TestBusDiscoveryConcurrentAccess hammers UpdateSelfAddr, announce,
+// record, and Resolve from parallel goroutines. It asserts no data race
+// (run with -race) and a coherent snapshot at the end.
+func TestBusDiscoveryConcurrentAccess(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			addr := netip.MustParseAddrPort("127.0.0.1:7946")
+			for j := range 25 {
+				bd.UpdateSelfAddr(addr)
+				bd.announce(context.Background())
+				wire, err := json.Marshal(busAnnouncement{NodeID: uuid.New().String(), Addr: "10.9.0.1:7946", Generation: uint64(j + 1)})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				bd.record(DiscoveryTopic, wire)
+				if _, err := bd.Resolve(context.Background()); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) == 0 {
+		t.Fatal("no peers recorded under concurrency")
 	}
 }

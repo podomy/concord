@@ -17,7 +17,7 @@ import (
 // takes replies, a server takes requests and publishes replies. The
 // payload is opaque to this package; callers carry the service header
 // plus GUID plus sequence exactly as on the DDS path (see
-// internal/types/envelope.go MarshalServiceMessage). The take contract
+// internal/dataplane/types/envelope.go MarshalServiceMessage). The take contract
 // in transport.go only serves the data leg, so TakeService serves the
 // request plus reply legs on this concrete type. Role selection mirrors
 // the DDS backend ServiceRole names.

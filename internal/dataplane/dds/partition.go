@@ -216,7 +216,7 @@ func PartitionsMatch(requested, offered []string) bool {
 // MatchPartitions computes the partition-aware match outcome.
 //
 // offered is the writer list and requested is the reader list, matching the
-// CheckCompatibility offered then requested order in internal/core
+// CheckCompatibility offered then requested order in internal/dataplane/core
 // matcher.go. Either list may be nil or empty for the default partition.
 // The result is pure: it validates nothing and treats every element as
 // opaque bytes, so callers validate at declare and parse time. Detail always

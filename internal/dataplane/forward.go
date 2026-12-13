@@ -11,7 +11,7 @@ import (
 
 // ForwardOnce takes one message from src and publishes it to dst.
 //
-// The ROS topic, type name, and payload carry over unchanged. Request legs
+// The topic, type name, and payload carry over unchanged. Request legs
 // stay requests and replies stay replies, so services bridge without a
 // second path. Context cancellation aborts either leg and reports ctx.Err.
 //
@@ -22,27 +22,27 @@ import (
 func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error) {
 	err := ctx.Err()
 	if err != nil {
-		return IncomingMessage{}, fmt.Errorf("transports: forward context: %w", err)
+		return IncomingMessage{}, fmt.Errorf("dataplane: forward context: %w", err)
 	}
 
 	if src == nil {
-		return IncomingMessage{}, errors.New("transports: forward source is nil") //nolint:wrapcheck // new error, nothing to wrap
+		return IncomingMessage{}, errors.New("dataplane: forward source is nil") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	if dst == nil {
-		return IncomingMessage{}, errors.New("transports: forward destination is nil") //nolint:wrapcheck // new error, nothing to wrap
+		return IncomingMessage{}, errors.New("dataplane: forward destination is nil") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	msg, err := src.TakeBytes(ctx)
 	if err != nil {
-		return IncomingMessage{}, fmt.Errorf("transports: forward take: %w", err)
+		return IncomingMessage{}, fmt.Errorf("dataplane: forward take: %w", err)
 	}
 
 	out := OutgoingMessage(msg)
 
 	err = dst.PublishBytes(ctx, out)
 	if err != nil {
-		return IncomingMessage{}, fmt.Errorf("transports: forward publish: %w", err)
+		return IncomingMessage{}, fmt.Errorf("dataplane: forward publish: %w", err)
 	}
 
 	return msg, nil
@@ -58,21 +58,21 @@ func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error)
 func ForwardLoop(ctx context.Context, src, dst Backend) error {
 	err := ctx.Err()
 	if err != nil {
-		return fmt.Errorf("transports: forward loop context: %w", err)
+		return fmt.Errorf("dataplane: forward loop context: %w", err)
 	}
 
 	if src == nil {
-		return errors.New("transports: forward loop source is nil") //nolint:wrapcheck // new error, nothing to wrap
+		return errors.New("dataplane: forward loop source is nil") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	if dst == nil {
-		return errors.New("transports: forward loop destination is nil") //nolint:wrapcheck // new error, nothing to wrap
+		return errors.New("dataplane: forward loop destination is nil") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	for {
 		err = ctx.Err()
 		if err != nil {
-			return fmt.Errorf("transports: forward loop context: %w", err)
+			return fmt.Errorf("dataplane: forward loop context: %w", err)
 		}
 
 		_, err = ForwardOnce(ctx, src, dst)

@@ -29,7 +29,7 @@ import (
 // bounds in frag.go with best effort fallback for incomplete samples.
 // Payloads are generic bytes with no IDL codegen: the type
 // name travels as an opaque string and the payload is never deserialized
-// here. There is no cgo and no import of internal/core.
+// here. There is no cgo and no import of internal/dataplane/core.
 //
 // Wire framing is one Publish to one DATA frame in v1. A DATA frame carries
 // a 16 byte writer GUID plus a uint64 sequence in little endian plus three

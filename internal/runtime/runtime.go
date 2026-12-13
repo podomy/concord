@@ -740,9 +740,9 @@ func runDiscoveryLoop(
 	peerService *peerdiscovery.MemberService,
 	anchors []node.AnchorEntry,
 	sampler *node.Sampler,
-	extra []peerdiscovery.Resolver,
+	discoverySources []peerdiscovery.Resolver,
 ) {
-	discoverAndJoin(ctx, logger, peerService, anchors, sampler, extra)
+	discoverAndJoin(ctx, logger, peerService, anchors, sampler, discoverySources)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -750,7 +750,7 @@ func runDiscoveryLoop(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			discoverAndJoin(ctx, logger, peerService, anchors, sampler, extra)
+			discoverAndJoin(ctx, logger, peerService, anchors, sampler, discoverySources)
 		}
 	}
 }
@@ -780,7 +780,7 @@ func discoverAndJoin(
 	peerService *peerdiscovery.MemberService,
 	anchors []node.AnchorEntry,
 	sampler *node.Sampler,
-	extra []peerdiscovery.Resolver,
+	discoverySources []peerdiscovery.Resolver,
 ) {
 	// Anchor edits take effect without a restart; a boot snapshot is
 	// never used past the first round's fallback.
@@ -808,7 +808,7 @@ func discoverAndJoin(
 
 	// Each source fails independently: mDNS fails off-LAN by design, and
 	// anchors must work exactly there, so neither failure stops the other.
-	var addrs []netip.AddrPort
+	var candidates []netip.AddrPort
 	mdnsResolver := peerdiscovery.MDNSResolver{
 		Timeout: 5 * time.Second,
 	}
@@ -821,7 +821,7 @@ func discoverAndJoin(
 			logs.Error(err),
 		)
 	} else {
-		addrs = append(addrs, mdnsAddrs...)
+		candidates = append(candidates, mdnsAddrs...)
 	}
 	anchorAddrs, err := peerdiscovery.AnchorResolver{Self: pos, Anchors: liveAnchors}.Resolve(ctx)
 	if err != nil {
@@ -831,42 +831,42 @@ func discoverAndJoin(
 		)
 		return
 	}
-	addrs = append(addrs, anchorAddrs...)
-	addrs = append(addrs, resolveExtraSources(ctx, logger, localAddress, extra)...)
-	addrs = dedupeAddrs(addrs)
-	if len(addrs) == 0 {
+	candidates = append(candidates, anchorAddrs...)
+	candidates = append(candidates, collectBusCandidates(ctx, logger, localAddress, discoverySources)...)
+	candidates = dedupeAddrs(candidates)
+	if len(candidates) == 0 {
 		logger.Debug("peer discovery: no candidates")
 		logMemberlist(logger, peerService)
 		return
 	}
 
-	addrs = filterJoinCandidates(
-		addrs,
+	candidates = filterJoinCandidates(
+		candidates,
 		localAddress,
 		members,
 	)
-	if len(addrs) == 0 {
+	if len(candidates) == 0 {
 		logger.Debug("peer discovery: no new candidates")
 		logMemberlist(logger, peerService)
 		return
 	}
 
-	strs := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		strs = append(strs, a.String())
+	candidateStrs := make([]string, 0, len(candidates))
+	for _, a := range candidates {
+		candidateStrs = append(candidateStrs, a.String())
 	}
 	// Candidates list at debug: unjoined addresses retry every round, so
 	// info here would repeat forever. The success line below stays info.
 	logger.Debug(
 		"peer discovery candidates",
-		logs.Strings("candidates", strs),
+		logs.Strings("candidates", candidateStrs),
 	)
-	n, err := peerService.Join(addrs)
+	n, err := peerService.Join(candidates)
 	if err != nil {
 		logger.Warn(
 			"peer join failed",
 			logs.Error(err),
-			logs.Strings("candidates", strs),
+			logs.Strings("candidates", candidateStrs),
 		)
 		logMemberlist(logger, peerService)
 		return
@@ -875,7 +875,7 @@ func discoverAndJoin(
 		logger.Info(
 			"peer join succeeded",
 			logs.Int("joined", n),
-			logs.Strings("candidates", strs),
+			logs.Strings("candidates", candidateStrs),
 		)
 	}
 	logMemberlist(logger, peerService)

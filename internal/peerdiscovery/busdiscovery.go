@@ -119,17 +119,7 @@ func NewBusDiscovery(backend bus.Backend, selfID uuid.UUID, selfAddr netip.AddrP
 // discovery over it. A backend failure degrades to no DDS candidates:
 // the caller logs and continues with the remaining sources.
 func OpenDDSBusDiscovery(ctx context.Context, logger *logs.Logger, selfID uuid.UUID, selfAddr netip.AddrPort, anchors []nodepackage.AnchorEntry) (*BusDiscovery, error) {
-	cfg := bus.DefaultDDSConfig()
-	cfg.Range = bus.DiscoveryRangeLocalhost
-	if host := busAnchorHost(anchors); host != "" {
-		cfg.PeerAddress = host
-	}
-	info := bus.DiscoveryInfo{
-		ParticipantName: "concord-discover-" + selfID.String(),
-		DomainID:        cfg.DomainID,
-		Range:           cfg.Range,
-	}
-	backend, err := bus.OpenDDS(ctx, cfg, info)
+	backend, err := OpenDDSBackend(ctx, "concord-discover-"+selfID.String(), anchors)
 	if err != nil {
 		return nil, fmt.Errorf("open dds discovery backend: %w", err)
 	}
@@ -143,41 +133,13 @@ func OpenDDSBusDiscovery(ctx context.Context, logger *logs.Logger, selfID uuid.U
 // off-process but keeps the wiring identical for tests. A backend
 // failure degrades to no MQTT candidates.
 func OpenMQTTBusDiscovery(ctx context.Context, logger *logs.Logger, selfID uuid.UUID, selfAddr netip.AddrPort, brokerURL string) (*BusDiscovery, error) {
-	cfg := bus.DefaultMQTTConfig()
-	cfg.BrokerURL = brokerURL
-	info := bus.DiscoveryInfo{
-		ParticipantName: "concord-discover-" + selfID.String(),
-		DomainID:        0,
-		Range:           bus.DiscoveryRangeLocalhost,
-	}
-	backend, err := bus.OpenMQTT(ctx, cfg, info)
+	backend, err := OpenMQTTBackend(ctx, "concord-discover-"+selfID.String(), brokerURL)
 	if err != nil {
 		return nil, fmt.Errorf("open mqtt discovery backend: %w", err)
 	}
 	bd := NewBusDiscovery(backend, selfID, selfAddr, logger)
 	bd.Go(ctx)
 	return bd, nil
-}
-
-// busAnchorHost returns the first valid non-loopback anchor IP for DDS
-// unicast, or empty when no anchors exist and the backend stays
-// loopback only. It mirrors the hint bus scoping so both planes meet
-// the same peers.
-func busAnchorHost(anchors []nodepackage.AnchorEntry) string {
-	for _, a := range anchors {
-		if !a.Addr.IsValid() {
-			continue
-		}
-		ip := a.Addr.Addr()
-		if !ip.IsValid() {
-			continue
-		}
-		if ip.IsLoopback() {
-			continue
-		}
-		return ip.String()
-	}
-	return ""
 }
 
 // Go starts the announce and collect loops. It returns immediately; the

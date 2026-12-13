@@ -61,7 +61,7 @@
 //     https://github.com/ros2/common_interfaces/tree/jazzy for the Jazzy
 //     distro. To sync, diff each Summary against the linked IDL, keep
 //     topological order and Header-first field order, then run
-//     go test ./internal/types/ -run TestCorpus -count=1.
+//     go test ./internal/dataplane/types -run TestCorpus -count=1.
 //
 // OPEN ITEM: no external ROS corpus entry exercises bounded strings,
 // the in-repo BoundedStringHolder covers the plumbing path only, so
