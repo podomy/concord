@@ -16,7 +16,7 @@ Concord runs workloads as host processes from staged binaries, with no container
 
 Tradeoff: to run your binaries, make sure each host has everything those binaries need. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
 
-Concord ships as a native binary only. No container images are published; deploy the binary directly on the host.
+**Concord ships as a native binary only. Deploy it directly on the host; do not run it in a container.** No container images are published.
 
 Full docs live in [docs/](/docs).
 
