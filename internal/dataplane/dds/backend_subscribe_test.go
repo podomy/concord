@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // TestBackendSubscribeWithQoSAnnouncesTranslatedOffer checks the per-profile path.

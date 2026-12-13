@@ -10,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Loaned zero-copy delivery within one process with truthful negotiation.

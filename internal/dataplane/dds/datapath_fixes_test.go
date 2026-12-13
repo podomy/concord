@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // TestTakeDecodedFeedsOwnership pins FeedOwnershipqos4Status on the take path per 2.2.3.
@@ -110,5 +110,5 @@ func TestWriterLivelinessEdgeTriggered(t *testing.T) {
 	if r.CheckWriterLiveliness(guid) {
 		t.Fatalf("second poll notified, want edge-triggered quiet")
 	}
-	_ = transports.IncomingMessage{}
+	_ = dataplane.IncomingMessage{}
 }

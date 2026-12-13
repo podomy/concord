@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // keyedFlatPayload builds the flat keyed sample: seq u32, label string, count i32.

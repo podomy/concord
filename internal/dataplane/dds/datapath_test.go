@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // recordingWriter records DATA frames for golden and ordering checks.
@@ -101,7 +101,7 @@ func mustNewPublisher(t *testing.T, guid WriterGUID, sink Writer) *Publisher {
 }
 
 // mustPublish publishes one message or fails the test.
-func mustPublish(t *testing.T, pub *Publisher, msg transports.OutgoingMessage) {
+func mustPublish(t *testing.T, pub *Publisher, msg dataplane.OutgoingMessage) {
 	t.Helper()
 
 	err := pub.Publish(msg)
@@ -111,7 +111,7 @@ func mustPublish(t *testing.T, pub *Publisher, msg transports.OutgoingMessage) {
 }
 
 // mustTake takes one frame or fails the test.
-func mustTake(t *testing.T, recv *DataReceiver, frame []byte) transports.IncomingMessage {
+func mustTake(t *testing.T, recv *DataReceiver, frame []byte) dataplane.IncomingMessage {
 	t.Helper()
 
 	msg, err := recv.Take(frame)
@@ -151,7 +151,7 @@ func TestDataPathPublishGolden(t *testing.T) {
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
 	payload := []byte{0xAA, 0xBB, 0xCC, 0xDD}
-	mustPublish(t, pub, transports.OutgoingMessage{
+	mustPublish(t, pub, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   payload,
@@ -216,7 +216,7 @@ func TestDataPathSequenceStartsAtOne(t *testing.T) {
 		t.Fatalf("next = %d, want 1", pub.NextSequence())
 	}
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}})
 
 	if pub.NextSequence() != 2 {
 		t.Fatalf("next after one publish = %d, want 2", pub.NextSequence())
@@ -232,7 +232,7 @@ func TestDataPathSequenceStartsAtOne(t *testing.T) {
 		t.Fatalf("first seq = %d, want 1", decodedFirst.seq)
 	}
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{5, 6, 7, 8}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{5, 6, 7, 8}})
 
 	if pub.NextSequence() != 3 {
 		t.Fatalf("next after two publishes = %d, want 3", pub.NextSequence())
@@ -256,9 +256,9 @@ func TestDataPathGapDropCounter(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 1, 1, 1}})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{2, 2, 2, 2}})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{3, 3, 3, 3}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 1, 1, 1}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{2, 2, 2, 2}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{3, 3, 3, 3}})
 
 	first := sink.frameAt(t, 0)
 	third := sink.frameAt(t, 2)
@@ -294,9 +294,9 @@ func TestDataPathLateRepairDelivers(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 1, 1, 1}})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{2, 2, 2, 2}})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{3, 3, 3, 3}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 1, 1, 1}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{2, 2, 2, 2}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{3, 3, 3, 3}})
 
 	first := sink.frameAt(t, 0)
 	second := sink.frameAt(t, 1)
@@ -349,7 +349,7 @@ func TestDataPathTruncatedDrop(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{9, 9, 9, 9}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{9, 9, 9, 9}})
 
 	full := sink.lastFrame(t)
 	recv := NewDataReceiver()
@@ -397,7 +397,7 @@ func TestDataPathDemangleRoundTrip(t *testing.T) {
 	for _, ros := range topics {
 		sink := &recordingWriter{}
 		pub := mustNewPublisher(t, testWriterGUID(), sink)
-		mustPublish(t, pub, transports.OutgoingMessage{TopicName: ros, TypeName: "std_msgs__msg__String", Payload: []byte{7, 7, 7, 7}})
+		mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: ros, TypeName: "std_msgs__msg__String", Payload: []byte{7, 7, 7, 7}})
 
 		frame := sink.lastFrame(t)
 		recv := NewDataReceiver()
@@ -410,7 +410,7 @@ func TestDataPathDemangleRoundTrip(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{7, 7, 7, 7}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{7, 7, 7, 7}})
 
 	frame := sink.lastFrame(t)
 	decoded, err := decodeFrame(frame)
@@ -441,7 +441,7 @@ func TestDataPathEmptyPayloadDummyRule(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String"})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String"})
 
 	frame := sink.lastFrame(t)
 	decoded, err := decodeFrame(frame)
@@ -473,7 +473,7 @@ func TestDataPathEmptyPayloadDummyRule(t *testing.T) {
 
 	singleSink := &recordingWriter{}
 	singlePub := mustNewPublisher(t, testWriterGUID(), singleSink)
-	mustPublish(t, singlePub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{0x00}})
+	mustPublish(t, singlePub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{0x00}})
 
 	singleFrame := singleSink.lastFrame(t)
 	singleDecoded, err := decodeFrame(singleFrame)
@@ -501,7 +501,7 @@ func TestDataPathCopyOnceOwnership(t *testing.T) {
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
 	payload := []byte{1, 2, 3, 4}
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: payload})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: payload})
 
 	payload[0] = 99
 
@@ -554,7 +554,7 @@ func TestDataPathRejectsBadInput(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
 
-	err = pub.Publish(transports.OutgoingMessage{TopicName: "///"})
+	err = pub.Publish(dataplane.OutgoingMessage{TopicName: "///"})
 	if err == nil {
 		t.Fatalf("bad topic publish succeeded, want error")
 	}
@@ -563,7 +563,7 @@ func TestDataPathRejectsBadInput(t *testing.T) {
 	failingSink := &recordingWriter{fail: injected}
 	failingPub := mustNewPublisher(t, testWriterGUID(), failingSink)
 
-	err = failingPub.Publish(transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}})
+	err = failingPub.Publish(dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}})
 	if !errors.Is(err, injected) {
 		t.Fatalf("write failure = %v, want injected", err)
 	}
@@ -588,7 +588,7 @@ func TestDataPathRejectsBadInput(t *testing.T) {
 	overflowPub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 	overflowPub.next = 0
 
-	err = overflowPub.Publish(transports.OutgoingMessage{TopicName: "/chatter"})
+	err = overflowPub.Publish(dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if !errors.Is(err, ErrInvalidFrame) {
 		t.Fatalf("overflow publish = %v, want ErrInvalidFrame", err)
 	}
@@ -721,7 +721,7 @@ func checkBridgeRoundTrip(t *testing.T, want []byte) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: want})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: want})
 
 	frame := sink.lastFrame(t)
 
@@ -808,7 +808,7 @@ func mustBridgeGoldenFrame(t *testing.T) []byte {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{9, 9, 9, 9}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{9, 9, 9, 9}})
 
 	return sink.lastFrame(t)
 }
@@ -867,7 +867,7 @@ func TestBridgeRejectsBadTopic(t *testing.T) {
 }
 
 // mustBridgeGoldenPair publishes one message on both paths and returns the frame.
-func mustBridgeGoldenPair(t *testing.T, ctx context.Context, msg transports.OutgoingMessage) ([]byte, []byte) {
+func mustBridgeGoldenPair(t *testing.T, ctx context.Context, msg dataplane.OutgoingMessage) ([]byte, []byte) {
 	t.Helper()
 
 	writerSink := &recordingWriter{}
@@ -905,7 +905,7 @@ func TestBridgeSinkSourceGoldens(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	msg := transports.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{0xAA, 0xBB, 0xCC, 0xDD}}
+	msg := dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{0xAA, 0xBB, 0xCC, 0xDD}}
 
 	frameGolden, bridgePayload := mustBridgeGoldenPair(t, ctx, msg)
 
@@ -945,14 +945,14 @@ func TestBridgeGapMatches(t *testing.T) {
 	pub := mustNewPublisher(t, testWriterGUID(), writerSink)
 
 	for _, p := range payloads {
-		mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: p})
+		mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: p})
 	}
 
 	bridgeSink := &recordingFrameSink{}
 	bridgePub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 
 	for _, p := range payloads {
-		err := bridgePub.PublishTo(ctx, bridgeSink, transports.OutgoingMessage{TopicName: "/chatter", Payload: p})
+		err := bridgePub.PublishTo(ctx, bridgeSink, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: p})
 		if err != nil {
 			t.Fatalf("publish to gap: %v", err)
 		}
@@ -996,7 +996,7 @@ func TestBridgeGuidMismatchDrops(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	msg := transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{0xAA, 0xBB, 0xCC, 0xDD}}
+	msg := dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{0xAA, 0xBB, 0xCC, 0xDD}}
 
 	_, bridgePayload := mustBridgeGoldenPair(t, ctx, msg)
 
@@ -1024,7 +1024,7 @@ func TestBridgeNilSinkSource(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	msg := transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}}
+	msg := dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}}
 
 	pub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 
@@ -1043,7 +1043,7 @@ func TestBridgeNilSinkSource(t *testing.T) {
 func TestBridgeContextCancel(t *testing.T) {
 	t.Parallel()
 
-	msg := transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}}
+	msg := dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}}
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -1074,7 +1074,7 @@ func TestBridgeMarshalOwnership(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2, 3, 4}})
 
 	frame := sink.lastFrame(t)
 
@@ -1120,7 +1120,7 @@ func TestBridgePublishToOwnership(t *testing.T) {
 	bridgePub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 	payload := []byte{5, 6, 7, 8}
 
-	err := bridgePub.PublishTo(ctx, bridgeSink, transports.OutgoingMessage{TopicName: "/chatter", Payload: payload})
+	err := bridgePub.PublishTo(ctx, bridgeSink, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: payload})
 	if err != nil {
 		t.Fatalf("publish to: %v", err)
 	}
@@ -1152,7 +1152,7 @@ func TestBridgeTakeFromOwnership(t *testing.T) {
 	sink := &recordingFrameSink{}
 	pub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 
-	err := pub.PublishTo(ctx, sink, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{5, 6, 7, 8}})
+	err := pub.PublishTo(ctx, sink, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{5, 6, 7, 8}})
 	if err != nil {
 		t.Fatalf("publish to: %v", err)
 	}
@@ -1195,7 +1195,7 @@ func TestPublishToOverflowAndCaps(t *testing.T) {
 	overflowPub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 	overflowPub.next = 0
 
-	err := overflowPub.PublishTo(ctx, &recordingFrameSink{}, transports.OutgoingMessage{TopicName: "/chatter"})
+	err := overflowPub.PublishTo(ctx, &recordingFrameSink{}, dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if !errors.Is(err, ErrInvalidFrame) {
 		t.Fatalf("overflow publish to = %v, want ErrInvalidFrame", err)
 	}
@@ -1203,7 +1203,7 @@ func TestPublishToOverflowAndCaps(t *testing.T) {
 	big := make([]byte, maxPayloadLen+1)
 	bigPub := mustNewPublisher(t, testWriterGUID(), &recordingWriter{})
 
-	err = bigPub.PublishTo(ctx, &recordingFrameSink{}, transports.OutgoingMessage{TopicName: "/chatter", Payload: big})
+	err = bigPub.PublishTo(ctx, &recordingFrameSink{}, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: big})
 	if !errors.Is(err, ErrInvalidFrame) {
 		t.Fatalf("oversize publish to = %v, want ErrInvalidFrame", err)
 	}
@@ -1218,7 +1218,7 @@ func TestPublishToOverflowAndCaps(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 
-	err = nilPub.PublishTo(canceled, &recordingFrameSink{}, transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1}})
+	err = nilPub.PublishTo(canceled, &recordingFrameSink{}, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1}})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled publish to = %v, want context.Canceled", err)
 	}
@@ -1242,7 +1242,7 @@ func TestPublishConcurrentOrdering(t *testing.T) {
 	for i := range writers {
 		wg.Go(func() {
 			payload := []byte{byte(i + 1), 0x00, 0x01, 0x02} //nolint:gosec // G115: writers is 16, conversion safe
-			err := pub.Publish(transports.OutgoingMessage{TopicName: "/chatter", Payload: payload})
+			err := pub.Publish(dataplane.OutgoingMessage{TopicName: "/chatter", Payload: payload})
 			if err != nil {
 				t.Errorf("concurrent publish %d: %v", i, err)
 			}
@@ -1299,7 +1299,7 @@ func TestPublishToConcurrentOrdering(t *testing.T) {
 	for i := range writers {
 		wg.Go(func() {
 			payload := []byte{byte(i + 1), 0x10, 0x11, 0x12} //nolint:gosec // G115: writers is 16, conversion safe
-			err := pub.PublishTo(ctx, sink, transports.OutgoingMessage{TopicName: "/chatter", Payload: payload})
+			err := pub.PublishTo(ctx, sink, dataplane.OutgoingMessage{TopicName: "/chatter", Payload: payload})
 			if err != nil {
 				t.Errorf("concurrent publish to %d: %v", i, err)
 			}
@@ -1898,7 +1898,7 @@ func TestTakeNotesOfferedDeadlineMiss(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/offered", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "late")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/offered", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "late")})
 
 	recv.now = func() time.Time { return t0.Add(2 * time.Second) }
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrDeadlineMissed) {
@@ -2062,7 +2062,7 @@ func TestPartitionGateRejectsMismatch(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: rosTopic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "walled")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: rosTopic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "walled")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrPartitionMismatch) {
 		t.Fatalf("take disjoint = %v, want ErrPartitionMismatch", err)
 	}
@@ -2073,7 +2073,7 @@ func TestPartitionGateRejectsMismatch(t *testing.T) {
 	recvOK, guidOK, _ := newPartitionTakeReceiver(t, "/pgate_ros_992_fwd", []string{"A"}, []string{"A"})
 	sinkOK := &recordingWriter{}
 	pubOK := mustNewPublisher(t, guidOK, sinkOK)
-	mustPublish(t, pubOK, transports.OutgoingMessage{TopicName: "/pgate_ros_992_fwd", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "shared")})
+	mustPublish(t, pubOK, dataplane.OutgoingMessage{TopicName: "/pgate_ros_992_fwd", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "shared")})
 	if _, err := recvOK.Take(sinkOK.lastFrame(t)); err != nil {
 		t.Fatalf("take common partition: %v", err)
 	}
@@ -2090,7 +2090,7 @@ func TestPartitionRetentionRekeys(t *testing.T) {
 
 	firstSink := &recordingWriter{}
 	firstPub := mustNewPublisher(t, guid, firstSink)
-	mustPublish(t, firstPub, transports.OutgoingMessage{TopicName: rosTopic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, firstPub, dataplane.OutgoingMessage{TopicName: rosTopic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(firstSink.lastFrame(t)); err != nil {
 		t.Fatalf("take partition A: %v", err)
 	}
@@ -2106,7 +2106,7 @@ func TestPartitionRetentionRekeys(t *testing.T) {
 
 	rekeySink := &recordingWriter{}
 	rekeyPub := mustNewPublisher(t, guid, rekeySink)
-	mustPublish(t, rekeyPub, transports.OutgoingMessage{TopicName: rosTopic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, rekeyPub, dataplane.OutgoingMessage{TopicName: rosTopic, TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := recv.Take(rekeySink.lastFrame(t)); err != nil {
 		t.Fatalf("take partition B same seq: %v, want retention rekey", err)
 	}

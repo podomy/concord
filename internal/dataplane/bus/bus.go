@@ -14,7 +14,7 @@ import (
 	"errors"
 	"fmt"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds"
 	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
@@ -25,31 +25,31 @@ import (
 // PublishBytes, TakeBytes, and ReportLiveliness before JoinDiscovery
 // report ErrNotJoined. Close is idempotent. Implementations are safe
 // for concurrent use.
-type Backend = transports.Backend
+type Backend = dataplane.Backend
 
 // OutgoingMessage is one serialized message handed to a backend.
-type OutgoingMessage = transports.OutgoingMessage
+type OutgoingMessage = dataplane.OutgoingMessage
 
 // IncomingMessage is one serialized message taken from a backend.
-type IncomingMessage = transports.IncomingMessage
+type IncomingMessage = dataplane.IncomingMessage
 
 // DiscoveryInfo describes a local participant joining discovery.
-type DiscoveryInfo = transports.DiscoveryInfo
+type DiscoveryInfo = dataplane.DiscoveryInfo
 
 // LivelinessReport carries one aliveness assertion for a local endpoint.
-type LivelinessReport = transports.LivelinessReport
+type LivelinessReport = dataplane.LivelinessReport
 
 // DomainConfig carries the caller supplied domain id.
-type DomainConfig = transports.DomainConfig
+type DomainConfig = dataplane.DomainConfig
 
 // DiscoveryRange selects which network segment discovery may use.
-type DiscoveryRange = transports.DiscoveryRange
+type DiscoveryRange = dataplane.DiscoveryRange
 
 // Leg names the traffic leg a sample belongs to.
-type Leg = transports.Leg
+type Leg = dataplane.Leg
 
 // RouterConfig selects a backend per topic by longest prefix match.
-type RouterConfig = transports.RouterConfig
+type RouterConfig = dataplane.RouterConfig
 
 // DDSConfig configures one DDS backend.
 type DDSConfig = dds.PeerConfig
@@ -60,35 +60,35 @@ type MQTTConfig = mqtt.MqttConfig
 // Discovery ranges re-exported so callers need not import internal packages.
 const (
 	// DiscoveryRangeNotSet means no explicit range was configured.
-	DiscoveryRangeNotSet = transports.DiscoveryRangeNotSet
+	DiscoveryRangeNotSet = dataplane.DiscoveryRangeNotSet
 	// DiscoveryRangeOff disables discovery multicast and peer contact.
-	DiscoveryRangeOff = transports.DiscoveryRangeOff
+	DiscoveryRangeOff = dataplane.DiscoveryRangeOff
 	// DiscoveryRangeLocalhost restricts discovery to the local host.
-	DiscoveryRangeLocalhost = transports.DiscoveryRangeLocalhost
+	DiscoveryRangeLocalhost = dataplane.DiscoveryRangeLocalhost
 	// DiscoveryRangeSubnet restricts discovery to the local subnet.
-	DiscoveryRangeSubnet = transports.DiscoveryRangeSubnet
+	DiscoveryRangeSubnet = dataplane.DiscoveryRangeSubnet
 	// DiscoveryRangeSystemDefault defers to the middleware default range.
-	DiscoveryRangeSystemDefault = transports.DiscoveryRangeSystemDefault
+	DiscoveryRangeSystemDefault = dataplane.DiscoveryRangeSystemDefault
 )
 
 // Traffic legs re-exported for publish and take paths.
 const (
 	// LegData carries plain pubsub samples.
-	LegData = transports.LegData
+	LegData = dataplane.LegData
 	// LegRequest carries service plus action requests.
-	LegRequest = transports.LegRequest
+	LegRequest = dataplane.LegRequest
 	// LegReply carries service plus action replies.
-	LegReply = transports.LegReply
+	LegReply = dataplane.LegReply
 )
 
 // Sentinel errors re-exported for errors.Is checks.
 var (
 	// ErrBackendClosed reports use after Close.
-	ErrBackendClosed = transports.ErrBackendClosed
+	ErrBackendClosed = dataplane.ErrBackendClosed
 	// ErrNotJoined reports Publish, Take, or Report before JoinDiscovery.
-	ErrNotJoined = transports.ErrNotJoined
+	ErrNotJoined = dataplane.ErrNotJoined
 	// ErrStaleGeneration reports a reused or backward liveliness generation.
-	ErrStaleGeneration = transports.ErrStaleGeneration
+	ErrStaleGeneration = dataplane.ErrStaleGeneration
 )
 
 // DefaultDDSConfig returns a DDS config with localhost defaults.
@@ -133,7 +133,7 @@ func NewMQTT(cfg MQTTConfig) (Backend, error) {
 
 // NewRouter builds a topic prefix router over named backends.
 func NewRouter(backends map[string]Backend, cfg RouterConfig) (Backend, error) {
-	router, err := transports.NewRouter(backends, cfg)
+	router, err := dataplane.NewRouter(backends, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("bus: new router: %w", err)
 	}
@@ -185,7 +185,7 @@ func OpenMQTT(ctx context.Context, cfg MQTTConfig, info DiscoveryInfo) (Backend,
 
 // ResolveDomain resolves the caller domain id through CONCORD_DOMAIN_ID.
 func ResolveDomain(caller uint32) (uint32, error) {
-	id, err := transports.ResolveDomainID(caller)
+	id, err := dataplane.ResolveDomainID(caller)
 	if err != nil {
 		return 0, fmt.Errorf("bus: resolve domain: %w", err)
 	}
@@ -195,7 +195,7 @@ func ResolveDomain(caller uint32) (uint32, error) {
 
 // ParseDiscoveryRange parses a discovery range name.
 func ParseDiscoveryRange(s string) (DiscoveryRange, error) {
-	r, err := transports.ParseDiscoveryRange(s)
+	r, err := dataplane.ParseDiscoveryRange(s)
 	if err != nil {
 		return DiscoveryRangeNotSet, fmt.Errorf("bus: parse discovery range: %w", err)
 	}

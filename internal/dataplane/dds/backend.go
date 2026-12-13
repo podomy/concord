@@ -19,8 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
 	"github.com/podomy/concord/internal/dataplane/dds/security/access"
@@ -438,7 +438,7 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 		return nil, errors.New("dds: clock is nil") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
-	domainCfg := transports.DomainConfig{DomainID: cfg.DomainID}
+	domainCfg := dataplane.DomainConfig{DomainID: cfg.DomainID}
 
 	_, err := domainCfg.Resolve()
 	if err != nil {
@@ -541,7 +541,7 @@ func (b *Backend) demuxErrorCount() uint64 {
 // its Locked suffix marks that contract.
 func (b *Backend) checkJoinLocked() error {
 	if b.closed {
-		return fmt.Errorf("dds: join discovery after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("dds: join discovery after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	return nil
@@ -957,7 +957,7 @@ func (b *Backend) closePeerBestEffort(peer UDPPeer, reason string) {
 // keeps its values. Close cancels the loops and shuts sockets.
 // PublishBytes sends to discovered unicast locators and TakeBytes receives
 // over the demultiplexer.
-func (b *Backend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryInfo) error {
+func (b *Backend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("dds: join discovery: %w", err)
@@ -1010,7 +1010,7 @@ func (b *Backend) completeJoin(ctx context.Context, peer UDPPeer) error {
 		b.mu.Unlock()
 		b.closePeerBestEffort(peer, "close")
 
-		return fmt.Errorf("dds: join discovery after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("dds: join discovery after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if b.joined {
@@ -2023,7 +2023,7 @@ func (s *frameSource) ReadFrame(ctx context.Context) (WriterGUID, uint64, []byte
 		err := ctx.Err()
 		return empty, 0, nil, fmt.Errorf("dds: frame source context: %w", err)
 	case <-done:
-		return empty, 0, nil, fmt.Errorf("dds: frame source stopped: %w", transports.ErrBackendClosed)
+		return empty, 0, nil, fmt.Errorf("dds: frame source stopped: %w", dataplane.ErrBackendClosed)
 	case item := <-ch:
 		return item.guid, item.seq, item.payload, nil
 	}
@@ -2523,7 +2523,7 @@ func (b *Backend) sendData(
 	if last != nil {
 		closed := b.isClosed()
 		if errors.Is(last, rtps.ErrClosed) || closed {
-			return fmt.Errorf("dds: send data after close: %w", transports.ErrBackendClosed)
+			return fmt.Errorf("dds: send data after close: %w", dataplane.ErrBackendClosed)
 		}
 
 		return fmt.Errorf("dds: send data: %w", last)
@@ -2685,7 +2685,7 @@ func (b *Backend) sendFragTerminalHeartbeat(ctx context.Context, uni *rtps.Unica
 	if last != nil {
 		closed := b.isClosed()
 		if errors.Is(last, rtps.ErrClosed) || closed {
-			return fmt.Errorf("dds: send frag heartbeat after close: %w", transports.ErrBackendClosed)
+			return fmt.Errorf("dds: send frag heartbeat after close: %w", dataplane.ErrBackendClosed)
 		}
 		return fmt.Errorf("dds: send frag heartbeat: %w", last)
 	}
@@ -2929,7 +2929,7 @@ func reportFragSend(ctx context.Context, b *Backend, uni *rtps.UnicastConn, port
 	if last != nil {
 		closed := b.isClosed()
 		if errors.Is(last, rtps.ErrClosed) || closed {
-			return fmt.Errorf("dds: send frag after close: %w", transports.ErrBackendClosed)
+			return fmt.Errorf("dds: send frag after close: %w", dataplane.ErrBackendClosed)
 		}
 		return fmt.Errorf("dds: send frag: %w", last)
 	}
@@ -3064,7 +3064,7 @@ func (b *Backend) sendPlainFragHeartbeat(ctx context.Context, uni *rtps.UnicastC
 	if last != nil {
 		closed := b.isClosed()
 		if errors.Is(last, rtps.ErrClosed) || closed {
-			return fmt.Errorf("dds: send frag heartbeat after close: %w", transports.ErrBackendClosed)
+			return fmt.Errorf("dds: send frag heartbeat after close: %w", dataplane.ErrBackendClosed)
 		}
 		return fmt.Errorf("dds: send frag heartbeat: %w", last)
 	}
@@ -4880,7 +4880,7 @@ func (b *Backend) enqueueDataWithDecoded(
 }
 
 // ReportLiveliness reports local endpoint liveliness on the SEDP path.
-func (b *Backend) ReportLiveliness(ctx context.Context, report transports.LivelinessReport) error {
+func (b *Backend) ReportLiveliness(ctx context.Context, report dataplane.LivelinessReport) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("dds: report liveliness: %w", err)
@@ -4890,11 +4890,11 @@ func (b *Backend) ReportLiveliness(ctx context.Context, report transports.Liveli
 	defer b.mu.Unlock()
 
 	if b.closed {
-		return fmt.Errorf("dds: report liveliness after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("dds: report liveliness after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !b.joined {
-		return fmt.Errorf("dds: report liveliness before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("dds: report liveliness before join: %w", dataplane.ErrNotJoined)
 	}
 
 	if b.lastGen == nil {
@@ -4939,7 +4939,7 @@ func (b *Backend) ReportLiveliness(ctx context.Context, report transports.Liveli
 		"dds: stale generation %d for %q: %w",
 		report.Generation,
 		report.ParticipantName,
-		transports.ErrStaleGeneration,
+		dataplane.ErrStaleGeneration,
 	)
 }
 
@@ -5121,7 +5121,7 @@ func sedpTypeHashForIDL(idlName, given string) string {
 // The caller hash in OutgoingMessage wins when present; the static table
 // covers callers that pass empty. A final empty hash keeps legacy behavior
 // for truly unknown types and counts a loud miss metric.
-func (b *Backend) declarePublishWriter(sedpIdx *SEDPIndex, msg transports.OutgoingMessage) (SEDPEndpoint, error) {
+func (b *Backend) declarePublishWriter(sedpIdx *SEDPIndex, msg dataplane.OutgoingMessage) (SEDPEndpoint, error) {
 	if msg.TypeName == "" {
 		return SEDPEndpoint{}, nil
 	}
@@ -5637,11 +5637,11 @@ func (b *Backend) subscribeReader(ctx context.Context, topic, typeName, typeHash
 	b.mu.RUnlock()
 
 	if closed {
-		return fmt.Errorf("dds: subscribe after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("dds: subscribe after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return fmt.Errorf("dds: subscribe before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("dds: subscribe before join: %w", dataplane.ErrNotJoined)
 	}
 
 	if sedpIdx == nil {
@@ -5723,7 +5723,7 @@ func routeError(topic string, domain uint32, err error) error {
 // sequence.
 func (b *Backend) publishPlainWithPorts(
 	ctx context.Context,
-	msg transports.OutgoingMessage,
+	msg dataplane.OutgoingMessage,
 	snap publishSnapshot,
 	writer WriterGUID,
 	ports []int,
@@ -5788,7 +5788,7 @@ func (b *Backend) publishPlainWithPorts(
 // for the pre-send check.
 func (b *Backend) publishPlain(
 	ctx context.Context,
-	msg transports.OutgoingMessage,
+	msg dataplane.OutgoingMessage,
 	snap publishSnapshot,
 	writer WriterGUID,
 ) error {
@@ -5816,11 +5816,11 @@ func (b *Backend) loadPublishSnapshot(ctx context.Context) (publishSnapshot, err
 	b.mu.RUnlock()
 
 	if closed {
-		return publishSnapshot{}, fmt.Errorf("dds: publish after close: %w", transports.ErrBackendClosed)
+		return publishSnapshot{}, fmt.Errorf("dds: publish after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return publishSnapshot{}, fmt.Errorf("dds: publish before join: %w", transports.ErrNotJoined)
+		return publishSnapshot{}, fmt.Errorf("dds: publish before join: %w", dataplane.ErrNotJoined)
 	}
 
 	snap := b.snapshotPublish()
@@ -6238,7 +6238,7 @@ func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []by
 // retry with backoff.
 func (b *Backend) dispatchPublish(
 	ctx context.Context,
-	msg transports.OutgoingMessage,
+	msg dataplane.OutgoingMessage,
 	snap publishSnapshot,
 ) error {
 	b.propagateSecureGate()
@@ -6297,7 +6297,7 @@ func probeDispatchEgress(b *Backend, topic string, domain uint32, writer WriterG
 // Failures roll back both sequences so a retry reuses the same
 // sequences. Tolerance mode (nil suite) never reaches here because
 // dispatchPublish only calls it when authorizeEgress denies.
-func (b *Backend) sealSecureEgressForPublish(msg transports.OutgoingMessage, snap publishSnapshot, writer WriterGUID, origin [16]byte) ([]byte, uint64, uint64, []byte, error) {
+func (b *Backend) sealSecureEgressForPublish(msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID, origin [16]byte) ([]byte, uint64, uint64, []byte, error) {
 	if snap.publisher == nil {
 		return nil, 0, 0, nil, fmt.Errorf("dds: secure egress without publisher: %w", ErrDataPathNotWired)
 	}
@@ -6359,7 +6359,7 @@ func (b *Backend) sealSecureEgressForPublish(msg transports.OutgoingMessage, sna
 // appends a heartbeat, encodes one RTPS message, and unicasts to
 // each route. History stores the plain payload so repairs reseal
 // fresh. Failures roll back both publisher and RTPS sequences.
-func (b *Backend) sendSecureTriple(ctx context.Context, msg transports.OutgoingMessage, snap publishSnapshot, writer WriterGUID, ports []int, sealedTriple []byte, pubSeq, rtpsSeq uint64, plainPayload []byte) error {
+func (b *Backend) sendSecureTriple(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID, ports []int, sealedTriple []byte, pubSeq, rtpsSeq uint64, plainPayload []byte) error {
 	uni, local, history, err := b.secureSendTransport(snap, writer, pubSeq, rtpsSeq, ports, msg.TopicName, snap.domain)
 	if err != nil {
 		return err
@@ -6489,7 +6489,7 @@ func framedBytesToRaw(framed []byte) (rtps.RawSubmessage, error) {
 // peers. When no remote readers for the topic exist it still sends on
 // route-exists so pre-discovery flow (live pairs that take without an
 // explicit subscribe) stays byte-identical.
-func (b *Backend) dispatchFramedPublish(ctx context.Context, msg transports.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, writer WriterGUID, ports []int) error {
+func (b *Backend) dispatchFramedPublish(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, writer WriterGUID, ports []int) error {
 	probeDispatchEgress(b, msg.TopicName, snap.domain, writer)
 	if ep.ID != (SEDPGUID{}) && b.hasIncompatibleRemoteReaders(ep) {
 		b.publishMu.Unlock()
@@ -6524,7 +6524,7 @@ func (b *Backend) dispatchFramedPublish(ctx context.Context, msg transports.Outg
 // routes, resolves the DATA writer, announces once, and aligns the
 // publisher. It returns the endpoint, writer, ports, and whether the sample
 // needs plain interop waits.
-func (b *Backend) preparePublishLocked(ctx context.Context, msg transports.OutgoingMessage, snap publishSnapshot) (SEDPEndpoint, WriterGUID, []int, bool, error) {
+func (b *Backend) preparePublishLocked(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot) (SEDPEndpoint, WriterGUID, []int, bool, error) {
 	ep, err := b.declarePublishWriter(snap.sedp, msg)
 	if err != nil {
 		return SEDPEndpoint{}, WriterGUID{}, nil, false, err
@@ -6563,7 +6563,7 @@ func (b *Backend) preparePublishLocked(ctx context.Context, msg transports.Outgo
 // the pause. If no matching reader is observed it fails loudly with
 // ErrNoRoute instead of blind-sending a sample the peer would drop, so the
 // CLI retry loop covers cold discovery.
-func (b *Backend) publishPlainAfterWait(ctx context.Context, msg transports.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, writer WriterGUID) error {
+func (b *Backend) publishPlainAfterWait(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, writer WriterGUID) error {
 	b.waitForMatchingReader(ctx, ep)
 
 	if err := ctx.Err(); err != nil {
@@ -6613,7 +6613,7 @@ func (b *Backend) writerForPublish(snap publishSnapshot, ep SEDPEndpoint) Writer
 }
 
 // PublishBytes publishes one serialized message through the data path.
-func (b *Backend) PublishBytes(ctx context.Context, msg transports.OutgoingMessage) error {
+func (b *Backend) PublishBytes(ctx context.Context, msg dataplane.OutgoingMessage) error {
 	snap, err := b.loadPublishSnapshot(ctx)
 	if err != nil {
 		return err
@@ -6628,10 +6628,10 @@ func (b *Backend) PublishBytes(ctx context.Context, msg transports.OutgoingMessa
 }
 
 // TakeBytes receives one serialized message through the data path.
-func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, error) {
+func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, error) {
 	err := ctx.Err()
 	if err != nil {
-		return transports.IncomingMessage{}, fmt.Errorf("dds: take: %w", err)
+		return dataplane.IncomingMessage{}, fmt.Errorf("dds: take: %w", err)
 	}
 
 	b.mu.RLock()
@@ -6644,15 +6644,15 @@ func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, er
 	b.mu.RUnlock()
 
 	if closed {
-		return transports.IncomingMessage{}, fmt.Errorf("dds: take after close: %w", transports.ErrBackendClosed)
+		return dataplane.IncomingMessage{}, fmt.Errorf("dds: take after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return transports.IncomingMessage{}, fmt.Errorf("dds: take before join: %w", transports.ErrNotJoined)
+		return dataplane.IncomingMessage{}, fmt.Errorf("dds: take before join: %w", dataplane.ErrNotJoined)
 	}
 
 	if !live || receiver == nil {
-		return transports.IncomingMessage{}, fmt.Errorf("dds: take data path not wired yet: %w", ErrDataPathNotWired)
+		return dataplane.IncomingMessage{}, fmt.Errorf("dds: take data path not wired yet: %w", ErrDataPathNotWired)
 	}
 
 	source := &frameSource{backend: b}
@@ -6669,17 +6669,17 @@ func (b *Backend) TakeBytes(ctx context.Context) (transports.IncomingMessage, er
 func (b *Backend) mapTakeError(
 	ctx context.Context,
 	err error,
-) (transports.IncomingMessage, error) {
+) (dataplane.IncomingMessage, error) {
 	cerr := ctx.Err()
 	if cerr != nil {
-		return transports.IncomingMessage{}, fmt.Errorf("dds: take: %w", cerr)
+		return dataplane.IncomingMessage{}, fmt.Errorf("dds: take: %w", cerr)
 	}
 
 	if b.isClosed() {
-		return transports.IncomingMessage{}, fmt.Errorf("dds: take after close: %w", transports.ErrBackendClosed)
+		return dataplane.IncomingMessage{}, fmt.Errorf("dds: take after close: %w", dataplane.ErrBackendClosed)
 	}
 
-	return transports.IncomingMessage{}, fmt.Errorf("dds: take: %w", err)
+	return dataplane.IncomingMessage{}, fmt.Errorf("dds: take: %w", err)
 }
 
 // sendGoodbyeBestEffort sends one SPDP dispose before teardown.
@@ -7051,7 +7051,7 @@ func (b *Backend) evictBackendCaches(local *LocalParticipant) {
 }
 
 // Compile time check that Backend exposes the Backend contract.
-var _ transports.Backend = (*Backend)(nil)
+var _ dataplane.Backend = (*Backend)(nil)
 
 // Compile time checks for live adapters.
 var (

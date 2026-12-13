@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Service legs for the MQTT backend.
@@ -112,7 +112,7 @@ func (b *Backend) PublishService(ctx context.Context, service, typeName string, 
 	err = b.conn.Publish(ctx, mqttTopic, snap.qos, snap.retained, envelope, Properties{TypeHash: typeHash})
 	if err != nil {
 		if isClosedErr(err) {
-			return fmt.Errorf("mqtt: publish service after close: %w", transports.ErrBackendClosed)
+			return fmt.Errorf("mqtt: publish service after close: %w", dataplane.ErrBackendClosed)
 		}
 
 		return fmt.Errorf("mqtt: publish service: %w", err)
@@ -123,7 +123,7 @@ func (b *Backend) PublishService(ctx context.Context, service, typeName string, 
 
 // isClosedErr reports whether err wraps the closed sentinel.
 func isClosedErr(err error) bool {
-	return errors.Is(err, transports.ErrBackendClosed)
+	return errors.Is(err, dataplane.ErrBackendClosed)
 }
 
 // TakeService takes one service sample for one role.
@@ -171,7 +171,7 @@ func (b *Backend) TakeService(ctx context.Context, role ServiceRole) (ServiceMes
 				typeHash: msg.TypeHash,
 			}}, b.svcPending...)
 
-			return empty, fmt.Errorf("mqtt: take service after close: %w", transports.ErrBackendClosed)
+			return empty, fmt.Errorf("mqtt: take service after close: %w", dataplane.ErrBackendClosed)
 		}
 
 		return msg, nil
@@ -207,7 +207,7 @@ func (b *Backend) TakeService(ctx context.Context, role ServiceRole) (ServiceMes
 // buffered sample and counting one drop when the bound is reached.
 // The caller holds takeMu; the drop counter takes mu, matching the
 // takeMu-then-mu order used everywhere takes touch shared state.
-func (b *Backend) stageLegSample(sample transports.IncomingMessage) {
+func (b *Backend) stageLegSample(sample dataplane.IncomingMessage) {
 	if len(b.dataPending) >= maxLegPending {
 		copy(b.dataPending, b.dataPending[1:])
 		b.dataPending[len(b.dataPending)-1] = sample
@@ -253,7 +253,7 @@ func (b *Backend) takeServiceWire(ctx context.Context, prefix string, domain uin
 
 		return empty, "", fmt.Errorf("mqtt: take service context: %w", err)
 	case <-b.done:
-		return empty, "", fmt.Errorf("mqtt: take service after close: %w", transports.ErrBackendClosed)
+		return empty, "", fmt.Errorf("mqtt: take service after close: %w", dataplane.ErrBackendClosed)
 	case wire = <-b.inbox:
 	}
 

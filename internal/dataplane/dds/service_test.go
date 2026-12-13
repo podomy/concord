@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // serviceTestPrefix returns a fixed prefix for deterministic IDs.
@@ -504,7 +504,7 @@ func runConcurrentPublishes(t *testing.T, first *Backend, servicePayload []byte,
 	}
 	for range topicCount {
 		wg.Go(func() {
-			err := first.PublishBytes(context.Background(), transports.OutgoingMessage{
+			err := first.PublishBytes(context.Background(), dataplane.OutgoingMessage{
 				TopicName: "/chatter",
 				TypeName:  "std_msgs__msg__String",
 				Payload:   []byte{0xFF, 0xFF, 0xFF, 0xFF},
@@ -595,7 +595,7 @@ func TestPublishServiceConcurrentNoRouteFailsLoudly(t *testing.T) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			publish(first.PublishBytes(ctx, transports.OutgoingMessage{
+			publish(first.PublishBytes(ctx, dataplane.OutgoingMessage{
 				TopicName: "/chatter",
 				TypeName:  "std_msgs__msg__String",
 				Payload:   []byte{0xFF},
@@ -608,7 +608,7 @@ func TestPublishServiceConcurrentNoRouteFailsLoudly(t *testing.T) {
 		if err == nil {
 			t.Fatalf("publish without route succeeded, want loud error")
 		}
-		if !errors.Is(err, ErrNoRoute) && !errors.Is(err, transports.ErrNotJoined) {
+		if !errors.Is(err, ErrNoRoute) && !errors.Is(err, dataplane.ErrNotJoined) {
 			t.Fatalf("publish without route = %v, want ErrNoRoute", err)
 		}
 	}

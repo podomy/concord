@@ -28,7 +28,7 @@ import (
 	"fmt"
 
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Keyed RTPS entity kinds.

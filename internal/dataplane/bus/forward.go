@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // ForwardOnce takes one message from src and publishes it to dst.
@@ -17,7 +17,7 @@ import (
 // second path. The returned message is the sample that was forwarded.
 // Context cancellation aborts either leg and reports ctx.Err.
 func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error) {
-	msg, err := transports.ForwardOnce(ctx, src, dst)
+	msg, err := dataplane.ForwardOnce(ctx, src, dst)
 	if err != nil {
 		return IncomingMessage{}, fmt.Errorf("bus: forward once: %w", err)
 	}
@@ -32,7 +32,7 @@ func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error)
 // loop and reports ctx.Err. Any other take or publish error ends the loop
 // with a wrapped error naming the failed leg.
 func ForwardLoop(ctx context.Context, src, dst Backend) error {
-	err := transports.ForwardLoop(ctx, src, dst)
+	err := dataplane.ForwardLoop(ctx, src, dst)
 	if err != nil {
 		return fmt.Errorf("bus: forward loop: %w", err)
 	}

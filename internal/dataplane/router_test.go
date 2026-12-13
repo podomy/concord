@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-package transports_test
+package dataplane_test
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // errRouterTakeEmpty marks a fake with no queued message.
@@ -20,8 +20,8 @@ var errRouterTakeEmpty = errors.New("router test: no message")
 // routerFakeBackend is a tracking Backend for router tests.
 type routerFakeBackend struct {
 	mu          sync.Mutex
-	published   []transports.OutgoingMessage
-	takeMsgs    []transports.IncomingMessage
+	published   []dataplane.OutgoingMessage
+	takeMsgs    []dataplane.IncomingMessage
 	takeErr     error
 	joinCalls   int
 	joinErr     error
@@ -39,7 +39,7 @@ type routerFakeBackend struct {
 }
 
 // PublishBytes records the message for later inspection.
-func (f *routerFakeBackend) PublishBytes(ctx context.Context, msg transports.OutgoingMessage) error {
+func (f *routerFakeBackend) PublishBytes(ctx context.Context, msg dataplane.OutgoingMessage) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("router test: context done: %w", err)
@@ -49,11 +49,11 @@ func (f *routerFakeBackend) PublishBytes(ctx context.Context, msg transports.Out
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.ErrBackendClosed
+		return dataplane.ErrBackendClosed
 	}
 
 	if !f.joined {
-		return transports.ErrNotJoined
+		return dataplane.ErrNotJoined
 	}
 
 	if f.publishErr != nil {
@@ -71,10 +71,10 @@ func (f *routerFakeBackend) PublishBytes(ctx context.Context, msg transports.Out
 }
 
 // TakeBytes returns the queued message or the canned error.
-func (f *routerFakeBackend) TakeBytes(ctx context.Context) (transports.IncomingMessage, error) {
+func (f *routerFakeBackend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, error) {
 	err := ctx.Err()
 	if err != nil {
-		return transports.IncomingMessage{}, fmt.Errorf("router test: context done: %w", err)
+		return dataplane.IncomingMessage{}, fmt.Errorf("router test: context done: %w", err)
 	}
 
 	if f.blockUntil != nil {
@@ -89,19 +89,19 @@ func (f *routerFakeBackend) TakeBytes(ctx context.Context) (transports.IncomingM
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.IncomingMessage{}, transports.ErrBackendClosed
+		return dataplane.IncomingMessage{}, dataplane.ErrBackendClosed
 	}
 
 	if !f.joined {
-		return transports.IncomingMessage{}, transports.ErrNotJoined
+		return dataplane.IncomingMessage{}, dataplane.ErrNotJoined
 	}
 
 	if f.takeErr != nil {
-		return transports.IncomingMessage{}, f.takeErr
+		return dataplane.IncomingMessage{}, f.takeErr
 	}
 
 	if len(f.takeMsgs) == 0 {
-		return transports.IncomingMessage{}, fmt.Errorf("router take: %w", errRouterTakeEmpty)
+		return dataplane.IncomingMessage{}, fmt.Errorf("router take: %w", errRouterTakeEmpty)
 	}
 
 	out := f.takeMsgs[0]
@@ -114,7 +114,7 @@ func (f *routerFakeBackend) TakeBytes(ctx context.Context) (transports.IncomingM
 
 // JoinDiscovery marks the fake joined and counts the call.
 // A failing join leaves the fake unjoined, mirroring real backends.
-func (f *routerFakeBackend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryInfo) error {
+func (f *routerFakeBackend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("router test: context done: %w", err)
@@ -124,7 +124,7 @@ func (f *routerFakeBackend) JoinDiscovery(ctx context.Context, _ transports.Disc
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.ErrBackendClosed
+		return dataplane.ErrBackendClosed
 	}
 
 	f.joinCalls++
@@ -139,7 +139,7 @@ func (f *routerFakeBackend) JoinDiscovery(ctx context.Context, _ transports.Disc
 }
 
 // ReportLiveliness counts the call without contacting a bus.
-func (f *routerFakeBackend) ReportLiveliness(ctx context.Context, _ transports.LivelinessReport) error {
+func (f *routerFakeBackend) ReportLiveliness(ctx context.Context, _ dataplane.LivelinessReport) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("router test: context done: %w", err)
@@ -149,11 +149,11 @@ func (f *routerFakeBackend) ReportLiveliness(ctx context.Context, _ transports.L
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.ErrBackendClosed
+		return dataplane.ErrBackendClosed
 	}
 
 	if !f.joined {
-		return transports.ErrNotJoined
+		return dataplane.ErrNotJoined
 	}
 
 	f.reportCalls++
@@ -185,15 +185,15 @@ func (f *routerFakeBackend) publishedCount() int {
 }
 
 // newJoinedRouter builds a two backend router that already joined.
-func newJoinedRouter(t *testing.T, backends map[string]transports.Backend, cfg transports.RouterConfig) *transports.Router {
+func newJoinedRouter(t *testing.T, backends map[string]dataplane.Backend, cfg dataplane.RouterConfig) *dataplane.Router {
 	t.Helper()
 
-	router, err := transports.NewRouter(backends, cfg)
+	router, err := dataplane.NewRouter(backends, cfg)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
 
-	err = router.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -202,21 +202,21 @@ func newJoinedRouter(t *testing.T, backends map[string]transports.Backend, cfg t
 }
 
 // newTwoBackendRouter builds a joined router over fresh dds plus mqtt fakes.
-func newTwoBackendRouter(t *testing.T, cfg transports.RouterConfig) (*routerFakeBackend, *routerFakeBackend, *transports.Router) {
+func newTwoBackendRouter(t *testing.T, cfg dataplane.RouterConfig) (*routerFakeBackend, *routerFakeBackend, *dataplane.Router) {
 	t.Helper()
 
 	dds := &routerFakeBackend{}
 	mqtt := &routerFakeBackend{}
-	backends := map[string]transports.Backend{"dds": dds, "mqtt": mqtt}
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
 
 	return dds, mqtt, newJoinedRouter(t, backends, cfg)
 }
 
 // publishOne publishes one topic through the router or fails the test.
-func publishOne(t *testing.T, router *transports.Router, topic, what string) {
+func publishOne(t *testing.T, router *dataplane.Router, topic, what string) {
 	t.Helper()
 
-	err := router.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: topic})
+	err := router.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: topic})
 	if err != nil {
 		t.Fatalf("publish %s: %v", what, err)
 	}
@@ -239,9 +239,9 @@ func assertPublishedCounts(t *testing.T, dds, mqtt *routerFakeBackend, wantDDS, 
 func TestRouterDefaultRouting(t *testing.T) {
 	t.Parallel()
 
-	dds, mqtt, router := newTwoBackendRouter(t, transports.RouterConfig{
+	dds, mqtt, router := newTwoBackendRouter(t, dataplane.RouterConfig{
 		Default: "dds",
-		Routes:  []transports.Route{{Prefix: "/mqtt", BackendName: "mqtt"}},
+		Routes:  []dataplane.Route{{Prefix: "/mqtt", BackendName: "mqtt"}},
 	})
 
 	publishOne(t, router, "/dds/topic", "default")
@@ -255,10 +255,10 @@ func TestRouterLongestPrefixWins(t *testing.T) {
 	dds := &routerFakeBackend{}
 	mqtt := &routerFakeBackend{}
 
-	backends := map[string]transports.Backend{"dds": dds, "mqtt": mqtt}
-	cfg := transports.RouterConfig{
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
+	cfg := dataplane.RouterConfig{
 		Default: "dds",
-		Routes: []transports.Route{
+		Routes: []dataplane.Route{
 			{Prefix: "/a", BackendName: "dds"},
 			{Prefix: "/a/b", BackendName: "mqtt"},
 		},
@@ -275,9 +275,9 @@ func TestRouterLongestPrefixWins(t *testing.T) {
 func TestRouterEmptyPrefixMatchesAll(t *testing.T) {
 	t.Parallel()
 
-	dds, mqtt, router := newTwoBackendRouter(t, transports.RouterConfig{
+	dds, mqtt, router := newTwoBackendRouter(t, dataplane.RouterConfig{
 		Default: "dds",
-		Routes:  []transports.Route{{Prefix: "", BackendName: "mqtt"}},
+		Routes:  []dataplane.Route{{Prefix: "", BackendName: "mqtt"}},
 	})
 
 	publishOne(t, router, "/anything", "empty")
@@ -289,22 +289,22 @@ func TestRouterUnknownBackendRejected(t *testing.T) {
 	t.Parallel()
 
 	dds := &routerFakeBackend{}
-	backends := map[string]transports.Backend{"dds": dds}
+	backends := map[string]dataplane.Backend{"dds": dds}
 
-	_, err := transports.NewRouter(backends, transports.RouterConfig{Default: "missing"})
+	_, err := dataplane.NewRouter(backends, dataplane.RouterConfig{Default: "missing"})
 	if err == nil {
 		t.Fatalf("unknown default succeeded, want error")
 	}
 
-	_, err = transports.NewRouter(backends, transports.RouterConfig{
+	_, err = dataplane.NewRouter(backends, dataplane.RouterConfig{
 		Default: "dds",
-		Routes:  []transports.Route{{Prefix: "/x", BackendName: "missing"}},
+		Routes:  []dataplane.Route{{Prefix: "/x", BackendName: "missing"}},
 	})
 	if err == nil {
 		t.Fatalf("unknown route backend succeeded, want error")
 	}
 
-	_, err = transports.NewRouter(backends, transports.RouterConfig{})
+	_, err = dataplane.NewRouter(backends, dataplane.RouterConfig{})
 	if err == nil {
 		t.Fatalf("empty default succeeded, want error")
 	}
@@ -317,15 +317,15 @@ func TestRouterJoinFansOut(t *testing.T) {
 	dds := &routerFakeBackend{}
 	mqtt := &routerFakeBackend{}
 
-	backends := map[string]transports.Backend{"dds": dds, "mqtt": mqtt}
-	cfg := transports.RouterConfig{Default: "dds"}
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
+	cfg := dataplane.RouterConfig{Default: "dds"}
 
-	router, err := transports.NewRouter(backends, cfg)
+	router, err := dataplane.NewRouter(backends, cfg)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
 
-	err = router.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -341,15 +341,15 @@ func TestRouterJoinFansOut(t *testing.T) {
 	failing := &routerFakeBackend{joinErr: errors.New("boom")}
 	ok := &routerFakeBackend{}
 
-	bad, err := transports.NewRouter(
-		map[string]transports.Backend{"bad": failing, "ok": ok},
-		transports.RouterConfig{Default: "ok", Routes: []transports.Route{{Prefix: "/b", BackendName: "bad"}}},
+	bad, err := dataplane.NewRouter(
+		map[string]dataplane.Backend{"bad": failing, "ok": ok},
+		dataplane.RouterConfig{Default: "ok", Routes: []dataplane.Route{{Prefix: "/b", BackendName: "bad"}}},
 	)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
 
-	err = bad.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = bad.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err == nil {
 		t.Fatalf("failing join succeeded, want error")
 	}
@@ -361,13 +361,13 @@ func TestRouterTakePollsInOrder(t *testing.T) {
 
 	first := &routerFakeBackend{takeErr: errRouterTakeEmpty}
 	second := &routerFakeBackend{
-		takeMsgs: []transports.IncomingMessage{{TopicName: "/b", Payload: []byte{1}}},
+		takeMsgs: []dataplane.IncomingMessage{{TopicName: "/b", Payload: []byte{1}}},
 	}
 
-	backends := map[string]transports.Backend{"dds": first, "mqtt": second}
-	cfg := transports.RouterConfig{
+	backends := map[string]dataplane.Backend{"dds": first, "mqtt": second}
+	cfg := dataplane.RouterConfig{
 		Default: "dds",
-		Routes:  []transports.Route{{Prefix: "/m", BackendName: "mqtt"}},
+		Routes:  []dataplane.Route{{Prefix: "/m", BackendName: "mqtt"}},
 	}
 
 	router := newJoinedRouter(t, backends, cfg)
@@ -389,12 +389,12 @@ func TestRouterReportFansOut(t *testing.T) {
 	dds := &routerFakeBackend{}
 	mqtt := &routerFakeBackend{}
 
-	backends := map[string]transports.Backend{"dds": dds, "mqtt": mqtt}
-	cfg := transports.RouterConfig{Default: "dds"}
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
+	cfg := dataplane.RouterConfig{Default: "dds"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
-	err := router.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "p", Alive: true})
+	err := router.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "p", Alive: true})
 	if err != nil {
 		t.Fatalf("report: %v", err)
 	}
@@ -415,8 +415,8 @@ func TestRouterCloseIdempotent(t *testing.T) {
 	dds := &routerFakeBackend{}
 	mqtt := &routerFakeBackend{}
 
-	backends := map[string]transports.Backend{"dds": dds, "mqtt": mqtt}
-	cfg := transports.RouterConfig{Default: "dds"}
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
+	cfg := dataplane.RouterConfig{Default: "dds"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
@@ -438,8 +438,8 @@ func TestRouterCloseIdempotent(t *testing.T) {
 		t.Fatalf("mqtt closes = %d, want 1", mqtt.closeCalls)
 	}
 
-	err = router.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/a"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = router.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/a"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("publish after close = %v, want ErrBackendClosed", err)
 	}
 }
@@ -451,15 +451,15 @@ func TestRouterContextCancel(t *testing.T) {
 	dds := &routerFakeBackend{}
 	mqtt := &routerFakeBackend{}
 
-	backends := map[string]transports.Backend{"dds": dds, "mqtt": mqtt}
-	cfg := transports.RouterConfig{Default: "dds"}
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
+	cfg := dataplane.RouterConfig{Default: "dds"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := router.PublishBytes(ctx, transports.OutgoingMessage{TopicName: "/a"})
+	err := router.PublishBytes(ctx, dataplane.OutgoingMessage{TopicName: "/a"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("publish canceled = %v, want context.Canceled", err)
 	}
@@ -469,12 +469,12 @@ func TestRouterContextCancel(t *testing.T) {
 		t.Fatalf("take canceled = %v, want context.Canceled", err)
 	}
 
-	err = router.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "p"})
+	err = router.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("join canceled = %v, want context.Canceled", err)
 	}
 
-	err = router.ReportLiveliness(ctx, transports.LivelinessReport{ParticipantName: "p"})
+	err = router.ReportLiveliness(ctx, dataplane.LivelinessReport{ParticipantName: "p"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("report canceled = %v, want context.Canceled", err)
 	}
@@ -515,11 +515,11 @@ func TestRouterTakeDoesNotWaitForQuietBackend(t *testing.T) {
 	})
 
 	quick := &routerFakeBackend{
-		takeMsgs: []transports.IncomingMessage{{TopicName: "/q", Payload: []byte{0x07}}},
+		takeMsgs: []dataplane.IncomingMessage{{TopicName: "/q", Payload: []byte{0x07}}},
 	}
 
-	backends := map[string]transports.Backend{"quiet": quiet, "quick": quick}
-	cfg := transports.RouterConfig{Default: "quiet"}
+	backends := map[string]dataplane.Backend{"quiet": quiet, "quick": quick}
+	cfg := dataplane.RouterConfig{Default: "quiet"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
@@ -542,19 +542,19 @@ func TestRouterAbortBuffersArrivedSamples(t *testing.T) {
 	t.Parallel()
 
 	slow := &routerFakeBackend{
-		takeMsgs:   []transports.IncomingMessage{{TopicName: "/s", Payload: []byte{0x09}}},
+		takeMsgs:   []dataplane.IncomingMessage{{TopicName: "/s", Payload: []byte{0x09}}},
 		blockUntil: make(chan struct{}),
 	}
 
-	backends := map[string]transports.Backend{"slow": slow}
-	cfg := transports.RouterConfig{Default: "slow"}
+	backends := map[string]dataplane.Backend{"slow": slow}
+	cfg := dataplane.RouterConfig{Default: "slow"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	type takeResult struct {
-		msg transports.IncomingMessage
+		msg dataplane.IncomingMessage
 		err error
 	}
 
@@ -604,15 +604,15 @@ func TestRouterAbortReportsContextError(t *testing.T) {
 		close(blocked.blockUntil)
 	})
 
-	backends := map[string]transports.Backend{"failing": failing, "blocked": blocked}
-	cfg := transports.RouterConfig{Default: "failing"}
+	backends := map[string]dataplane.Backend{"failing": failing, "blocked": blocked}
+	cfg := dataplane.RouterConfig{Default: "failing"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	type takeResult struct {
-		msg transports.IncomingMessage
+		msg dataplane.IncomingMessage
 		err error
 	}
 
@@ -644,8 +644,8 @@ func TestRouterAbortReportsContextError(t *testing.T) {
 func TestRouterJoinAfterCloseFails(t *testing.T) {
 	t.Parallel()
 
-	backends := map[string]transports.Backend{"a": &routerFakeBackend{}}
-	cfg := transports.RouterConfig{Default: "a"}
+	backends := map[string]dataplane.Backend{"a": &routerFakeBackend{}}
+	cfg := dataplane.RouterConfig{Default: "a"}
 
 	router := newJoinedRouter(t, backends, cfg)
 
@@ -653,13 +653,13 @@ func TestRouterJoinAfterCloseFails(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	err := router.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
-		t.Fatalf("join after close err = %v, want %v", err, transports.ErrBackendClosed)
+	err := router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
+		t.Fatalf("join after close err = %v, want %v", err, dataplane.ErrBackendClosed)
 	}
 
-	if _, err := router.TakeBytes(context.Background()); !errors.Is(err, transports.ErrBackendClosed) {
-		t.Fatalf("take after close err = %v, want %v", err, transports.ErrBackendClosed)
+	if _, err := router.TakeBytes(context.Background()); !errors.Is(err, dataplane.ErrBackendClosed) {
+		t.Fatalf("take after close err = %v, want %v", err, dataplane.ErrBackendClosed)
 	}
 }
 
@@ -672,21 +672,21 @@ func TestRouterPartialJoinStaysUnjoined(t *testing.T) {
 	ok := &routerFakeBackend{}
 	failing := &routerFakeBackend{joinErr: errors.New("boom")}
 
-	backends := map[string]transports.Backend{"ok": ok, "failing": failing}
-	cfg := transports.RouterConfig{Default: "ok"}
+	backends := map[string]dataplane.Backend{"ok": ok, "failing": failing}
+	cfg := dataplane.RouterConfig{Default: "ok"}
 
-	router, err := transports.NewRouter(backends, cfg)
+	router, err := dataplane.NewRouter(backends, cfg)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
 
-	err = router.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err == nil {
 		t.Fatalf("partial join succeeded, want error")
 	}
 
-	if _, err := router.TakeBytes(context.Background()); !errors.Is(err, transports.ErrNotJoined) {
-		t.Fatalf("take after failed join err = %v, want %v", err, transports.ErrNotJoined)
+	if _, err := router.TakeBytes(context.Background()); !errors.Is(err, dataplane.ErrNotJoined) {
+		t.Fatalf("take after failed join err = %v, want %v", err, dataplane.ErrNotJoined)
 	}
 }
 
@@ -694,16 +694,16 @@ func TestRouterPartialJoinStaysUnjoined(t *testing.T) {
 func TestRouterUnjoinedTakeFails(t *testing.T) {
 	t.Parallel()
 
-	backends := map[string]transports.Backend{"a": &routerFakeBackend{}}
-	cfg := transports.RouterConfig{Default: "a"}
+	backends := map[string]dataplane.Backend{"a": &routerFakeBackend{}}
+	cfg := dataplane.RouterConfig{Default: "a"}
 
-	router, err := transports.NewRouter(backends, cfg)
+	router, err := dataplane.NewRouter(backends, cfg)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
 
-	if _, err := router.TakeBytes(context.Background()); !errors.Is(err, transports.ErrNotJoined) {
-		t.Fatalf("take before join err = %v, want %v", err, transports.ErrNotJoined)
+	if _, err := router.TakeBytes(context.Background()); !errors.Is(err, dataplane.ErrNotJoined) {
+		t.Fatalf("take before join err = %v, want %v", err, dataplane.ErrNotJoined)
 	}
 }
 
@@ -713,9 +713,9 @@ func TestRouterUnjoinedTakeFails(t *testing.T) {
 func TestRouterZeroValueFails(t *testing.T) {
 	t.Parallel()
 
-	var router transports.Router
+	var router dataplane.Router
 
-	if err := router.JoinDiscovery(context.Background(), transports.DiscoveryInfo{}); err == nil {
+	if err := router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{}); err == nil {
 		t.Fatalf("zero router join succeeded, want error")
 	}
 
@@ -723,12 +723,12 @@ func TestRouterZeroValueFails(t *testing.T) {
 		t.Fatalf("zero router take succeeded, want error")
 	}
 
-	msg := transports.OutgoingMessage{TopicName: "/a", TypeName: "t", Payload: []byte{0x01}}
+	msg := dataplane.OutgoingMessage{TopicName: "/a", TypeName: "t", Payload: []byte{0x01}}
 	if err := router.PublishBytes(context.Background(), msg); err == nil {
 		t.Fatalf("zero router publish succeeded, want error")
 	}
 
-	if err := router.ReportLiveliness(context.Background(), transports.LivelinessReport{}); err == nil {
+	if err := router.ReportLiveliness(context.Background(), dataplane.LivelinessReport{}); err == nil {
 		t.Fatalf("zero router report succeeded, want error")
 	}
 

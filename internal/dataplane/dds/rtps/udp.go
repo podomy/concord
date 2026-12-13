@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Port mapping constants per DDSI-RTPS section 9.6.1 as used by CycloneDDS.
@@ -118,8 +118,8 @@ func UsertrafficUnicastPort(domain, participant uint32) (int, error) {
 
 // checkDomain rejects domains above the shared transports limit.
 func checkDomain(domain uint32) error {
-	if domain > transports.MaxDomainID {
-		return fmt.Errorf("rtps: domain %d above maximum %d", domain, transports.MaxDomainID)
+	if domain > dataplane.MaxDomainID {
+		return fmt.Errorf("rtps: domain %d above maximum %d", domain, dataplane.MaxDomainID)
 	}
 	return nil
 }
@@ -165,7 +165,7 @@ func unicastPort(domain, participant uint32, offset uint64) (int, error) {
 // MetaPort or UnicastPort binds an ephemeral port, which suits tests;
 // JoinStandard fills standard mapped ports for real domains.
 type Config struct {
-	// DomainID is the DDS domain to join, at most transports.MaxDomainID.
+	// DomainID is the DDS domain to join, at most dataplane.MaxDomainID.
 	DomainID uint32
 	// ParticipantID is the local participant index for unicast mapping.
 	ParticipantID uint32
@@ -177,8 +177,8 @@ type Config struct {
 
 // Validate checks the domain range and the explicit port range.
 func (c Config) Validate() error {
-	if c.DomainID > transports.MaxDomainID {
-		return fmt.Errorf("rtps: domain %d above maximum %d", c.DomainID, transports.MaxDomainID)
+	if c.DomainID > dataplane.MaxDomainID {
+		return fmt.Errorf("rtps: domain %d above maximum %d", c.DomainID, dataplane.MaxDomainID)
 	}
 	if c.MetaPort < 0 || c.MetaPort > MaxPort {
 		return fmt.Errorf("rtps: meta port %d out of range", c.MetaPort)

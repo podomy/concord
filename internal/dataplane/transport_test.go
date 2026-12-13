@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-package transports_test
+package dataplane_test
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // fakeBackend is a test Backend with canned responses.
@@ -24,7 +24,7 @@ import (
 // It is safe for concurrent use.
 type fakeBackend struct {
 	mu        sync.Mutex
-	incoming  transports.IncomingMessage
+	incoming  dataplane.IncomingMessage
 	stored    []byte
 	closed    bool
 	joined    bool
@@ -51,7 +51,7 @@ func (f *fakeBackend) alives() map[string]bool {
 }
 
 // PublishBytes records a publish call without sending anything.
-func (f *fakeBackend) PublishBytes(ctx context.Context, msg transports.OutgoingMessage) error {
+func (f *fakeBackend) PublishBytes(ctx context.Context, msg dataplane.OutgoingMessage) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("transports_test: context done: %w", err)
 	}
@@ -60,11 +60,11 @@ func (f *fakeBackend) PublishBytes(ctx context.Context, msg transports.OutgoingM
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.ErrBackendClosed
+		return dataplane.ErrBackendClosed
 	}
 
 	if !f.joined {
-		return transports.ErrNotJoined
+		return dataplane.ErrNotJoined
 	}
 
 	if msg.Payload == nil {
@@ -77,20 +77,20 @@ func (f *fakeBackend) PublishBytes(ctx context.Context, msg transports.OutgoingM
 }
 
 // TakeBytes returns a copy of the canned incoming message.
-func (f *fakeBackend) TakeBytes(ctx context.Context) (transports.IncomingMessage, error) {
+func (f *fakeBackend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, error) {
 	if err := ctx.Err(); err != nil {
-		return transports.IncomingMessage{}, fmt.Errorf("transports_test: context done: %w", err)
+		return dataplane.IncomingMessage{}, fmt.Errorf("transports_test: context done: %w", err)
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.IncomingMessage{}, transports.ErrBackendClosed
+		return dataplane.IncomingMessage{}, dataplane.ErrBackendClosed
 	}
 
 	if !f.joined {
-		return transports.IncomingMessage{}, transports.ErrNotJoined
+		return dataplane.IncomingMessage{}, dataplane.ErrNotJoined
 	}
 
 	out := f.incoming
@@ -104,7 +104,7 @@ func (f *fakeBackend) TakeBytes(ctx context.Context) (transports.IncomingMessage
 }
 
 // JoinDiscovery accepts discovery info without contacting a bus.
-func (f *fakeBackend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryInfo) error {
+func (f *fakeBackend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("transports_test: context done: %w", err)
 	}
@@ -113,7 +113,7 @@ func (f *fakeBackend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryI
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.ErrBackendClosed
+		return dataplane.ErrBackendClosed
 	}
 
 	f.joined = true
@@ -122,7 +122,7 @@ func (f *fakeBackend) JoinDiscovery(ctx context.Context, _ transports.DiscoveryI
 }
 
 // ReportLiveliness accepts a liveliness report without contacting a bus.
-func (f *fakeBackend) ReportLiveliness(ctx context.Context, report transports.LivelinessReport) error {
+func (f *fakeBackend) ReportLiveliness(ctx context.Context, report dataplane.LivelinessReport) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("transports_test: context done: %w", err)
 	}
@@ -131,11 +131,11 @@ func (f *fakeBackend) ReportLiveliness(ctx context.Context, report transports.Li
 	defer f.mu.Unlock()
 
 	if f.closed {
-		return transports.ErrBackendClosed
+		return dataplane.ErrBackendClosed
 	}
 
 	if !f.joined {
-		return transports.ErrNotJoined
+		return dataplane.ErrNotJoined
 	}
 
 	gens := f.gens()
@@ -160,7 +160,7 @@ func (f *fakeBackend) ReportLiveliness(ctx context.Context, report transports.Li
 		return nil
 	}
 
-	return transports.ErrStaleGeneration
+	return dataplane.ErrStaleGeneration
 }
 
 // Close marks the fake closed. It is idempotent and returns nil.
@@ -177,12 +177,12 @@ func (f *fakeBackend) Close() error {
 func clearEnv(t *testing.T) {
 	t.Helper()
 
-	old, had := os.LookupEnv(transports.DomainEnvVar)
+	old, had := os.LookupEnv(dataplane.DomainEnvVar)
 	if had {
-		t.Setenv(transports.DomainEnvVar, old)
+		t.Setenv(dataplane.DomainEnvVar, old)
 	}
 
-	err := os.Unsetenv(transports.DomainEnvVar)
+	err := os.Unsetenv(dataplane.DomainEnvVar)
 	if err != nil {
 		t.Fatalf("unset env: %v", err)
 	}
@@ -192,13 +192,13 @@ func clearEnv(t *testing.T) {
 func TestBackendInterface(t *testing.T) {
 	t.Parallel()
 
-	var _ transports.Backend = (*fakeBackend)(nil)
+	var _ dataplane.Backend = (*fakeBackend)(nil)
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter"},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter"},
 	}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p", DomainID: 0})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 0})
 	if err != nil {
 		t.Fatalf("join discovery: %v", err)
 	}
@@ -212,12 +212,12 @@ func TestBackendInterface(t *testing.T) {
 		t.Fatalf("topic = %q, want %q", got.TopicName, "/chatter")
 	}
 
-	err = fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
+	err = fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if err != nil {
 		t.Fatalf("publish bytes: %v", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "p", Alive: true})
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "p", Alive: true})
 	if err != nil {
 		t.Fatalf("report liveliness: %v", err)
 	}
@@ -246,10 +246,10 @@ func TestBackendPostCloseErrors(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter"},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter"},
 	}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -264,23 +264,23 @@ func TestBackendPostCloseErrors(t *testing.T) {
 		t.Fatalf("second close: %v", err)
 	}
 
-	err = fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("publish after close = %v, want ErrBackendClosed", err)
 	}
 
 	_, err = fake.TakeBytes(context.Background())
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("take after close = %v, want ErrBackendClosed", err)
 	}
 
-	err = fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("join after close = %v, want ErrBackendClosed", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "p", Alive: true})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "p", Alive: true})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("report after close = %v, want ErrBackendClosed", err)
 	}
 }
@@ -290,21 +290,21 @@ func TestBackendRequiresJoin(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter"},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter"},
 	}
 
-	err := fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
-	if !errors.Is(err, transports.ErrNotJoined) {
+	err := fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
+	if !errors.Is(err, dataplane.ErrNotJoined) {
 		t.Fatalf("publish before join = %v, want ErrNotJoined", err)
 	}
 
 	_, err = fake.TakeBytes(context.Background())
-	if !errors.Is(err, transports.ErrNotJoined) {
+	if !errors.Is(err, dataplane.ErrNotJoined) {
 		t.Fatalf("take before join = %v, want ErrNotJoined", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "p"})
-	if !errors.Is(err, transports.ErrNotJoined) {
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "p"})
+	if !errors.Is(err, dataplane.ErrNotJoined) {
 		t.Fatalf("report before join = %v, want ErrNotJoined", err)
 	}
 }
@@ -315,14 +315,14 @@ func TestBackendCopyOncePublish(t *testing.T) {
 
 	fake := &fakeBackend{}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
 	payload := []byte{0, 1, 2}
 
-	err = fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter", Payload: payload})
+	err = fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter", Payload: payload})
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -343,10 +343,10 @@ func TestBackendCopyOnceTake(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter", Payload: []byte{3, 4}},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter", Payload: []byte{3, 4}},
 	}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -373,15 +373,15 @@ func TestBackendNilPayload(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter"},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter"},
 	}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
-	err = fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
+	err = fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if err != nil {
 		t.Fatalf("publish nil: %v", err)
 	}
@@ -401,23 +401,23 @@ func TestBackendContextCancel(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter"},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter"},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := fake.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("join canceled = %v, want context.Canceled", err)
 	}
 
-	err = fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err = fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
-	err = fake.PublishBytes(ctx, transports.OutgoingMessage{TopicName: "/chatter"})
+	err = fake.PublishBytes(ctx, dataplane.OutgoingMessage{TopicName: "/chatter"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("publish canceled = %v, want context.Canceled", err)
 	}
@@ -427,7 +427,7 @@ func TestBackendContextCancel(t *testing.T) {
 		t.Fatalf("take canceled = %v, want context.Canceled", err)
 	}
 
-	err = fake.ReportLiveliness(ctx, transports.LivelinessReport{ParticipantName: "p"})
+	err = fake.ReportLiveliness(ctx, dataplane.LivelinessReport{ParticipantName: "p"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("report canceled = %v, want context.Canceled", err)
 	}
@@ -439,42 +439,42 @@ func TestReportLivelinessGenerationMatrix(t *testing.T) {
 
 	fake := &fakeBackend{}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true})
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true})
 	if err != nil {
 		t.Fatalf("gen 7 live: %v", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true})
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: true})
 	if err != nil {
 		t.Fatalf("repeat same gen same alive is not idempotent: %v", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: false})
-	if !errors.Is(err, transports.ErrStaleGeneration) {
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "talker", Generation: 7, Alive: false})
+	if !errors.Is(err, dataplane.ErrStaleGeneration) {
 		t.Fatalf("same gen different alive = %v, want ErrStaleGeneration", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "talker", Generation: 6, Alive: true})
-	if !errors.Is(err, transports.ErrStaleGeneration) {
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "talker", Generation: 6, Alive: true})
+	if !errors.Is(err, dataplane.ErrStaleGeneration) {
 		t.Fatalf("backward gen = %v, want ErrStaleGeneration", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false})
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false})
 	if err != nil {
 		t.Fatalf("gen 8 dispose: %v", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false})
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "talker", Generation: 8, Alive: false})
 	if err != nil {
 		t.Fatalf("repeat dispose is not idempotent: %v", err)
 	}
 
-	err = fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "other", Generation: 1, Alive: true})
+	err = fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "other", Generation: 1, Alive: true})
 	if err != nil {
 		t.Fatalf("other participant gen 1: %v", err)
 	}
@@ -486,7 +486,7 @@ func TestReportLivelinessGenerationMatrix(t *testing.T) {
 func assertAllowedBackendErr(t *testing.T, err error, op string) {
 	t.Helper()
 
-	if err != nil && !errors.Is(err, transports.ErrBackendClosed) {
+	if err != nil && !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Errorf("%s: %v", op, err)
 	}
 }
@@ -496,10 +496,10 @@ func TestBackendConcurrentUse(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeBackend{
-		incoming: transports.IncomingMessage{TopicName: "/chatter", Payload: []byte{1}},
+		incoming: dataplane.IncomingMessage{TopicName: "/chatter", Payload: []byte{1}},
 	}
 
-	err := fake.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "p"})
+	err := fake.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -508,12 +508,12 @@ func TestBackendConcurrentUse(t *testing.T) {
 
 	for range 8 {
 		wg.Go(func() {
-			assertAllowedBackendErr(t, fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2}}), "publish")
+			assertAllowedBackendErr(t, fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter", Payload: []byte{1, 2}}), "publish")
 
 			_, err := fake.TakeBytes(context.Background())
 			assertAllowedBackendErr(t, err, "take")
 
-			assertAllowedBackendErr(t, fake.ReportLiveliness(context.Background(), transports.LivelinessReport{ParticipantName: "p", Alive: true}), "report")
+			assertAllowedBackendErr(t, fake.ReportLiveliness(context.Background(), dataplane.LivelinessReport{ParticipantName: "p", Alive: true}), "report")
 		})
 	}
 
@@ -530,8 +530,8 @@ func TestBackendConcurrentUse(t *testing.T) {
 		t.Fatalf("final close: %v", err)
 	}
 
-	err = fake.PublishBytes(context.Background(), transports.OutgoingMessage{TopicName: "/chatter"})
-	if !errors.Is(err, transports.ErrBackendClosed) {
+	err = fake.PublishBytes(context.Background(), dataplane.OutgoingMessage{TopicName: "/chatter"})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
 		t.Fatalf("publish after concurrent close = %v, want ErrBackendClosed", err)
 	}
 }
@@ -540,7 +540,7 @@ func TestBackendConcurrentUse(t *testing.T) {
 func TestResolveDomainIDKeepsCallerWhenUnset(t *testing.T) {
 	clearEnv(t)
 
-	got, err := transports.ResolveDomainID(7)
+	got, err := dataplane.ResolveDomainID(7)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -552,9 +552,9 @@ func TestResolveDomainIDKeepsCallerWhenUnset(t *testing.T) {
 
 // TestResolveDomainIDKeepsCallerWhenEmpty checks empty keeps caller value.
 func TestResolveDomainIDKeepsCallerWhenEmpty(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "")
+	t.Setenv(dataplane.DomainEnvVar, "")
 
-	got, err := transports.ResolveDomainID(3)
+	got, err := dataplane.ResolveDomainID(3)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -566,9 +566,9 @@ func TestResolveDomainIDKeepsCallerWhenEmpty(t *testing.T) {
 
 // TestResolveDomainIDKeepsCallerWhenWhitespace checks blank keeps caller value.
 func TestResolveDomainIDKeepsCallerWhenWhitespace(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "   ")
+	t.Setenv(dataplane.DomainEnvVar, "   ")
 
-	got, err := transports.ResolveDomainID(5)
+	got, err := dataplane.ResolveDomainID(5)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -593,9 +593,9 @@ func TestResolveDomainIDParsesValid(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Setenv(transports.DomainEnvVar, tc.raw)
+		t.Setenv(dataplane.DomainEnvVar, tc.raw)
 
-		got, err := transports.ResolveDomainID(0)
+		got, err := dataplane.ResolveDomainID(0)
 		if err != nil {
 			t.Fatalf("resolve %q: %v", tc.raw, err)
 		}
@@ -608,9 +608,9 @@ func TestResolveDomainIDParsesValid(t *testing.T) {
 
 // TestResolveDomainIDEnvOverridesCaller checks env wins over caller.
 func TestResolveDomainIDEnvOverridesCaller(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "42")
+	t.Setenv(dataplane.DomainEnvVar, "42")
 
-	got, err := transports.ResolveDomainID(7)
+	got, err := dataplane.ResolveDomainID(7)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -622,9 +622,9 @@ func TestResolveDomainIDEnvOverridesCaller(t *testing.T) {
 
 // TestResolveDomainIDTrimsWhitespace checks surrounding spaces are ignored.
 func TestResolveDomainIDTrimsWhitespace(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "  42  ")
+	t.Setenv(dataplane.DomainEnvVar, "  42  ")
 
-	got, err := transports.ResolveDomainID(0)
+	got, err := dataplane.ResolveDomainID(0)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -636,9 +636,9 @@ func TestResolveDomainIDTrimsWhitespace(t *testing.T) {
 
 // TestResolveDomainIDPlusAndPaddedForms checks plus and zero padded forms.
 func TestResolveDomainIDPlusAndPaddedForms(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "+42")
+	t.Setenv(dataplane.DomainEnvVar, "+42")
 
-	got, err := transports.ResolveDomainID(0)
+	got, err := dataplane.ResolveDomainID(0)
 	if err != nil {
 		t.Fatalf("resolve plus 42: %v", err)
 	}
@@ -647,9 +647,9 @@ func TestResolveDomainIDPlusAndPaddedForms(t *testing.T) {
 		t.Fatalf("domain = %d, want 42", got)
 	}
 
-	t.Setenv(transports.DomainEnvVar, "042")
+	t.Setenv(dataplane.DomainEnvVar, "042")
 
-	got, err = transports.ResolveDomainID(0)
+	got, err = dataplane.ResolveDomainID(0)
 	if err != nil {
 		t.Fatalf("resolve 042: %v", err)
 	}
@@ -662,9 +662,9 @@ func TestResolveDomainIDPlusAndPaddedForms(t *testing.T) {
 // TestResolveDomainIDRejectsNonIntegral checks garbage input is rejected.
 func TestResolveDomainIDRejectsNonIntegral(t *testing.T) {
 	for _, raw := range []string{"abc", "3.5", "1e2", "12x", "-1", "++42", "0x2A", "4_2", "+", "  ++42  "} {
-		t.Setenv(transports.DomainEnvVar, raw)
+		t.Setenv(dataplane.DomainEnvVar, raw)
 
-		_, err := transports.ResolveDomainID(0)
+		_, err := dataplane.ResolveDomainID(0)
 		if err == nil {
 			t.Fatalf("resolve %q succeeded, want error", raw)
 		}
@@ -674,9 +674,9 @@ func TestResolveDomainIDRejectsNonIntegral(t *testing.T) {
 // TestResolveDomainIDRejectsOverflow checks unrepresentable input fails.
 func TestResolveDomainIDRejectsOverflow(t *testing.T) {
 	for _, raw := range []string{"4294967296", "99999999999999999999999"} {
-		t.Setenv(transports.DomainEnvVar, raw)
+		t.Setenv(dataplane.DomainEnvVar, raw)
 
-		_, err := transports.ResolveDomainID(0)
+		_, err := dataplane.ResolveDomainID(0)
 		if err == nil {
 			t.Fatalf("resolve %q succeeded, want overflow error", raw)
 		}
@@ -686,9 +686,9 @@ func TestResolveDomainIDRejectsOverflow(t *testing.T) {
 // TestResolveDomainIDRejectsOutOfRange checks values above max are rejected.
 func TestResolveDomainIDRejectsOutOfRange(t *testing.T) {
 	for _, raw := range []string{"102", "232", "99999"} {
-		t.Setenv(transports.DomainEnvVar, raw)
+		t.Setenv(dataplane.DomainEnvVar, raw)
 
-		_, err := transports.ResolveDomainID(0)
+		_, err := dataplane.ResolveDomainID(0)
 		if err == nil {
 			t.Fatalf("resolve %q succeeded, want range error", raw)
 		}
@@ -699,14 +699,14 @@ func TestResolveDomainIDRejectsOutOfRange(t *testing.T) {
 func TestResolveDomainIDRejectsCallerAboveMax(t *testing.T) {
 	clearEnv(t)
 
-	_, err := transports.ResolveDomainID(999)
+	_, err := dataplane.ResolveDomainID(999)
 	if err == nil {
 		t.Fatalf("resolve caller 999 succeeded, want error")
 	}
 
-	t.Setenv(transports.DomainEnvVar, "42")
+	t.Setenv(dataplane.DomainEnvVar, "42")
 
-	_, err = transports.ResolveDomainID(999)
+	_, err = dataplane.ResolveDomainID(999)
 	if err == nil {
 		t.Fatalf("resolve caller 999 with env override succeeded, want error")
 	}
@@ -716,7 +716,7 @@ func TestResolveDomainIDRejectsCallerAboveMax(t *testing.T) {
 func TestDomainConfigResolve(t *testing.T) {
 	clearEnv(t)
 
-	cfg := transports.DomainConfig{DomainID: 9}
+	cfg := dataplane.DomainConfig{DomainID: 9}
 
 	got, err := cfg.Resolve()
 	if err != nil {
@@ -730,9 +730,9 @@ func TestDomainConfigResolve(t *testing.T) {
 
 // TestDomainConfigResolveEnvOverride checks env wins through DomainConfig.
 func TestDomainConfigResolveEnvOverride(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "42")
+	t.Setenv(dataplane.DomainEnvVar, "42")
 
-	cfg := transports.DomainConfig{DomainID: 9}
+	cfg := dataplane.DomainConfig{DomainID: 9}
 
 	got, err := cfg.Resolve()
 	if err != nil {
@@ -748,7 +748,7 @@ func TestDomainConfigResolveEnvOverride(t *testing.T) {
 func TestDomainConfigResolveCallerAboveMax(t *testing.T) {
 	clearEnv(t)
 
-	cfg := transports.DomainConfig{DomainID: 999}
+	cfg := dataplane.DomainConfig{DomainID: 999}
 
 	_, err := cfg.Resolve()
 	if err == nil {
@@ -758,25 +758,25 @@ func TestDomainConfigResolveCallerAboveMax(t *testing.T) {
 
 // TestDomainConfigResolveErrorWraps checks errors are non nil and wrapped.
 func TestDomainConfigResolveErrorWraps(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "nope")
+	t.Setenv(dataplane.DomainEnvVar, "nope")
 
-	cfg := transports.DomainConfig{}
+	cfg := dataplane.DomainConfig{}
 
 	_, err := cfg.Resolve()
 	if err == nil {
 		t.Fatalf("resolve succeeded, want error")
 	}
 
-	if !strings.Contains(err.Error(), transports.DomainEnvVar) {
-		t.Fatalf("error %q misses env name %q", err.Error(), transports.DomainEnvVar)
+	if !strings.Contains(err.Error(), dataplane.DomainEnvVar) {
+		t.Fatalf("error %q misses env name %q", err.Error(), dataplane.DomainEnvVar)
 	}
 }
 
 // TestDomainConfigResolveErrorChain checks the parse error chain via errors.As.
 func TestDomainConfigResolveErrorChain(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "nope")
+	t.Setenv(dataplane.DomainEnvVar, "nope")
 
-	cfg := transports.DomainConfig{}
+	cfg := dataplane.DomainConfig{}
 
 	_, err := cfg.Resolve()
 	if err == nil {
@@ -792,12 +792,12 @@ func TestDomainConfigResolveErrorChain(t *testing.T) {
 func TestDiscoveryRangeString(t *testing.T) {
 	t.Parallel()
 
-	cases := map[transports.DiscoveryRange]string{
-		transports.DiscoveryRangeNotSet:        "not_set",
-		transports.DiscoveryRangeOff:           "off",
-		transports.DiscoveryRangeLocalhost:     "localhost",
-		transports.DiscoveryRangeSubnet:        "subnet",
-		transports.DiscoveryRangeSystemDefault: "system_default",
+	cases := map[dataplane.DiscoveryRange]string{
+		dataplane.DiscoveryRangeNotSet:        "not_set",
+		dataplane.DiscoveryRangeOff:           "off",
+		dataplane.DiscoveryRangeLocalhost:     "localhost",
+		dataplane.DiscoveryRangeSubnet:        "subnet",
+		dataplane.DiscoveryRangeSystemDefault: "system_default",
 	}
 
 	for r, want := range cases {
@@ -811,7 +811,7 @@ func TestDiscoveryRangeString(t *testing.T) {
 func TestDiscoveryRangeStringUnknown(t *testing.T) {
 	t.Parallel()
 
-	got := transports.DiscoveryRange(99).String()
+	got := dataplane.DiscoveryRange(99).String()
 	want := "DiscoveryRange(99)"
 
 	if got != want {
@@ -823,16 +823,16 @@ func TestDiscoveryRangeStringUnknown(t *testing.T) {
 func TestParseDiscoveryRange(t *testing.T) {
 	t.Parallel()
 
-	got, err := transports.ParseDiscoveryRange("localhost")
+	got, err := dataplane.ParseDiscoveryRange("localhost")
 	if err != nil {
 		t.Fatalf("parse localhost: %v", err)
 	}
 
-	if got != transports.DiscoveryRangeLocalhost {
+	if got != dataplane.DiscoveryRangeLocalhost {
 		t.Fatalf("range = %v, want localhost", got)
 	}
 
-	_, err = transports.ParseDiscoveryRange("everywhere")
+	_, err = dataplane.ParseDiscoveryRange("everywhere")
 	if err == nil {
 		t.Fatalf("parse everywhere succeeded, want error")
 	}
@@ -844,24 +844,24 @@ func TestParseDiscoveryRangeVariants(t *testing.T) {
 
 	cases := []struct {
 		raw  string
-		want transports.DiscoveryRange
+		want dataplane.DiscoveryRange
 	}{
-		{raw: "", want: transports.DiscoveryRangeNotSet},
-		{raw: "not_set", want: transports.DiscoveryRangeNotSet},
-		{raw: "NOT_SET", want: transports.DiscoveryRangeNotSet},
-		{raw: "off", want: transports.DiscoveryRangeOff},
-		{raw: "OFF", want: transports.DiscoveryRangeOff},
-		{raw: "localhost", want: transports.DiscoveryRangeLocalhost},
-		{raw: "LOCALHOST", want: transports.DiscoveryRangeLocalhost},
-		{raw: "  localhost  ", want: transports.DiscoveryRangeLocalhost},
-		{raw: "subnet", want: transports.DiscoveryRangeSubnet},
-		{raw: "Subnet", want: transports.DiscoveryRangeSubnet},
-		{raw: "system_default", want: transports.DiscoveryRangeSystemDefault},
-		{raw: "SYSTEM_DEFAULT", want: transports.DiscoveryRangeSystemDefault},
+		{raw: "", want: dataplane.DiscoveryRangeNotSet},
+		{raw: "not_set", want: dataplane.DiscoveryRangeNotSet},
+		{raw: "NOT_SET", want: dataplane.DiscoveryRangeNotSet},
+		{raw: "off", want: dataplane.DiscoveryRangeOff},
+		{raw: "OFF", want: dataplane.DiscoveryRangeOff},
+		{raw: "localhost", want: dataplane.DiscoveryRangeLocalhost},
+		{raw: "LOCALHOST", want: dataplane.DiscoveryRangeLocalhost},
+		{raw: "  localhost  ", want: dataplane.DiscoveryRangeLocalhost},
+		{raw: "subnet", want: dataplane.DiscoveryRangeSubnet},
+		{raw: "Subnet", want: dataplane.DiscoveryRangeSubnet},
+		{raw: "system_default", want: dataplane.DiscoveryRangeSystemDefault},
+		{raw: "SYSTEM_DEFAULT", want: dataplane.DiscoveryRangeSystemDefault},
 	}
 
 	for _, tc := range cases {
-		got, err := transports.ParseDiscoveryRange(tc.raw)
+		got, err := dataplane.ParseDiscoveryRange(tc.raw)
 		if err != nil {
 			t.Fatalf("parse %q: %v", tc.raw, err)
 		}
@@ -876,16 +876,16 @@ func TestParseDiscoveryRangeVariants(t *testing.T) {
 func TestParseDiscoveryRangeRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	ranges := []transports.DiscoveryRange{
-		transports.DiscoveryRangeNotSet,
-		transports.DiscoveryRangeOff,
-		transports.DiscoveryRangeLocalhost,
-		transports.DiscoveryRangeSubnet,
-		transports.DiscoveryRangeSystemDefault,
+	ranges := []dataplane.DiscoveryRange{
+		dataplane.DiscoveryRangeNotSet,
+		dataplane.DiscoveryRangeOff,
+		dataplane.DiscoveryRangeLocalhost,
+		dataplane.DiscoveryRangeSubnet,
+		dataplane.DiscoveryRangeSystemDefault,
 	}
 
 	for _, r := range ranges {
-		back, err := transports.ParseDiscoveryRange(r.String())
+		back, err := dataplane.ParseDiscoveryRange(r.String())
 		if err != nil {
 			t.Fatalf("round trip %v: %v", r, err)
 		}
@@ -900,13 +900,13 @@ func TestParseDiscoveryRangeRoundTrip(t *testing.T) {
 func TestResolveDiscoveryRange(t *testing.T) {
 	t.Parallel()
 
-	got := transports.ResolveDiscoveryRange(transports.DiscoveryRangeSubnet)
-	if got != transports.DiscoveryRangeSubnet {
+	got := dataplane.ResolveDiscoveryRange(dataplane.DiscoveryRangeSubnet)
+	if got != dataplane.DiscoveryRangeSubnet {
 		t.Fatalf("range = %v, want subnet", got)
 	}
 
-	got = transports.ResolveDiscoveryRange(transports.DiscoveryRangeNotSet)
-	if got != transports.DiscoveryRangeNotSet {
+	got = dataplane.ResolveDiscoveryRange(dataplane.DiscoveryRangeNotSet)
+	if got != dataplane.DiscoveryRangeNotSet {
 		t.Fatalf("not set passthrough = %v, want not_set", got)
 	}
 }
@@ -915,10 +915,10 @@ func TestResolveDiscoveryRange(t *testing.T) {
 func TestDiscoveryInfoConstruction(t *testing.T) {
 	t.Parallel()
 
-	info := transports.DiscoveryInfo{
+	info := dataplane.DiscoveryInfo{
 		ParticipantName: "talker",
 		DomainID:        42,
-		Range:           transports.DiscoveryRangeLocalhost,
+		Range:           dataplane.DiscoveryRangeLocalhost,
 	}
 
 	if info.ParticipantName != "talker" {
@@ -929,7 +929,7 @@ func TestDiscoveryInfoConstruction(t *testing.T) {
 		t.Fatalf("domain = %d", info.DomainID)
 	}
 
-	if info.Range != transports.DiscoveryRangeLocalhost {
+	if info.Range != dataplane.DiscoveryRangeLocalhost {
 		t.Fatalf("range = %v", info.Range)
 	}
 }
@@ -938,7 +938,7 @@ func TestDiscoveryInfoConstruction(t *testing.T) {
 func TestLivelinessReportConstruction(t *testing.T) {
 	t.Parallel()
 
-	live := transports.LivelinessReport{ParticipantName: "talker", DomainID: 3, Alive: true, Generation: 7}
+	live := dataplane.LivelinessReport{ParticipantName: "talker", DomainID: 3, Alive: true, Generation: 7}
 	if !live.Alive {
 		t.Fatalf("live report Alive is false")
 	}
@@ -947,7 +947,7 @@ func TestLivelinessReportConstruction(t *testing.T) {
 		t.Fatalf("generation = %d", live.Generation)
 	}
 
-	gone := transports.LivelinessReport{ParticipantName: "talker", DomainID: 3, Alive: false, Generation: 8}
+	gone := dataplane.LivelinessReport{ParticipantName: "talker", DomainID: 3, Alive: false, Generation: 8}
 	if gone.Alive {
 		t.Fatalf("dispose report Alive is true")
 	}
@@ -961,7 +961,7 @@ func TestLivelinessReportConstruction(t *testing.T) {
 func TestMessageConstruction(t *testing.T) {
 	t.Parallel()
 
-	out := transports.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{0, 1, 2}}
+	out := dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{0, 1, 2}}
 	if out.TopicName != "/chatter" {
 		t.Fatalf("topic = %q", out.TopicName)
 	}
@@ -974,7 +974,7 @@ func TestMessageConstruction(t *testing.T) {
 		t.Fatalf("payload len = %d", len(out.Payload))
 	}
 
-	in := transports.IncomingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{3, 4}}
+	in := dataplane.IncomingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{3, 4}}
 	if in.TopicName != "/chatter" {
 		t.Fatalf("topic = %q", in.TopicName)
 	}

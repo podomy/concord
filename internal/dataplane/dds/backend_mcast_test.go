@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 
@@ -365,7 +365,7 @@ func TestBackendMulticastSEDPInstallsWriter(t *testing.T) {
 		t.Logf("demux errors=%d after multicast SEDP (informational)", backend.demuxErrorCount())
 	}
 
-	_ = transports.DiscoveryRangeSystemDefault
+	_ = dataplane.DiscoveryRangeSystemDefault
 }
 
 // TestBackendUserMulticastDeliversData checks user DATA fanout on the

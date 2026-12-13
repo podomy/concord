@@ -7,7 +7,7 @@ import (
 	"context"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
@@ -20,7 +20,7 @@ func newServiceBackend(t *testing.T) *mqtt.Backend {
 		t.Fatalf("new backend: %v", err)
 	}
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "svc", DomainID: 0})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "svc", DomainID: 0})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestServiceIsolatedFromData(t *testing.T) {
 
 	ctx := context.Background()
 
-	err := backend.PublishBytes(ctx, transports.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{0x09}})
+	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "std_msgs__msg__String", Payload: []byte{0x09}})
 	if err != nil {
 		t.Fatalf("publish data: %v", err)
 	}
@@ -130,18 +130,18 @@ func TestServiceIsolatedFromData(t *testing.T) {
 		t.Fatalf("take data: %v", err)
 	}
 
-	assertTakeLeg(t, data, "/chatter", transports.LegData)
+	assertTakeLeg(t, data, "/chatter", dataplane.LegData)
 
 	svc, err := backend.TakeBytes(ctx)
 	if err != nil {
 		t.Fatalf("take service: %v", err)
 	}
 
-	assertTakeLeg(t, svc, "/svc", transports.LegRequest)
+	assertTakeLeg(t, svc, "/svc", dataplane.LegRequest)
 }
 
 // assertTakeLeg checks one taken message names its topic and leg.
-func assertTakeLeg(t *testing.T, msg transports.IncomingMessage, topic string, leg transports.Leg) {
+func assertTakeLeg(t *testing.T, msg dataplane.IncomingMessage, topic string, leg dataplane.Leg) {
 	t.Helper()
 
 	if msg.TopicName != topic || msg.Leg != leg {

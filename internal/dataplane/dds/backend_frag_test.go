@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 
@@ -226,7 +226,7 @@ func TestBackendPlainFragNoRouteKeepsSeq(t *testing.T) {
 	user := bytes.Repeat([]byte{0xAB}, 80000)
 	snap := publishSnapshot{domain: 0}
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,
@@ -274,7 +274,7 @@ func TestBackendFragOrderedSameSeq(t *testing.T) {
 	backend.rtpsSeq = FirstSequenceNumber
 
 	user := bytes.Repeat([]byte{0xCD}, 80000)
-	frame, err := encodeNextFrame(backend.pubGUID, 1, transports.OutgoingMessage{
+	frame, err := encodeNextFrame(backend.pubGUID, 1, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   user,

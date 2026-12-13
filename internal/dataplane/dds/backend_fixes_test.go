@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	"github.com/podomy/concord/internal/dataplane/dds/security/access"
 )
@@ -196,7 +196,7 @@ func TestDispatchFramedRequiresMatchingReader(t *testing.T) {
 	if len(ports) == 0 {
 		t.Fatalf("no routes for framed gate test")
 	}
-	msg := transports.OutgoingMessage{TopicName: topic, TypeName: "std_msgs__msg__String", TypeHash: StringTypeHash, Payload: []byte{0xFF, 0xFE, 0xFD}}
+	msg := dataplane.OutgoingMessage{TopicName: topic, TypeName: "std_msgs__msg__String", TypeHash: StringTypeHash, Payload: []byte{0xFF, 0xFE, 0xFD}}
 	backend.publishMu.Lock()
 	err := backend.dispatchFramedPublish(context.Background(), msg, snap, incompatible, snap.publisher.GUID(), ports)
 	if err == nil || !errors.Is(err, ErrNoRoute) {

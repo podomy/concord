@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // ownershipWriters returns two ordered writer GUIDs for arbitration tests.
@@ -353,7 +353,7 @@ func TestLife5LegacyTakeEnforcesOwnershipAndTimeFilter(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, w1, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/legacyown", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "mine")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/legacyown", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "mine")})
 	if _, err := recv.Take(sink.lastFrame(t)); !errors.Is(err, ErrNoSample) {
 		t.Fatalf("non-owner legacy take = %v, want ErrNoSample", err)
 	}
@@ -369,12 +369,12 @@ func TestLife5LegacyTakeEnforcesOwnershipAndTimeFilter(t *testing.T) {
 	tfRecv.now = func() time.Time { return base }
 	sink2 := &recordingWriter{}
 	pub2 := mustNewPublisher(t, testWriterGUID(), sink2)
-	mustPublish(t, pub2, transports.OutgoingMessage{TopicName: "/legacytf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub2, dataplane.OutgoingMessage{TopicName: "/legacytf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
 	if _, err := tfRecv.Take(sink2.lastFrame(t)); err != nil {
 		t.Fatalf("first legacy take: %v", err)
 	}
 	tfRecv.now = func() time.Time { return base.Add(100 * time.Millisecond) }
-	mustPublish(t, pub2, transports.OutgoingMessage{TopicName: "/legacytf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub2, dataplane.OutgoingMessage{TopicName: "/legacytf", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 	if _, err := tfRecv.Take(sink2.lastFrame(t)); !errors.Is(err, ErrNoSample) {
 		t.Fatalf("filtered legacy take = %v, want ErrNoSample", err)
 	}

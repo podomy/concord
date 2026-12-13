@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // DDS 1.4 sample info for every take path, section 2.2.2.5.
@@ -157,7 +157,7 @@ type SampleInfo struct {
 // read/take-next variants return this pair.
 type SampledMessage struct {
 	// Msg is the taken payload with topic and type.
-	Msg transports.IncomingMessage
+	Msg dataplane.IncomingMessage
 	// Info is the DDS sample info for the message.
 	Info SampleInfo
 }
@@ -333,7 +333,7 @@ func (st *readerState) observeData(topic, typeIDL string, guid WriterGUID, seq u
 	stored := info
 	stored.SampleState = SampleStateRead
 	sample := SampledMessage{
-		Msg: transports.IncomingMessage{
+		Msg: dataplane.IncomingMessage{
 			TopicName: topic,
 			TypeName:  typeIDL,
 			Payload:   append([]byte(nil), payload...),

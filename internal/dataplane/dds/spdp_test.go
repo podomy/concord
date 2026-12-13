@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
 )
@@ -39,7 +39,7 @@ func testGUID(fill byte) GUID {
 func isolateSPDPEnv(t *testing.T) {
 	t.Helper()
 
-	t.Setenv(transports.DomainEnvVar, "")
+	t.Setenv(dataplane.DomainEnvVar, "")
 }
 
 // mustMarshalAlive marshals an alive packet and fails on error.
@@ -436,7 +436,7 @@ func TestNewLocalParticipantRejectsBadDomain(t *testing.T) {
 
 // TestNewLocalParticipantEnvOverride checks CONCORD_DOMAIN_ID wins.
 func TestNewLocalParticipantEnvOverride(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "42")
+	t.Setenv(dataplane.DomainEnvVar, "42")
 
 	p, err := NewLocalParticipant(7, time.Second)
 	if err != nil {
@@ -2111,13 +2111,13 @@ func TestMarshalRejectionsTable(t *testing.T) {
 		wantErr error
 	}{
 		{name: "alive zero prefix", alive: true, guid: zero, domain: 0, seq: 1, lease: time.Second, wantErr: ErrInvalidSPDP},
-		{name: "alive bad domain", alive: true, guid: goodGUID, domain: transports.MaxDomainID + 1, seq: 1, lease: time.Second, wantErr: ErrInvalidSPDP},
+		{name: "alive bad domain", alive: true, guid: goodGUID, domain: dataplane.MaxDomainID + 1, seq: 1, lease: time.Second, wantErr: ErrInvalidSPDP},
 		{name: "alive zero seq", alive: true, guid: goodGUID, domain: 0, seq: 0, lease: time.Second, wantErr: ErrInvalidSPDP},
 		{name: "alive zero lease", alive: true, guid: goodGUID, domain: 0, seq: 1, lease: 0, wantErr: ErrInvalidLease},
 		{name: "alive negative lease", alive: true, guid: goodGUID, domain: 0, seq: 1, lease: -time.Second, wantErr: ErrInvalidLease},
 		{name: "alive overflow lease", alive: true, guid: goodGUID, domain: 0, seq: 1, lease: overflowLease, wantErr: ErrInvalidLease},
 		{name: "dispose zero prefix", alive: false, guid: zero, domain: 0, seq: 1, wantErr: ErrInvalidSPDP},
-		{name: "dispose bad domain", alive: false, guid: goodGUID, domain: transports.MaxDomainID + 1, seq: 1, wantErr: ErrInvalidSPDP},
+		{name: "dispose bad domain", alive: false, guid: goodGUID, domain: dataplane.MaxDomainID + 1, seq: 1, wantErr: ErrInvalidSPDP},
 		{name: "dispose zero seq", alive: false, guid: goodGUID, domain: 0, seq: 0, wantErr: ErrInvalidSPDP},
 	}
 

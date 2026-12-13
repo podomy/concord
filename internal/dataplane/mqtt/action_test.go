@@ -7,7 +7,7 @@ import (
 	"context"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/mqtt"
 )
 
@@ -108,7 +108,7 @@ func newActionBackend(t *testing.T) *mqtt.Backend {
 		}
 	})
 
-	err = backend.JoinDiscovery(context.Background(), transports.DiscoveryInfo{ParticipantName: "action", DomainID: 0})
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "action", DomainID: 0})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -125,7 +125,7 @@ func checkActionFeedback(t *testing.T, ctx context.Context, backend *mqtt.Backen
 		t.Fatalf("feedback name: %v", err)
 	}
 
-	err = backend.PublishBytes(ctx, transports.OutgoingMessage{TopicName: feedback, TypeName: "example_interfaces__action__Fibonacci_FeedbackMessage", Payload: []byte{0x0B}, Leg: transports.LegData})
+	err = backend.PublishBytes(ctx, dataplane.OutgoingMessage{TopicName: feedback, TypeName: "example_interfaces__action__Fibonacci_FeedbackMessage", Payload: []byte{0x0B}, Leg: dataplane.LegData})
 	if err != nil {
 		t.Fatalf("publish feedback: %v", err)
 	}
@@ -135,7 +135,7 @@ func checkActionFeedback(t *testing.T, ctx context.Context, backend *mqtt.Backen
 		t.Fatalf("take feedback: %v", err)
 	}
 
-	if msg.TopicName != "/fibonacci/_action/feedback" || msg.Leg != transports.LegData {
+	if msg.TopicName != "/fibonacci/_action/feedback" || msg.Leg != dataplane.LegData {
 		t.Fatalf("feedback = %+v, want data leg", msg)
 	}
 }

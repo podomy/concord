@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // fakeBroker is a scripted TCP broker for wire level tests.
@@ -282,7 +282,7 @@ func dialJoinedBackend(t *testing.T, ctx context.Context, broker *fakeBroker, cf
 		}
 	})
 
-	err = backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: participant, DomainID: cfg.DomainID})
+	err = backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: participant, DomainID: cfg.DomainID})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -317,7 +317,7 @@ func TestLiveBrokerRoundTrip(t *testing.T) {
 	join := MqttConfig{BrokerURL: "tcp://" + broker.listener.Addr().String(), ClientID: "weld-wire"}
 	backend := dialJoinedBackend(t, ctx, broker, join, "wire")
 
-	err := backend.PublishBytes(ctx, transports.OutgoingMessage{
+	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   []byte{0x05},
@@ -431,7 +431,7 @@ func TestV311BrokerRoundTrip(t *testing.T) {
 
 	backend := dialJoinedBackend(t, ctx, broker, MqttConfig{ClientID: "weld-v311", Version: Version311}, "wire311")
 
-	err := backend.PublishBytes(ctx, transports.OutgoingMessage{
+	err := backend.PublishBytes(ctx, dataplane.OutgoingMessage{
 		TopicName: "/chatter",
 		TypeName:  "std_msgs__msg__String",
 		Payload:   []byte{0x05},
@@ -455,7 +455,7 @@ func TestV311BrokerRoundTrip(t *testing.T) {
 		t.Fatalf("take = %+v, want /chatter with empty hash", msg)
 	}
 
-	if msg.Leg != transports.LegData {
+	if msg.Leg != dataplane.LegData {
 		t.Fatalf("leg = %q, want data", string(msg.Leg))
 	}
 }
@@ -552,7 +552,7 @@ func TestJoinRefusedSubscribe(t *testing.T) {
 		}
 	}()
 
-	err = backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "refused", DomainID: 0})
+	err = backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "refused", DomainID: 0})
 	if err == nil {
 		t.Fatalf("join with refused subscribe succeeded, want error")
 	}
@@ -858,7 +858,7 @@ func reconnectDropRoundTrip(t *testing.T, version Version) {
 		}
 	}()
 
-	err = backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "redial", DomainID: 0})
+	err = backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "redial", DomainID: 0})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -866,7 +866,7 @@ func reconnectDropRoundTrip(t *testing.T, version Version) {
 	publishErr := make(chan error, 1)
 
 	go func() {
-		publishErr <- backend.PublishBytes(ctx, transports.OutgoingMessage{
+		publishErr <- backend.PublishBytes(ctx, dataplane.OutgoingMessage{
 			TopicName: "/chatter",
 			TypeName:  "std_msgs__msg__String",
 			Payload:   []byte{0x05},
@@ -1018,7 +1018,7 @@ func TestWatchdogReconnectsSilentBroker(t *testing.T) {
 		}
 	}()
 
-	if err := backend.JoinDiscovery(ctx, transports.DiscoveryInfo{ParticipantName: "watchdog", DomainID: 0}); err != nil {
+	if err := backend.JoinDiscovery(ctx, dataplane.DiscoveryInfo{ParticipantName: "watchdog", DomainID: 0}); err != nil {
 		t.Fatalf("join: %v", err)
 	}
 
@@ -1387,8 +1387,8 @@ func awaitBlockedPublishFails(t *testing.T, ctx context.Context, publishErr <-ch
 			t.Fatalf("blocked publish succeeded across close, want error")
 		}
 
-		if !errors.Is(err, transports.ErrBackendClosed) {
-			t.Fatalf("blocked publish err = %v, want %v", err, transports.ErrBackendClosed)
+		if !errors.Is(err, dataplane.ErrBackendClosed) {
+			t.Fatalf("blocked publish err = %v, want %v", err, dataplane.ErrBackendClosed)
 		}
 	case <-ctx.Done():
 		t.Fatalf("blocked publish never returned after close")
@@ -1545,7 +1545,7 @@ func TestLegBufferCapsOverflow(t *testing.T) {
 	backend := &Backend{}
 
 	for range maxLegPending + 10 {
-		backend.stageLegSample(transports.IncomingMessage{TopicName: "/a"})
+		backend.stageLegSample(dataplane.IncomingMessage{TopicName: "/a"})
 	}
 
 	if len(backend.dataPending) != maxLegPending {

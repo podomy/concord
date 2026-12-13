@@ -24,7 +24,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Parameter type codes from rcl_interfaces/msg/ParameterType.

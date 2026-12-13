@@ -10,7 +10,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // Ownership, destination order, time-based filter, and resource limits,

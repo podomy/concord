@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // DefaultTopicPrefix is the MQTT root used when no prefix is configured.
@@ -150,10 +150,10 @@ func (c MqttConfig) NormalizedPrefix() string {
 
 // ResolveDomain returns the actual domain id for the config.
 //
-// It delegates to transports.ResolveDomainID so CONCORD_DOMAIN_ID overrides the
-// caller value the same way as the core transports.
+// It delegates to dataplane.ResolveDomainID so CONCORD_DOMAIN_ID overrides the
+// caller value the same way as the core dataplane.
 func (c MqttConfig) ResolveDomain() (uint32, error) {
-	id, err := transports.ResolveDomainID(c.DomainID)
+	id, err := dataplane.ResolveDomainID(c.DomainID)
 	if err != nil {
 		return 0, fmt.Errorf("mqtt: resolve domain: %w", err)
 	}
@@ -182,8 +182,8 @@ func (c MqttConfig) Validate() error {
 		return fmt.Errorf("mqtt: version %d unknown, want 5.0 or 3.1.1", int(c.Version))
 	}
 
-	if c.DomainID > transports.MaxDomainID {
-		return fmt.Errorf("mqtt: domain id %d above maximum %d", c.DomainID, transports.MaxDomainID)
+	if c.DomainID > dataplane.MaxDomainID {
+		return fmt.Errorf("mqtt: domain id %d above maximum %d", c.DomainID, dataplane.MaxDomainID)
 	}
 
 	err := checkNoWhitespace("broker url", c.BrokerURL)

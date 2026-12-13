@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Instance handles plus explicit lifecycle for DDS 1.4 section 2.2.2.5.
@@ -381,7 +381,7 @@ func (r *DataReceiver) DisposeInstance(handle [16]byte) error {
 	}
 	rec.state = InstanceStateDisposed
 	rec.notAliveAtLife5 = now.UnixNano()
-	st.enqueueControlLocked(rec, transports.IncomingMessage{
+	st.enqueueControlLocked(rec, dataplane.IncomingMessage{
 		TopicName: rec.topic,
 		TypeName:  rec.typeIDL,
 	}, now)
@@ -416,7 +416,7 @@ func (r *DataReceiver) DisposeInstanceByWriter(handle [16]byte, writer WriterGUI
 	}
 	rec.state = InstanceStateDisposed
 	rec.notAliveAtLife5 = now.UnixNano()
-	st.enqueueControlLocked(rec, transports.IncomingMessage{
+	st.enqueueControlLocked(rec, dataplane.IncomingMessage{
 		TopicName: rec.topic,
 		TypeName:  rec.typeIDL,
 	}, now)
@@ -518,7 +518,7 @@ func (r *DataReceiver) UnregisterInstance(handle [16]byte) error {
 		rec.state = InstanceStateNoWriters
 	}
 	rec.notAliveAtLife5 = now.UnixNano()
-	st.enqueueControlLocked(rec, transports.IncomingMessage{
+	st.enqueueControlLocked(rec, dataplane.IncomingMessage{
 		TopicName: rec.topic,
 		TypeName:  rec.typeIDL,
 	}, now)
@@ -559,7 +559,7 @@ func (r *DataReceiver) UnregisterInstanceByWriter(handle [16]byte, writer Writer
 		rec.state = InstanceStateNoWriters
 	}
 	rec.notAliveAtLife5 = now.UnixNano()
-	st.enqueueControlLocked(rec, transports.IncomingMessage{
+	st.enqueueControlLocked(rec, dataplane.IncomingMessage{
 		TopicName: rec.topic,
 		TypeName:  rec.typeIDL,
 	}, now)
@@ -578,7 +578,7 @@ func (r *DataReceiver) UnregisterInstanceByWriter(handle [16]byte, writer Writer
 // passed by dispose/unregister (not wall clock) so fake clocks pin expiry.
 // Ranks stay zero here; collectMatching fills per-collection ranks per
 // section 2.2.2.5.1.6.
-func (st *readerState) enqueueControlLocked(rec *instanceRecord, msg transports.IncomingMessage, now time.Time) {
+func (st *readerState) enqueueControlLocked(rec *instanceRecord, msg dataplane.IncomingMessage, now time.Time) {
 	st.seq++
 
 	info := SampleInfo{

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Read and take variants with conditions, DDS 1.4 sections 2.2.2.5.8-9.

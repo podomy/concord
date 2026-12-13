@@ -11,8 +11,8 @@ import (
 	"log"
 	"strings"
 
-	"github.com/podomy/concord/internal/core"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/core"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // ErrLivelinessHold reports a sample held because its writer is stale.

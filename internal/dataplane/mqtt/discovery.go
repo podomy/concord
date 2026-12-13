@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"sync"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Retained discovery for the MQTT backend.
@@ -168,11 +168,11 @@ func (b *Backend) AnnounceEndpoint(ctx context.Context, participant string, kind
 	b.mu.Unlock()
 
 	if closed {
-		return fmt.Errorf("mqtt: announce after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: announce after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return fmt.Errorf("mqtt: announce before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("mqtt: announce before join: %w", dataplane.ErrNotJoined)
 	}
 
 	b.mu.Lock()
@@ -222,11 +222,11 @@ func (b *Backend) RetractEndpoint(ctx context.Context, participant string, kind 
 	b.mu.Unlock()
 
 	if closed {
-		return fmt.Errorf("mqtt: retract after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: retract after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	if !joined {
-		return fmt.Errorf("mqtt: retract before join: %w", transports.ErrNotJoined)
+		return fmt.Errorf("mqtt: retract before join: %w", dataplane.ErrNotJoined)
 	}
 
 	b.mu.Lock()

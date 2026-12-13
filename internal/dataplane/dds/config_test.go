@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds"
 )
 
@@ -17,12 +17,12 @@ import (
 func clearEnv(t *testing.T) {
 	t.Helper()
 
-	old, had := os.LookupEnv(transports.DomainEnvVar)
+	old, had := os.LookupEnv(dataplane.DomainEnvVar)
 	if had {
-		t.Setenv(transports.DomainEnvVar, old)
+		t.Setenv(dataplane.DomainEnvVar, old)
 	}
 
-	err := os.Unsetenv(transports.DomainEnvVar)
+	err := os.Unsetenv(dataplane.DomainEnvVar)
 	if err != nil {
 		t.Fatalf("unset env: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestDefaultPeerConfig(t *testing.T) {
 		t.Fatalf("peer = %q, want %q", cfg.PeerAddress, dds.DefaultPeerAddress)
 	}
 
-	if cfg.Range != transports.DiscoveryRangeSystemDefault {
+	if cfg.Range != dataplane.DiscoveryRangeSystemDefault {
 		t.Fatalf("range = %v, want system_default", cfg.Range)
 	}
 }
@@ -100,7 +100,7 @@ func TestPeerAddressAcceptsRemote(t *testing.T) {
 
 // TestNormalizePeerDomainEnvOverride checks CONCORD_DOMAIN_ID wins.
 func TestNormalizePeerDomainEnvOverride(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "42")
+	t.Setenv(dataplane.DomainEnvVar, "42")
 
 	cfg := dds.PeerConfig{DomainID: 7, PeerAddress: "127.0.0.1"}
 
@@ -116,7 +116,7 @@ func TestNormalizePeerDomainEnvOverride(t *testing.T) {
 
 // TestNormalizePeerDomainEnvWhitespace checks spaced env resolves.
 func TestNormalizePeerDomainEnvWhitespace(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "  42  ")
+	t.Setenv(dataplane.DomainEnvVar, "  42  ")
 
 	cfg := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1"}
 
@@ -144,7 +144,7 @@ func TestPeerRejectsCallerAboveMax(t *testing.T) {
 
 // TestPeerBadEnvChainsToNumError checks env parse errors chain.
 func TestPeerBadEnvChainsToNumError(t *testing.T) {
-	t.Setenv(transports.DomainEnvVar, "nope")
+	t.Setenv(dataplane.DomainEnvVar, "nope")
 
 	cfg := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1"}
 
@@ -189,7 +189,7 @@ func TestPeerConfigDomainValidation(t *testing.T) {
 
 // TestPeerRangeValidation checks unknown ranges are rejected.
 func TestPeerRangeValidation(t *testing.T) {
-	bad := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", Range: transports.DiscoveryRange(99)}
+	bad := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", Range: dataplane.DiscoveryRange(99)}
 
 	err := bad.Validate()
 	if err == nil {
@@ -208,14 +208,14 @@ func TestPeerRangeValidation(t *testing.T) {
 func TestPeerNotSetNormalized(t *testing.T) {
 	clearEnv(t)
 
-	cfg := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", Range: transports.DiscoveryRangeNotSet}
+	cfg := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", Range: dataplane.DiscoveryRangeNotSet}
 
 	normed, err := dds.NormalizePeerConfig(cfg)
 	if err != nil {
 		t.Fatalf("new peer: %v", err)
 	}
 
-	if got := normed.Range; got != transports.DiscoveryRangeSystemDefault {
+	if got := normed.Range; got != dataplane.DiscoveryRangeSystemDefault {
 		t.Fatalf("range = %v, want system_default", got)
 	}
 }
@@ -224,9 +224,9 @@ func TestPeerNotSetNormalized(t *testing.T) {
 func TestPeerResolveDiscoveryRange(t *testing.T) {
 	t.Parallel()
 
-	cfg := dds.PeerConfig{PeerAddress: "127.0.0.1", Range: transports.DiscoveryRangeSubnet}
+	cfg := dds.PeerConfig{PeerAddress: "127.0.0.1", Range: dataplane.DiscoveryRangeSubnet}
 
-	if got := cfg.ResolveDiscoveryRange(); got != transports.DiscoveryRangeSubnet {
+	if got := cfg.ResolveDiscoveryRange(); got != dataplane.DiscoveryRangeSubnet {
 		t.Fatalf("range = %v, want subnet", got)
 	}
 }

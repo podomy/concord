@@ -43,7 +43,7 @@ import (
 // from this facade value.
 //
 // Byte budget: core scopes to counts only. The count bound here must sit
-// alongside a byte cap enforced where samples are stored, in transports.
+// alongside a byte cap enforced where samples are stored, in dataplane.
 // One hundred large point clouds can still exceed memory, so transports
 // bound bytes in addition to counts; see transport byte cap tests. Slow
 // consumers hold at most capacity samples; overflow drops oldest, counts

@@ -31,7 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
 	"github.com/podomy/concord/internal/dataplane/dds/security/tokens"
@@ -199,7 +199,7 @@ type Receiver interface {
 // LocalParticipant is the local SPDP identity.
 //
 // GUID prefix is random per run. Domain is resolved through
-// transports.ResolveDomainID. Lease is fixed at construction.
+// dataplane.ResolveDomainID. Lease is fixed at construction.
 // Sequence starts at zero and increments per announce.
 // Announce ports default to zero, meaning legacy participant-zero ports;
 // SetAnnouncePorts pins the actually bound unicast ports so a second
@@ -228,7 +228,7 @@ type LocalParticipant struct {
 
 // NewLocalParticipant creates a local participant identity.
 //
-// It resolves callerDomain through transports.ResolveDomainID so
+// It resolves callerDomain through dataplane.ResolveDomainID so
 // CONCORD_DOMAIN_ID overrides the caller value, generates a random GUID
 // prefix, and pins the participant entity id. Lease must be positive.
 func NewLocalParticipant(callerDomain uint32, lease time.Duration) (*LocalParticipant, error) {
@@ -236,7 +236,7 @@ func NewLocalParticipant(callerDomain uint32, lease time.Duration) (*LocalPartic
 		return nil, fmt.Errorf("dds: lease %v must be positive: %w", lease, ErrInvalidLease)
 	}
 
-	resolved, err := transports.ResolveDomainID(callerDomain)
+	resolved, err := dataplane.ResolveDomainID(callerDomain)
 	if err != nil {
 		return nil, fmt.Errorf("dds: resolve domain: %w", err)
 	}
@@ -790,8 +790,8 @@ func encodeSPDPParams(params []rtps.Param) ([]byte, error) {
 
 // validatePacketHeader checks domain range, sequence, and GUID prefix.
 func validatePacketHeader(guid GUID, domain uint32, seq uint64) error {
-	if domain > transports.MaxDomainID {
-		return fmt.Errorf("dds: domain %d above maximum %d: %w", domain, transports.MaxDomainID, ErrInvalidSPDP)
+	if domain > dataplane.MaxDomainID {
+		return fmt.Errorf("dds: domain %d above maximum %d: %w", domain, dataplane.MaxDomainID, ErrInvalidSPDP)
 	}
 
 	if seq == 0 {
@@ -1307,8 +1307,8 @@ func announcementIdentity(params []rtps.Param) (GUID, uint32, error) {
 		return GUID{}, 0, err
 	}
 
-	if domain > transports.MaxDomainID {
-		return GUID{}, 0, fmt.Errorf("dds: domain %d above maximum %d: %w", domain, transports.MaxDomainID, ErrInvalidSPDP)
+	if domain > dataplane.MaxDomainID {
+		return GUID{}, 0, fmt.Errorf("dds: domain %d above maximum %d: %w", domain, dataplane.MaxDomainID, ErrInvalidSPDP)
 	}
 
 	return guid, domain, nil

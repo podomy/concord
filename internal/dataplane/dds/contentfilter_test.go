@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // stringFilterDesc is a std_msgs String style descriptor with one field.

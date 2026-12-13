@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/concord/internal/core"
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/core"
 )
 
 // TestListenerNotifyFansOut checks registration plus delivery plus removal.
@@ -127,8 +127,8 @@ func TestLife5ListenerTakeNextFansEachDelivery(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/fanout", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/fanout", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/fanout", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "one")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/fanout", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "two")})
 
 	if _, err := recv.Take(sink.frameAt(t, 0)); err != nil {
 		t.Fatalf("first take: %v", err)
@@ -181,7 +181,7 @@ func TestLife5ListenerDeadlineFiresOnce(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/dl", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/dl", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "hi")})
 	if _, err := recv.Take(sink.lastFrame(t)); err != nil {
 		t.Fatalf("take: %v", err)
 	}
@@ -231,12 +231,12 @@ func TestLife5ListenerLivelinessEdgeOnce(t *testing.T) {
 
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, guid, sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/edge", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "old")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/edge", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "old")})
 	if _, err := recv.Take(sink.lastFrame(t)); err == nil {
 		t.Fatalf("first expired take passed, want drop")
 	}
 
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/edge", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "older")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/edge", TypeName: "std_msgs__msg__String", Payload: encodeTestString(t, "older")})
 	if _, err := recv.Take(sink.lastFrame(t)); err == nil {
 		t.Fatalf("second expired take passed, want drop")
 	}

@@ -66,7 +66,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // Drop reason codes for content filter outcomes.

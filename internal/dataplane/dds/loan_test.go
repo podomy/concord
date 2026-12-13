@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // defaultLoanTestTimeout bounds channel receives in loan tests.
@@ -391,7 +391,7 @@ func loanFrame(t *testing.T, payload []byte) []byte {
 	t.Helper()
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/chatter", TypeName: "loan__msg__Eligible", Payload: payload})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/chatter", TypeName: "loan__msg__Eligible", Payload: payload})
 	return sink.lastFrame(t)
 }
 

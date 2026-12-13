@@ -10,7 +10,7 @@
 // duplicated, or forged hint changes timing only. The 5s ticker stays
 // the guarantee.
 //
-// NOTE: hints run on the in-tree Concord bus (bus, internal/dataplane).
+// NOTE: hints run on the in-tree dataplane (internal/dataplane/bus).
 // There is no external middleware dependency.
 package hints
 
@@ -22,7 +22,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/podomy/concord/bus"
+	"github.com/podomy/concord/internal/dataplane/bus"
 	"github.com/podomy/concord/internal/logs"
 )
 

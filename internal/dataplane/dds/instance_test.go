@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
-	"github.com/podomy/concord/internal/types"
+	"github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // sampleKeyedDesc registers a one-key fixture descriptor for instance tests.
@@ -77,7 +77,7 @@ func mustSampleKeyedFrame(t *testing.T, sink *recordingWriter, pub *Publisher, t
 	t.Helper()
 
 	before := sink.frameCount()
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: topic, TypeName: "sample_test__msg__Keyed", Payload: encodeSampleKey(t, seq)})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: topic, TypeName: "sample_test__msg__Keyed", Payload: encodeSampleKey(t, seq)})
 
 	return sink.frameAt(t, before)
 }

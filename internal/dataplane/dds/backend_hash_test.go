@@ -6,7 +6,7 @@ package dds
 import (
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // TestSedpTypeHashNavSatStatus checks the rest fallback for NavSatStatus.
@@ -80,7 +80,7 @@ func TestDeclarePublishWriterThreadsHash(t *testing.T) {
 
 	live := "RIHS01_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: "/fix",
 		TypeName:  "sensor_msgs__msg__NavSatStatus",
 		Payload:   []byte{1, 2, 3},
@@ -130,7 +130,7 @@ func TestDeclarePublishWriterStaticFallback(t *testing.T) {
 
 	backend := &Backend{}
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: "/status",
 		TypeName:  "sensor_msgs__msg__NavSatStatus",
 		Payload:   []byte{4, 5},
@@ -166,7 +166,7 @@ func TestDeclarePublishWriterUnknownMiss(t *testing.T) {
 
 	backend := &Backend{}
 
-	msg := transports.OutgoingMessage{
+	msg := dataplane.OutgoingMessage{
 		TopicName: "/unknown",
 		TypeName:  "sensor_msgs__msg__NotAType",
 		Payload:   []byte{6},

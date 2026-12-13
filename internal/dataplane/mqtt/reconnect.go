@@ -11,7 +11,7 @@ import (
 	"net"
 	"time"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 // Reconnect for the live MQTT session.
@@ -168,7 +168,7 @@ func (c *netConn) resume(life context.Context, raw net.Conn) error {
 		c.writeMu.Unlock()
 		c.closeQuietly(raw, "resume after close")
 
-		return fmt.Errorf("mqtt: resume after close: %w", transports.ErrBackendClosed)
+		return fmt.Errorf("mqtt: resume after close: %w", dataplane.ErrBackendClosed)
 	}
 
 	c.writeMu.Unlock()

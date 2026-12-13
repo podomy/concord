@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 )
 
 type PeerConfig struct {
@@ -21,7 +21,7 @@ type PeerConfig struct {
 	// PeerAddress is the address of the DDS peer.
 	PeerAddress string
 	// Range is the discovery range for JoinDiscovery.
-	Range transports.DiscoveryRange
+	Range dataplane.DiscoveryRange
 }
 
 // DefaultPeerConfig returns a PeerConfig with localhost defaults.
@@ -29,19 +29,19 @@ func DefaultPeerConfig() PeerConfig {
 	return PeerConfig{
 		DomainID:    0,
 		PeerAddress: DefaultPeerAddress,
-		Range:       transports.DiscoveryRangeSystemDefault,
+		Range:       dataplane.DiscoveryRangeSystemDefault,
 	}
 }
 
 // Validate checks the peer configuration for usable values.
 //
-// It rejects a domain above transports.MaxDomainID, an empty peer, and
+// It rejects a domain above dataplane.MaxDomainID, an empty peer, and
 // an unknown discovery range. DiscoveryRangeNotSet is accepted here and
 // normalized to SystemDefault by NormalizePeerConfig so the zero value
 // config still joins with a concrete range.
 func (c PeerConfig) Validate() error {
-	if c.DomainID > transports.MaxDomainID {
-		return fmt.Errorf("dds: domain id %d above maximum %d", c.DomainID, transports.MaxDomainID)
+	if c.DomainID > dataplane.MaxDomainID {
+		return fmt.Errorf("dds: domain id %d above maximum %d", c.DomainID, dataplane.MaxDomainID)
 	}
 
 	if strings.TrimSpace(c.PeerAddress) == "" {
@@ -49,11 +49,11 @@ func (c PeerConfig) Validate() error {
 	}
 
 	switch c.Range {
-	case transports.DiscoveryRangeNotSet,
-		transports.DiscoveryRangeOff,
-		transports.DiscoveryRangeLocalhost,
-		transports.DiscoveryRangeSubnet,
-		transports.DiscoveryRangeSystemDefault:
+	case dataplane.DiscoveryRangeNotSet,
+		dataplane.DiscoveryRangeOff,
+		dataplane.DiscoveryRangeLocalhost,
+		dataplane.DiscoveryRangeSubnet,
+		dataplane.DiscoveryRangeSystemDefault:
 	default:
 		return fmt.Errorf("dds: unknown discovery range %v", c.Range)
 	}
@@ -76,20 +76,20 @@ func (c PeerConfig) EffectivePeer() string {
 
 // ResolveDiscoveryRange returns the configured discovery range.
 //
-// It mirrors transports.ResolveDiscoveryRange so callers have one domain
+// It mirrors dataplane.ResolveDiscoveryRange so callers have one domain
 // and one range resolve path. No environment variable is consulted. NotSet
 // passes through unchanged here; NormalizePeerConfig normalizes it
 // to SystemDefault for the stored config.
-func (c PeerConfig) ResolveDiscoveryRange() transports.DiscoveryRange {
-	return transports.ResolveDiscoveryRange(c.Range)
+func (c PeerConfig) ResolveDiscoveryRange() dataplane.DiscoveryRange {
+	return dataplane.ResolveDiscoveryRange(c.Range)
 }
 
 // NormalizePeerConfig validates the configuration and returns it normalized.
 //
-// It resolves the domain through transports.ResolveDomainID so CONCORD_DOMAIN_ID
+// It resolves the domain through dataplane.ResolveDomainID so CONCORD_DOMAIN_ID
 // overrides the caller value, trims the peer, and normalizes
 // DiscoveryRangeNotSet to DiscoveryRangeSystemDefault. A caller DomainID
-// above transports.MaxDomainID is rejected even when the environment is
+// above dataplane.MaxDomainID is rejected even when the environment is
 // unset.
 func NormalizePeerConfig(cfg PeerConfig) (PeerConfig, error) {
 	err := cfg.Validate()
@@ -97,15 +97,15 @@ func NormalizePeerConfig(cfg PeerConfig) (PeerConfig, error) {
 		return PeerConfig{}, fmt.Errorf("dds: invalid peer config: %w", err)
 	}
 
-	resolved, err := transports.ResolveDomainID(cfg.DomainID)
+	resolved, err := dataplane.ResolveDomainID(cfg.DomainID)
 	if err != nil {
 		return PeerConfig{}, fmt.Errorf("dds: resolve domain: %w", err)
 	}
 
 	cfg.DomainID = resolved
 	cfg.PeerAddress = cfg.EffectivePeer()
-	if cfg.Range == transports.DiscoveryRangeNotSet {
-		cfg.Range = transports.DiscoveryRangeSystemDefault
+	if cfg.Range == dataplane.DiscoveryRangeNotSet {
+		cfg.Range = dataplane.DiscoveryRangeSystemDefault
 	}
 
 	return cfg, nil

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	transports "github.com/podomy/concord/internal/dataplane"
+	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 )
 
@@ -362,7 +362,7 @@ func TestSecurityConfigMatrix(t *testing.T) {
 func TestSecuredReceiverStaysHealthy(t *testing.T) {
 	sink := &recordingWriter{}
 	pub := mustNewPublisher(t, testWriterGUID(), sink)
-	mustPublish(t, pub, transports.OutgoingMessage{TopicName: "/sec_health", TypeName: "std_msgs__msg__String", Payload: []byte("ok")})
+	mustPublish(t, pub, dataplane.OutgoingMessage{TopicName: "/sec_health", TypeName: "std_msgs__msg__String", Payload: []byte("ok")})
 
 	recv := NewDataReceiver()
 
