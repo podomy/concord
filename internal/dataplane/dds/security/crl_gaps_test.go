@@ -110,3 +110,62 @@ func TestSecGapsCRLReloadacc9(t *testing.T) {
 		t.Fatalf("rotated CRL must refuse revoked peer, got %v", err)
 	}
 }
+
+// An expired CRL fails closed at load: a lapsed list can hide
+// revocations that happened after it stopped being refreshed.
+func TestSecGapsCRLExpiredRefused(t *testing.T) {
+	t.Parallel()
+
+	ca, caKey, caPEM := auditCA(t, "gaps-crl-expired-ca")
+	_, _, localPEM := auditLeaf(t, ca, caKey, "local", 240)
+
+	dir := t.TempDir()
+	caPath := writeGapsFile(t, dir, "ca.pem", caPEM)
+	certPath := writeGapsFile(t, dir, "cert.pem", localPEM)
+	keyPath := writeGapsFile(t, dir, "key.pem", localPEM)
+
+	govSigned, err := access.SignEnvelope(auditGovernance(), ca, caKey)
+	if err != nil {
+		t.Fatalf("sign gov: %v", err)
+	}
+	govPath := writeGapsFile(t, dir, "governance.xml", govSigned)
+
+	before, after := auditValidity()
+	allowPerms := []byte(`<permissions><grant name="peer"><subject_name>CN=peer</subject_name>` +
+		`<validity><not_before>` + before + `</not_before><not_after>` + after + `</not_after></validity>` +
+		`<allow_rule><domains><id>0</id></domains><topics><topic>rt/chatter</topic></topics></allow_rule>` +
+		`</grant></permissions>`)
+	permsSigned, err := access.SignEnvelope(allowPerms, ca, caKey)
+	if err != nil {
+		t.Fatalf("sign perms: %v", err)
+	}
+	permsPath := writeGapsFile(t, dir, "permissions.xml", permsSigned)
+
+	staleCRL, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now().Add(-48 * time.Hour),
+		NextUpdate: time.Now().Add(-time.Hour),
+	}, ca, caKey)
+	if err != nil {
+		t.Fatalf("create CRL: %v", err)
+	}
+	crlPath := writeGapsFile(t, dir, "crl.pem", pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: staleCRL}))
+
+	suite, err := NewSuite(SuiteConfig{
+		Enabled:                 true,
+		IdentityCertificatePath: certPath,
+		IdentityPrivateKeyPath:  keyPath,
+		PermissionsCAPath:       caPath,
+		GovernancePath:          govPath,
+		PermissionsDocumentPath: permsPath,
+		CRLPath:                 crlPath,
+	})
+	if err != nil {
+		t.Fatalf("new suite: %v", err)
+	}
+
+	_, _, peerPEM := auditLeaf(t, ca, caKey, "peer", 241)
+	if err := suite.AuthenticatePeer("audit-peer", peerPEM); err == nil {
+		t.Fatal("expired CRL accepted at authenticate")
+	}
+}
