@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"sync"
@@ -1732,5 +1733,74 @@ func TestQoS2WriteFailureKeepsInflight(t *testing.T) {
 
 	if !kept {
 		t.Fatalf("qos2 write failure abandoned the slot, want kept for resume")
+	}
+}
+
+// Inbound QoS 2 tracking is bounded: a broker that publishes forever
+// without PUBREL stops growing the set, while acks and enqueueing
+// continue for every id.
+func TestReceiveQoS2CapsTrackedIDs(t *testing.T) {
+	t.Parallel()
+
+	conn := &netConn{
+		version:  Version5,
+		qos2recv: make(map[uint16]struct{}),
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+
+	for id := 1; id <= maxQoS2Recv+10; id++ {
+		conn.receiveQoS2(PublishPacket{Topic: "concord/0/rt/a", QoS: 2, PacketID: uint16(id)})
+	}
+
+	conn.mu.Lock()
+	tracked := len(conn.qos2recv)
+	conn.mu.Unlock()
+	if tracked != maxQoS2Recv {
+		t.Fatalf("tracked = %d, want cap %d", tracked, maxQoS2Recv)
+	}
+}
+
+// Close wipes the password and will payload so session secrets do not
+// linger in heap memory after teardown.
+func TestCloseZeroesSecrets(t *testing.T) {
+	t.Parallel()
+
+	_, stop := context.WithCancel(context.Background())
+	client, server := net.Pipe()
+	defer server.Close() //nolint:errcheck // best-effort test cleanup
+	go func() {
+		_, _ = io.Copy(io.Discard, server) //nolint:errcheck // drain only, goodbye bytes unchecked
+	}()
+	conn := &netConn{
+		conn: client,
+		connect: ConnectOptions{
+			Username:    "fleet",
+			Password:    []byte("s3cret"),
+			WillTopic:   "fleet/down",
+			WillPayload: []byte("gone"),
+		},
+		stop:     stop,
+		pingStop: make(chan struct{}),
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+		qos2recv: make(map[uint16]struct{}),
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	for i, b := range conn.connect.Password {
+		if b != 0 {
+			t.Fatalf("password byte %d not cleared: %x", i, b)
+		}
+	}
+	for i, b := range conn.connect.WillPayload {
+		if b != 0 {
+			t.Fatalf("will payload byte %d not cleared: %x", i, b)
+		}
+	}
+	if conn.connect.Username != "fleet" {
+		t.Fatalf("username = %q, want fleet (only secrets are wiped)", conn.connect.Username)
 	}
 }

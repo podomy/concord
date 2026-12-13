@@ -111,6 +111,8 @@ type netConn struct {
 	inflight map[uint16]pendingPublish
 	// qos2recv tracks inbound QoS 2 packet ids awaiting PUBREL so a
 	// redelivered PUBLISH resends PUBREC without a second enqueue.
+	// Bounded below: a broker that publishes forever without PUBREL
+	// cannot grow it without bound.
 	qos2recv map[uint16]struct{}
 	// lastRecv holds the last inbound packet time as unix nanos for
 	// the half-open watchdog.
@@ -991,6 +993,13 @@ func (c *netConn) Receive(ctx context.Context) (ConnMessage, error) {
 // while Close holds reconMu across goodbye plus socket close (the swap
 // itself additionally takes writeMu, but the socket close here does
 // not, so writeMu is not the exclusion lock).
+// clearBytes zeroes b in place. It limits how long secrets linger in
+// heap memory after Close; copies handed out earlier are the caller's
+// responsibility.
+func clearBytes(b []byte) {
+	clear(b)
+}
+
 func (c *netConn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -1001,6 +1010,8 @@ func (c *netConn) Close() error {
 
 	c.closed = true
 	c.failWaitersLocked(fmt.Errorf("mqtt: close: %w", dataplane.ErrBackendClosed))
+	clearBytes(c.connect.Password)
+	clearBytes(c.connect.WillPayload)
 	c.mu.Unlock()
 
 	c.stop()

@@ -202,6 +202,15 @@ type Properties struct {
 // section of tiny pairs allocates millions of entries and OOMs.
 const maxExtraProps = 32
 
+// maxPropSectionBytes caps one decoded property section at 64 KiB:
+// enough for hundreds of user properties while bounding one malicious
+// section. maxPropPairs caps the pair count for the same reason; decode
+// cost stays linear in bounded input.
+const (
+	maxPropSectionBytes = 64 << 10
+	maxPropPairs        = 256
+)
+
 // encodeProperties renders user properties with a leading length varint.
 //
 // An empty property set encodes as a single zero byte. Each pair
@@ -284,10 +293,17 @@ func decodeProperties(buf []byte) (Properties, int, error) {
 		return Properties{}, 0, fmt.Errorf("mqtt: properties length %d exceeds %d", length, len(rest))
 	}
 
+	if length > maxPropSectionBytes {
+		return Properties{}, 0, fmt.Errorf("mqtt: properties section %d bytes above maximum %d", length, maxPropSectionBytes)
+	}
+
 	body := rest[:length]
 	var props Properties
 
-	for len(body) > 0 {
+	for pairs := 0; len(body) > 0; pairs++ {
+		if pairs >= maxPropPairs {
+			return Properties{}, 0, fmt.Errorf("mqtt: properties exceed maximum %d pairs", maxPropPairs)
+		}
 		consumed, err := decodePropertyPair(body, &props)
 		if err != nil {
 			return Properties{}, 0, err
@@ -518,7 +534,10 @@ func skipPropValue(id uint32, buf []byte) (int, error) {
 func checkPropsAllowed(packetType byte, props []byte) error {
 	rest := props
 
-	for len(rest) > 0 {
+	for pairs := 0; len(rest) > 0; pairs++ {
+		if pairs >= maxPropPairs {
+			return fmt.Errorf("mqtt: ack properties exceed maximum %d pairs", maxPropPairs)
+		}
 		id, used, err := decodeVarint(rest)
 		if err != nil {
 			return err
