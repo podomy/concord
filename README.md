@@ -10,19 +10,17 @@ Concord is the AP coordination runtime for robots that operate where links die. 
 
 Proven by a 33-scenario kill, partition, and reunion suite, green end to end.
 
-## Why host processes, not containers
+## How it runs
 
 Concord runs workloads as host processes from staged binaries, with no container runtime. Specs carry content digests only; file bytes and image layers sync peer to peer as chunks through the blob store, and pulls stream to disk with flat memory. See `docs/overview`, `docs/devices`, `docs/blob`, and `docs/files`.
 
-Tradeoff: to run your binaries, make sure each host has everything those binaries need. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
+To run your binaries, make sure each host has everything those binaries need. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
 
 **Concord ships as a native binary only. Deploy it directly on the host; do not run it in a container.** No container images are published.
 
+## Docs
+
 Full docs live in [docs/](/docs).
-
-## Commercial Licensing
-
-Commercial licenses are available. See [podomy.com/projects](https://podomy.com/projects/) for pricing, or contact [contact@podomy.com](mailto:contact@podomy.com).
 
 ## SDK
 
@@ -31,6 +29,10 @@ The SDK lives in [podomy/concord-sdk](https://github.com/podomy/concord-sdk), li
 ## Contributing
 
 Concord takes no pull requests or GitHub Issues. Propose first, patch second, both by email to [contact@podomy.com](mailto:contact@podomy.com): an RFC describing the problem, then a `git format-patch` series.
+
+## Commercial Licensing
+
+Commercial licenses are available. See [podomy.com/projects](https://podomy.com/projects/) for pricing, or contact [contact@podomy.com](mailto:contact@podomy.com).
 
 ## License
 
