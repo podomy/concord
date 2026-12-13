@@ -12,8 +12,8 @@ import (
 	"hash/fnv"
 	"strings"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/types"
 )
 
 // Service wire mapping for DDS request plus reply topics.

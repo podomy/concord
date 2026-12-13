@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/types"
 )
 
 // TestGapsDefaultDenyacc9 pins default-deny for uncovered topics.

@@ -2,6 +2,11 @@ Changelog
 
 Unreleased
 
+- Hint bus is in-tree: the DDS plus MQTT backend (bus,
+  internal/transports, internal/core, internal/types) merged from
+  weld history with ROS interop removed and CONCORD_DOMAIN_ID
+  replacing ROS_DOMAIN_ID. No external middleware dependency.
+
 - Device scan passes only character and block devices: a FIFO under
   /dev used to reach the cgroup program and fail compilation for
   every container on that host. Pinned by test.

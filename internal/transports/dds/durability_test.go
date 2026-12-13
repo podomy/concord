@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/podomy/weld/internal/core"
+	"github.com/podomy/concord/internal/core"
 )
 
 // TestDurabilityServiceGolden pins the exact wire bytes for Cyclone defaults.

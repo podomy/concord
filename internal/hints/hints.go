@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-// Package hints carries near instant pull hints over the weld bus.
+// Package hints carries near instant pull hints over the Concord bus.
 //
 // A hint is a tap on the shoulder, not data. The publisher appends a
 // journal event locally, then publishes the origin plus tip event id on
@@ -10,10 +10,8 @@
 // duplicated, or forged hint changes timing only. The 5s ticker stays
 // the guarantee.
 //
-// NOTE: production builds must replace github.com/podomy/weld with a
-// versioned tag or a vendored copy. The go.mod replace to ../weld is a
-// local development pointer only and does not reproduce in clean
-// checkouts.
+// NOTE: hints run on the in-tree Concord bus (bus, internal/transports).
+// There is no external middleware dependency.
 package hints
 
 import (
@@ -23,8 +21,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/podomy/weld/bus"
 
+	"github.com/podomy/concord/bus"
 	"github.com/podomy/concord/internal/logs"
 )
 

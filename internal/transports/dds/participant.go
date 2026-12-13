@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/podomy/weld/internal/core"
+	"github.com/podomy/concord/internal/core"
 )
 
 // Manual-by-participant liveliness with assert paths, DDS 1.4 section 2.2.3.8.

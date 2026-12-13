@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // Kind names the ROS traffic class carried on one MQTT topic.
@@ -79,7 +79,7 @@ func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (stri
 // means the default weld root. The result round trips through EncodeTopic.
 // Wildcards, whitespace, bad domains, unknown kinds, and prefix mismatches
 // all return errors.
-func DecodeTopic(prefix string, mqttTopic string) (uint32, Kind, string, error) {
+func DecodeTopic(prefix, mqttTopic string) (uint32, Kind, string, error) {
 	rest, err := splitTopicPrefix(prefix, mqttTopic, 2)
 	if err != nil {
 		return 0, "", "", err
@@ -324,7 +324,7 @@ func EncodeDiscoveryTopic(prefix string, domain uint32, participant string, kind
 }
 
 // DecodeDiscoveryTopic parses one retained discovery topic.
-func DecodeDiscoveryTopic(prefix string, mqttTopic string) (uint32, string, Kind, string, error) {
+func DecodeDiscoveryTopic(prefix, mqttTopic string) (uint32, string, Kind, string, error) {
 	rest, err := splitTopicPrefix(prefix, mqttTopic, 4)
 	if err != nil {
 		return 0, "", "", "", err

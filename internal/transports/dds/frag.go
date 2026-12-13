@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // Fragment reassembly for DATA_FRAG on the user path.

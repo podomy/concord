@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // DDS 1.4 sample info for every take path, section 2.2.2.5.

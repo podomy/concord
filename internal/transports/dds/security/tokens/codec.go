@@ -169,7 +169,7 @@ func decodeString(raw []byte, off int) (string, int, error) {
 }
 
 // encodeBytes appends one length prefixed byte vector with pad.
-func encodeBytes(out []byte, value []byte) ([]byte, error) {
+func encodeBytes(out, value []byte) ([]byte, error) {
 	if len(value) > maxBytesLen {
 		return nil, fmt.Errorf("tokens: bytes length %d above %d: %w", len(value), maxBytesLen, ErrTokenTooLarge)
 	}

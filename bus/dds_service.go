@@ -6,8 +6,8 @@ package bus
 import (
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/dds"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/transports/dds"
+	"github.com/podomy/concord/internal/types"
 )
 
 // DDSServiceRole selects the DDS service direction for one call.

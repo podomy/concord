@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // Sentinel errors for transform failures.

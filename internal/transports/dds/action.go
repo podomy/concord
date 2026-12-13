@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/types"
 )
 
 // DDS action wire mapping for ROS 2 actions.

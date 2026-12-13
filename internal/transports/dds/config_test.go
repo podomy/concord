@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds"
 )
 
 // clearEnv unsets the domain variable for the duration of a test.
@@ -98,7 +98,7 @@ func TestPeerAddressAcceptsRemote(t *testing.T) {
 	}
 }
 
-// TestNormalizePeerDomainEnvOverride checks ROS_DOMAIN_ID wins.
+// TestNormalizePeerDomainEnvOverride checks CONCORD_DOMAIN_ID wins.
 func TestNormalizePeerDomainEnvOverride(t *testing.T) {
 	t.Setenv(transports.DomainEnvVar, "42")
 

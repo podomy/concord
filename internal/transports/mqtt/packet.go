@@ -102,7 +102,7 @@ func encodeBinary(data []byte) ([]byte, error) {
 }
 
 // encodeFixedHeader renders one fixed header plus remaining length.
-func encodeFixedHeader(packetType byte, flags byte, remaining int) ([]byte, error) {
+func encodeFixedHeader(packetType, flags byte, remaining int) ([]byte, error) {
 	if remaining < 0 || uint64(remaining) > maxVarint {
 		return nil, fmt.Errorf("mqtt: remaining length %d out of range", remaining)
 	}
@@ -420,7 +420,7 @@ func checkPublishArgs(version Version, topic string, packetID uint16, qos byte, 
 // front: unknown versions, QoS above 2, empty topics, zero packet ids
 // on QoS 1 and 2, DUP on QoS 0, and extra user properties on 3.1.1
 // (which has nowhere to carry them).
-func EncodePublishDup(version Version, topic string, packetID uint16, qos byte, retained bool, dup bool, props Properties, payload []byte) ([]byte, error) {
+func EncodePublishDup(version Version, topic string, packetID uint16, qos byte, retained, dup bool, props Properties, payload []byte) ([]byte, error) {
 	if err := checkPublishArgs(version, topic, packetID, qos, dup); err != nil {
 		return nil, err
 	}

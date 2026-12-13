@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
 )
 
 // TestSecGapsCRLReloadacc9 pins CRL rotation flipping authentication.

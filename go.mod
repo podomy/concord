@@ -8,7 +8,6 @@ require (
 	github.com/hashicorp/memberlist v0.5.4
 	github.com/miekg/dns v1.1.72
 	github.com/podomy/concord-sdk v1.2.0
-	github.com/podomy/weld v0.1.2
 	github.com/vishvananda/netlink v1.3.1
 	go.etcd.io/bbolt v1.5.0
 	golang.org/x/crypto v0.53.0

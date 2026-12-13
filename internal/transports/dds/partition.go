@@ -21,7 +21,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // Partition QoS wire and validation limits.

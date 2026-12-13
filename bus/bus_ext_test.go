@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/bus"
+	"github.com/podomy/concord/bus"
 )
 
 // TestForwardOnceInMemory checks one bridged sample between backends.

@@ -27,8 +27,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/types"
 )
 
 // Keyed RTPS entity kinds.

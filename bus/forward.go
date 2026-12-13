@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // ForwardOnce takes one message from src and publishes it to dst.
@@ -16,7 +16,7 @@ import (
 // stay requests and replies stay replies, so services bridge without a
 // second path. The returned message is the sample that was forwarded.
 // Context cancellation aborts either leg and reports ctx.Err.
-func ForwardOnce(ctx context.Context, src Backend, dst Backend) (IncomingMessage, error) {
+func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error) {
 	msg, err := transports.ForwardOnce(ctx, src, dst)
 	if err != nil {
 		return IncomingMessage{}, fmt.Errorf("bus: forward once: %w", err)
@@ -31,7 +31,7 @@ func ForwardOnce(ctx context.Context, src Backend, dst Backend) (IncomingMessage
 // iteration instead of hanging the loop. Context cancellation ends the
 // loop and reports ctx.Err. Any other take or publish error ends the loop
 // with a wrapped error naming the failed leg.
-func ForwardLoop(ctx context.Context, src Backend, dst Backend) error {
+func ForwardLoop(ctx context.Context, src, dst Backend) error {
 	err := transports.ForwardLoop(ctx, src, dst)
 	if err != nil {
 		return fmt.Errorf("bus: forward loop: %w", err)

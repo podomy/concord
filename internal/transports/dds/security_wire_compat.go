@@ -10,8 +10,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	"github.com/podomy/weld/internal/transports/dds/security/crypto"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/security/crypto"
 )
 
 // DDS-SECURITY submessage wire compat: SEC_PREFIX/BODY/POSTFIX triple

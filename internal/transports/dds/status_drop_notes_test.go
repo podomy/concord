@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // TestTakeDropNotesRequestedDeadline checks deadline drops update status.

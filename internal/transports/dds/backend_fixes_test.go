@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	"github.com/podomy/weld/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
 )
 
 // TestCanonicalBackendIdentity pins the unmangled lookup scheme per 9.3.2.

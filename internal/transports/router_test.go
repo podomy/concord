@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // errRouterTakeEmpty marks a fake with no queued message.

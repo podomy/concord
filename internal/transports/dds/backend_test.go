@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
 )
 
 // clearBackendEnv unsets the domain variable for deterministic tests.

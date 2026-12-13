@@ -23,11 +23,11 @@ import (
 )
 
 // DomainEnvVar names the environment variable carrying the DDS domain id.
-const DomainEnvVar = "ROS_DOMAIN_ID"
+const DomainEnvVar = "CONCORD_DOMAIN_ID"
 
-// MaxDomainID is the largest accepted domain id on the ROS wire.
+// MaxDomainID is the largest accepted domain id on the wire.
 //
-// ROS 2 restricts ROS_DOMAIN_ID to 0 through 101 inclusive. Values above
+// Concord restricts CONCORD_DOMAIN_ID to 0 through 101 inclusive. Values above
 // this maximum are rejected as out of range.
 const MaxDomainID uint32 = 101
 
@@ -43,7 +43,7 @@ var ErrStaleGeneration = errors.New("transports: stale generation")
 // DomainConfig carries the configured domain id for a participant.
 //
 // The actual domain id is resolved from the environment at startup. When
-// ROS_DOMAIN_ID is unset or empty the caller value in DomainID is kept.
+// CONCORD_DOMAIN_ID is unset or empty the caller value in DomainID is kept.
 // Otherwise the environment value must be an integral decimal in range
 // 0 through MaxDomainID.
 type DomainConfig struct {
@@ -54,7 +54,7 @@ type DomainConfig struct {
 
 // Resolve returns the actual domain id for the receiver.
 //
-// It reads ROS_DOMAIN_ID and keeps the configured value when the variable
+// It reads CONCORD_DOMAIN_ID and keeps the configured value when the variable
 // is unset or empty. Both the caller value and the environment value must
 // be at most MaxDomainID.
 func (c DomainConfig) Resolve() (uint32, error) {
@@ -68,7 +68,7 @@ func (c DomainConfig) Resolve() (uint32, error) {
 
 // ResolveDomainID resolves the actual domain id for a caller value.
 //
-// When ROS_DOMAIN_ID is unset or empty it returns caller unchanged.
+// When CONCORD_DOMAIN_ID is unset or empty it returns caller unchanged.
 // Otherwise it trims surrounding whitespace, strips one optional leading
 // plus, and parses the rest as base 10 decimal. A spaced plus such as
 // "  +42  " parses as 42. Zero padded decimal such as 042 parses as 42.

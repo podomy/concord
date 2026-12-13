@@ -6,7 +6,7 @@ package dds
 import (
 	"sync"
 
-	"github.com/podomy/weld/internal/core"
+	"github.com/podomy/concord/internal/core"
 )
 
 // Deadline and liveliness statuses with counters, DDS 1.4 section 2.2.4.

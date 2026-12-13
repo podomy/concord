@@ -8,7 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // TestKxSealRoundtrip pins 9.5.1.9 plus 10.5.2.1.2: volatile seals with Kx.

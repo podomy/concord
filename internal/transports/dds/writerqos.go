@@ -24,8 +24,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // Writer QoS PID values not present in rtps/pid.go.

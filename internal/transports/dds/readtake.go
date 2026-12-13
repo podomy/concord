@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/types"
 )
 
 // Read and take variants with conditions, DDS 1.4 sections 2.2.2.5.8-9.
@@ -584,7 +584,7 @@ func (c *QueryCondition) matches(sample SampledMessage) bool {
 //
 // It compares live instance view so viewed instances no longer match
 // new-only triggers.
-func (st *readerState) queryLife5ViewPassLocked(handle [16]byte, fallback ViewStateKind, want ViewStateKind) bool {
+func (st *readerState) queryLife5ViewPassLocked(handle [16]byte, fallback, want ViewStateKind) bool {
 	if want == ViewStateAny {
 		return true
 	}

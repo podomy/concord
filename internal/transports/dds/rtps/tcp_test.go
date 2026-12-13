@@ -6,7 +6,7 @@ package rtps_test
 import (
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // tcpTestPrefix returns a fixed GUID prefix for TCP framing tests.

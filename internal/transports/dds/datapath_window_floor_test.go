@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/types"
 )
 
 // frameWithSeq builds one valid DATA frame for guid at seq.

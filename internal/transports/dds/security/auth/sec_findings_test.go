@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // TestSecInitiatorDefaultDeny pins unsigned emission denied by default.

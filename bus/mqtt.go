@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/podomy/weld/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/transports/mqtt"
 )
 
 // Conn hides the real MQTT broker behind a small testable surface.
@@ -115,7 +115,7 @@ func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (stri
 //
 // The prefix argument is normalized the same way as EncodeTopic so empty
 // means the default weld root. The result round trips through EncodeTopic.
-func DecodeTopic(prefix string, mqttTopic string) (uint32, Kind, string, error) {
+func DecodeTopic(prefix, mqttTopic string) (uint32, Kind, string, error) {
 	domain, kind, rosTopic, err := mqtt.DecodeTopic(prefix, mqttTopic)
 	if err != nil {
 		return 0, "", "", fmt.Errorf("bus: decode mqtt topic: %w", err)
@@ -138,7 +138,7 @@ func EncodeDiscoveryTopic(prefix string, domain uint32, participant string, kind
 }
 
 // DecodeDiscoveryTopic parses one retained discovery topic.
-func DecodeDiscoveryTopic(prefix string, mqttTopic string) (uint32, string, Kind, string, error) {
+func DecodeDiscoveryTopic(prefix, mqttTopic string) (uint32, string, Kind, string, error) {
 	domain, participant, kind, rosTopic, err := mqtt.DecodeDiscoveryTopic(prefix, mqttTopic)
 	if err != nil {
 		return 0, "", "", "", fmt.Errorf("bus: decode mqtt discovery topic: %w", err)
@@ -161,7 +161,7 @@ func NormalizePrefix(prefix string) string {
 // The client role publishes requests and the server role publishes replies.
 // The payload is opaque service bytes. Requires a prior JoinDiscovery and
 // an MQTT backend; other backends report an error.
-func PublishService(ctx context.Context, backend Backend, service string, typeName string, role ServiceRole, payload []byte, typeHash string) error {
+func PublishService(ctx context.Context, backend Backend, service, typeName string, role ServiceRole, payload []byte, typeHash string) error {
 	mb, err := mqttBackend(backend)
 	if err != nil {
 		return err
@@ -198,7 +198,7 @@ func TakeService(ctx context.Context, backend Backend, role ServiceRole) (Servic
 //
 // Kind selects the rt, rq, or rr leg the endpoint serves. Requires a prior
 // JoinDiscovery and an MQTT backend; other backends report an error.
-func AnnounceEndpoint(ctx context.Context, backend Backend, participant string, kind Kind, rosTopic string, typeName string, typeHash string) error {
+func AnnounceEndpoint(ctx context.Context, backend Backend, participant string, kind Kind, rosTopic, typeName, typeHash string) error {
 	mb, err := mqttBackend(backend)
 	if err != nil {
 		return err

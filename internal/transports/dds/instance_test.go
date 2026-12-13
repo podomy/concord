@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/types"
 )
 
 // sampleKeyedDesc registers a one-key fixture descriptor for instance tests.

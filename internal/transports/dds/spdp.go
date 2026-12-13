@@ -31,10 +31,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
-	"github.com/podomy/weld/internal/transports/dds/security/tokens"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/transports/dds/security/tokens"
 )
 
 // DefaultLeaseDuration is the default SPDP participant lease.
@@ -229,7 +229,7 @@ type LocalParticipant struct {
 // NewLocalParticipant creates a local participant identity.
 //
 // It resolves callerDomain through transports.ResolveDomainID so
-// ROS_DOMAIN_ID overrides the caller value, generates a random GUID
+// CONCORD_DOMAIN_ID overrides the caller value, generates a random GUID
 // prefix, and pins the participant entity id. Lease must be positive.
 func NewLocalParticipant(callerDomain uint32, lease time.Duration) (*LocalParticipant, error) {
 	if lease <= 0 {
@@ -905,7 +905,7 @@ func MarshalAlivePacket(guid GUID, domain uint32, seq uint64, lease time.Duratio
 // It carries GUID, version, vendor, domain, lease, builtin set and QoS,
 // manual count, enclave user data, plus unicast and multicast locators
 // so both alive marshal paths share one layout.
-func spdpAliveParams(guid GUID, domainRaw [4]byte, leaseRaw [8]byte, besRaw [4]byte, builtinQosRaw [4]byte, manualRaw [4]byte, userdataRaw []byte, advertise, group net.IP, metaPort, defaultPort, metaMCPort, defaultMCPort int) []rtps.Param {
+func spdpAliveParams(guid GUID, domainRaw [4]byte, leaseRaw [8]byte, besRaw, builtinQosRaw, manualRaw [4]byte, userdataRaw []byte, advertise, group net.IP, metaPort, defaultPort, metaMCPort, defaultMCPort int) []rtps.Param {
 	return []rtps.Param{
 		{ID: rtps.PIDParticipantGUID, Value: guidBytes(guid)},
 		{ID: rtps.PIDProtocolVersion, Value: []byte{protocolMajor, protocolMinor, 0x00, 0x00}},

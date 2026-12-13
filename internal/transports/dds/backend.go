@@ -19,13 +19,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
-	"github.com/podomy/weld/internal/transports/dds/security/access"
-	"github.com/podomy/weld/internal/transports/dds/security/auth"
-	"github.com/podomy/weld/internal/transports/dds/security/crypto"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/auth"
+	"github.com/podomy/concord/internal/transports/dds/security/crypto"
 )
 
 // Default announcement intervals for discovery loops.
@@ -3790,7 +3790,7 @@ func knownInvalidSubmessage(sub rtps.RawSubmessage) bool {
 // the struct holds Major/Minor/Vendor only with no prefix bytes, so there
 // is no identity to thread on this form. There is no identity
 // override to thread on this form.
-func handleInfoSrc(sub rtps.RawSubmessage) (handled bool, invalid bool) {
+func handleInfoSrc(sub rtps.RawSubmessage) (handled, invalid bool) {
 	if sub.ID != rtps.SubmessageInfoSrc {
 		return false, false
 	}
@@ -4318,7 +4318,7 @@ func decodeDataOnce(sub rtps.RawSubmessage) (*rtps.Data, bool) {
 // It reports handled for a valid INFO_SRC to skip, and invalid for a
 // malformed INFO_SRC or other known invalid submessage to drop the rest
 // per 8.3.4.1 rule 6 (fail-closed).
-func preHandleUserSub(sub rtps.RawSubmessage) (handled bool, invalid bool) {
+func preHandleUserSub(sub rtps.RawSubmessage) (handled, invalid bool) {
 	if sub.ID == rtps.SubmessageInfoSrc {
 		return handleInfoSrc(sub)
 	}

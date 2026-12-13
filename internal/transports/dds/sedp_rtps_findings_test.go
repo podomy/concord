@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // mustHEFramed returns one framed empty RTPS_HE for placement tests.

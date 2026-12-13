@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
 )
 
 // writerQoSTestTopic plus peers scope every golden and refusal.

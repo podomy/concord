@@ -32,8 +32,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
 )
 
 // DDS Security discovery parameter ids.

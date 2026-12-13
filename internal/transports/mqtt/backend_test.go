@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/transports/mqtt"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/transports/mqtt"
 )
 
 // testConfig returns a minimal valid config for contract tests.

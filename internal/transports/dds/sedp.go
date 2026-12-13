@@ -44,9 +44,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
 )
 
 // SEDP RTPS framing constants.

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds"
+	"github.com/podomy/concord/internal/transports/dds"
 )
 
 // mustTopic maps a ROS topic and fails the test on error.

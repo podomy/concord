@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // TestEvictWriterClearsDeliveredForGuidReuse checks GUID reuse restarts clean.

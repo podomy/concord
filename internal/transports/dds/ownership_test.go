@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/core"
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/core"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // ownershipWriters returns two ordered writer GUIDs for arbitration tests.

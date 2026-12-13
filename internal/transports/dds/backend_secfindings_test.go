@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
-	"github.com/podomy/weld/internal/transports/dds/security/access"
-	"github.com/podomy/weld/internal/transports/dds/security/crypto"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/crypto"
 )
 
 // TestSecTripleAuthBeforeDecrypt pins 9.4.2.4: unauthenticated senders drop

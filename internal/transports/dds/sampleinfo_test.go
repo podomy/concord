@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // mustSampleFrame publishes one message and returns its DATA frame.

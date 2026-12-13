@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // Retained discovery for the MQTT backend.

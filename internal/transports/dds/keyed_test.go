@@ -9,8 +9,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/types"
 )
 
 // keyedFlatPayload builds the flat keyed sample: seq u32, label string, count i32.

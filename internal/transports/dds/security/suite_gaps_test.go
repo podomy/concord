@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/security/access"
-	"github.com/podomy/weld/internal/transports/dds/security/auth"
+	"github.com/podomy/concord/internal/transports/dds/security/access"
+	"github.com/podomy/concord/internal/transports/dds/security/auth"
 )
 
 // stubHandshake implements HandshakeReporter for wiring tests.

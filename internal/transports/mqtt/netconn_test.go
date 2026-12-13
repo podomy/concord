@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
+	"github.com/podomy/concord/internal/transports"
 )
 
 // fakeBroker is a scripted TCP broker for wire level tests.

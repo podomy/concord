@@ -9,8 +9,8 @@ import (
 	"crypto/cipher"
 	"testing"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	"github.com/podomy/weld/internal/transports/dds/security/crypto"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	"github.com/podomy/concord/internal/transports/dds/security/crypto"
 )
 
 // TestGHASHMatchesStdlib pins GMAC creation against AES-GCM verification.

@@ -66,7 +66,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/types"
 )
 
 // Drop reason codes for content filter outcomes.

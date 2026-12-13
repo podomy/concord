@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports/dds/rtps"
-	ddssecurity "github.com/podomy/weld/internal/transports/dds/security"
+	"github.com/podomy/concord/internal/transports/dds/rtps"
+	ddssecurity "github.com/podomy/concord/internal/transports/dds/security"
 )
 
 // mustSEDPIndexWithPrefix returns an index with a distinct prefix for tests.
@@ -4102,7 +4102,7 @@ func TestPartitionDeclaresedp3FailClosed(t *testing.T) {
 // reader-only backfill, so a writer on the same topic keeps the default
 // partition while the reader moves.
 // checkStampedWriterExempt pins that the writer keeps default partitions.
-func checkStampedWriterExempt(t *testing.T, ep SEDPEndpoint, writer SEDPEndpoint) bool {
+func checkStampedWriterExempt(t *testing.T, ep, writer SEDPEndpoint) bool {
 	t.Helper()
 
 	if !ep.ID.Equal(writer.ID) {

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/podomy/weld/internal/transports"
-	"github.com/podomy/weld/internal/types"
+	"github.com/podomy/concord/internal/transports"
+	"github.com/podomy/concord/internal/types"
 )
 
 // defaultLoanTestTimeout bounds channel receives in loan tests.
