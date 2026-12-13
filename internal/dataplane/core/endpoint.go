@@ -434,46 +434,54 @@ func allPeersReliable(peers []Peer) bool {
 }
 
 // allPeersTransientLocal reports whether at least one peer exists and all
-// peers are transient local.
+// peers carry at least transient-local durability.
 //
 // The check carries an explicit non-empty guard: len(peers) > 0 and every
-// peer is transient local. The empty set returns false so a peerless
-// subscriber resolves volatile like the best effort reliability rule.
+// peer is at least transient local. The empty set returns false so a
+// peerless subscriber resolves volatile like the best effort reliability
+// rule. Transient and persistent both outlast volatile, so either
+// satisfies a request for transient local.
 func allPeersTransientLocal(peers []Peer) bool {
 	if len(peers) == 0 {
 		return false
 	}
 	for _, peer := range peers {
-		if peer.Profile.Durability != DurabilityTransientLocal {
+		d := peer.Profile.Durability
+		if d != DurabilityTransientLocal && d != Durabilityqos4Transient && d != Durabilityqos4Persistent {
 			return false
 		}
 	}
 	return true
 }
 
-// allPeersManual reports whether at least one peer exists and all peers use
-// manual by topic liveliness.
+// allPeersManual reports whether at least one peer exists and all peers
+// use a manual liveliness kind, topic or participant.
 //
 // The check carries an explicit non-empty guard: len(peers) > 0 and every
 // peer is manual. The empty set returns false so a peerless subscriber
-// resolves automatic like the best effort reliability rule.
+// resolves automatic like the best effort reliability rule. Participant
+// manual counts as manual: the resolved manual mode asserts through the
+// topic path while participant liveness still arrives over SPDP, so
+// resolving automatic would assert nothing and wrongly satisfy a manual
+// peer.
 func allPeersManual(peers []Peer) bool {
 	if len(peers) == 0 {
 		return false
 	}
 	for _, peer := range peers {
-		if peer.Profile.Liveliness != LivelinessManualByTopic {
+		if peer.Profile.Liveliness != LivelinessManualByTopic && peer.Profile.Liveliness != Livelinessqos4ManualByParticipant {
 			return false
 		}
 	}
 	return true
 }
 
-// anyPeerManual reports whether any peer uses manual by topic liveliness.
+// anyPeerManual reports whether any peer uses a manual liveliness kind,
+// topic or participant (see allPeersManual for why both count).
 // The empty set returns false.
 func anyPeerManual(peers []Peer) bool {
 	for _, peer := range peers {
-		if peer.Profile.Liveliness == LivelinessManualByTopic {
+		if peer.Profile.Liveliness == LivelinessManualByTopic || peer.Profile.Liveliness == Livelinessqos4ManualByParticipant {
 			return true
 		}
 	}

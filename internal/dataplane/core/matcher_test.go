@@ -327,6 +327,10 @@ func checkNegativeCompatibility(t *testing.T) {
 		{"oversized requested deadline", base, withDeadline(base, Duration{Seconds: 1, Nanoseconds: 2000000000}), PolicyDeadline},
 		{"oversized offered lease", withLease(base, Duration{Seconds: 1, Nanoseconds: 2000000000}), base, PolicyLeaseDuration},
 		{"oversized requested lease", base, withLease(base, Duration{Seconds: 1, Nanoseconds: 2000000000}), PolicyLeaseDuration},
+		{"saturating offered deadline", withDeadline(base, Duration{Seconds: maxSeconds + 100}), base, PolicyDeadline},
+		{"saturating requested deadline", base, withDeadline(base, Duration{Seconds: maxSeconds + 100}), PolicyDeadline},
+		{"saturating offered lease", withLease(base, Duration{Seconds: maxSeconds + 100}), base, PolicyLeaseDuration},
+		{"saturating requested lease", base, withLease(base, Duration{Seconds: maxSeconds + 100}), PolicyLeaseDuration},
 	}
 	for _, tc := range cases {
 		report := CheckCompatibility(tc.offered, tc.requested)

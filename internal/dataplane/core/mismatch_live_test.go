@@ -133,12 +133,26 @@ func livePolicyCases(base QoSProfile) []livePolicyCase {
 	withLivelinessRequest.Liveliness = LivelinessManualByTopic
 	withLeaseRequest := base
 	withLeaseRequest.LeaseDuration = NewDuration(4, 0)
+	withOwnershipOffer := base
+	withOwnershipOffer.Ownershipqos4 = Ownershipqos4Exclusive
+	withOwnershipRequest := base
+	withOwnershipRequest.Ownershipqos4 = Ownershipqos4Shared
+	withPresentationOffer := base
+	withPresentationRequest := base
+	withPresentationRequest.Presentation = PresentationQosPolicy{AccessScope: PresentationGroup}
+	withLatencyOffer := base
+	withLatencyOffer.LatencyBudget = LatencyBudgetQosPolicy{Duration: NewDuration(0, 100000000)}
+	withLatencyRequest := base
+	withLatencyRequest.LatencyBudget = LatencyBudgetQosPolicy{Duration: NewDuration(0, 10000000)}
 	return []livePolicyCase{
 		{"reliability", withReliabilityOffer, withReliabilityRequest, PolicyReliability},
 		{"durability", base, withDurabilityRequest, PolicyDurability},
 		{"deadline", base, withDeadlineRequest, PolicyDeadline},
 		{"liveliness", withLivelinessOffer, withLivelinessRequest, PolicyLiveliness},
 		{"lease", base, withLeaseRequest, PolicyLeaseDuration},
+		{"ownership", withOwnershipOffer, withOwnershipRequest, Policyqos4Ownership},
+		{"presentation", withPresentationOffer, withPresentationRequest, PolicyPresentation},
+		{"latency", withLatencyOffer, withLatencyRequest, PolicyLatencyBudget},
 	}
 }
 
@@ -166,11 +180,11 @@ func checkLiveCountsPlusPolicyKinds(t *testing.T) {
 			t.Fatalf("%s count = %d, want 1", tc.name, got)
 		}
 	}
-	if got := r.Counter().Total(); got != 5 {
-		t.Fatalf("total = %d, want 5", got)
+	if got := r.Counter().Total(); got != 8 {
+		t.Fatalf("total = %d, want 8", got)
 	}
-	if len(*lines) != 5 {
-		t.Fatalf("log lines = %d, want 5", len(*lines))
+	if len(*lines) != 8 {
+		t.Fatalf("log lines = %d, want 8", len(*lines))
 	}
 	metrics := FormatMismatchMetrics(r.Counter())
 	want := "concord_mismatch{policy=\"reliability\"} 1\n" +
@@ -178,7 +192,10 @@ func checkLiveCountsPlusPolicyKinds(t *testing.T) {
 		"concord_mismatch{policy=\"deadline\"} 1\n" +
 		"concord_mismatch{policy=\"liveliness\"} 1\n" +
 		"concord_mismatch{policy=\"lease_duration\"} 1\n" +
-		"concord_mismatch_total 5\n"
+		"concord_mismatch{policy=\"ownership\"} 1\n" +
+		"concord_mismatch{policy=\"presentation\"} 1\n" +
+		"concord_mismatch{policy=\"latency_budget\"} 1\n" +
+		"concord_mismatch_total 8\n"
 	if metrics != want {
 		t.Fatalf("metrics exposition = %q, want %q", metrics, want)
 	}

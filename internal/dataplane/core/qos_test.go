@@ -16,6 +16,7 @@ func TestQoS(t *testing.T) {
 	t.Run("advertised facade", checkAdvertisedFacade)
 	t.Run("subscriber best available", checkSubscriberBestAvailable)
 	t.Run("publisher best available", checkPublisherBestAvailable)
+	t.Run("manual participant and transient", checkBestAvailableManualParticipant)
 	t.Run("zero peers", checkZeroPeers)
 	t.Run("services replace best available", checkServicesReplaceBestAvailable)
 	t.Run("services partial markers", checkServicesPartialMarkers)
@@ -1774,4 +1775,39 @@ func checkTypeConsistencyEnforcementStrings(t *testing.T) {
 func TestTypeConsistencyEnforcementQoS(t *testing.T) {
 	t.Run("default", checkTypeConsistencyEnforcementDefault)
 	t.Run("strings", checkTypeConsistencyEnforcementStrings)
+}
+
+// checkBestAvailableManualParticipant pins participant-manual peers
+// resolving manual: manual by participant counts as manual, and a
+// transient peer still satisfies a transient-local request.
+func checkBestAvailableManualParticipant(t *testing.T) {
+	t.Helper()
+	participantManual := []Peer{
+		{Name: "sub", Profile: QoSProfile{Reliability: ReliabilityReliable, Durability: DurabilityTransientLocal, Liveliness: Livelinessqos4ManualByParticipant}},
+	}
+	endpoint, err := CreateEndpoint("/scan", "sub", EndpointSubscription, BestAvailableQoS(), participantManual, false)
+	if err != nil {
+		t.Fatalf("create subscriber: %v", err)
+	}
+	if got := endpoint.ActualQoS().Liveliness; got != LivelinessManualByTopic {
+		t.Fatalf("participant-manual peer must resolve manual, got %s", got)
+	}
+	endpoint, err = CreateEndpoint("/cmd_vel", "pub", EndpointPublisher, BestAvailableQoS(), participantManual, false)
+	if err != nil {
+		t.Fatalf("create publisher: %v", err)
+	}
+	if got := endpoint.ActualQoS().Liveliness; got != LivelinessManualByTopic {
+		t.Fatalf("participant-manual subscriber must resolve manual, got %s", got)
+	}
+
+	transient := []Peer{
+		{Name: "pub", Profile: QoSProfile{Reliability: ReliabilityReliable, Durability: Durabilityqos4Transient, Liveliness: LivelinessAutomatic}},
+	}
+	endpoint, err = CreateEndpoint("/scan", "sub", EndpointSubscription, BestAvailableQoS(), transient, false)
+	if err != nil {
+		t.Fatalf("create subscriber: %v", err)
+	}
+	if got := endpoint.ActualQoS().Durability; got != DurabilityTransientLocal {
+		t.Fatalf("transient peer must resolve transient local, got %s", got)
+	}
 }

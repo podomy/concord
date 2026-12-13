@@ -18,6 +18,7 @@ func TestLiveliness(t *testing.T) {
 	t.Run("clock injection", checkLivelinessClockInjection)
 	t.Run("matcher carry-through", checkLivelinessCarryThrough)
 	t.Run("paired lease fold", checkLivelinessPairedFold)
+	t.Run("participant assert", checkLivelinessParticipantAssert)
 }
 
 // TestDeadlineEnforcementPeek pins the added pure peek APIs.
@@ -446,5 +447,29 @@ func checkDeadlineMalformedNanosQuiet(t *testing.T) {
 	}
 	if _, ok := tracker.Check(1_000_000_000_000); ok {
 		t.Fatal("oversized nanos must never alert")
+	}
+}
+
+// checkLivelinessParticipantAssert pins the participant-kind assert path:
+// a participant tracker asserts only through AssertParticipantAt and
+// recovers from expiry exactly like a topic tracker.
+func checkLivelinessParticipantAssert(t *testing.T) {
+	t.Helper()
+	lease := NewDuration(10, 0)
+	tracker := NewLivelinessTracker("/scan", "talker", Livelinessqos4ManualByParticipant, lease, 0)
+	if tracker.AssertManualAt(1_000_000_000) {
+		t.Fatal("topic assert must not fire a participant tracker")
+	}
+	if got := tracker.StateAt(25_000_000_000); got != LivelinessExpired {
+		t.Fatalf("unasserted = %v, want expired", got)
+	}
+	if !tracker.AssertParticipantAt(26_000_000_000) {
+		t.Fatal("participant assert rejected")
+	}
+	if got := tracker.StateAt(26_000_000_000); got != LivelinessAlive {
+		t.Fatalf("after assert = %v, want alive", got)
+	}
+	if got := tracker.Generation(); got != 2 {
+		t.Fatalf("generation = %d, want 2 (expired plus recovery)", got)
 	}
 }

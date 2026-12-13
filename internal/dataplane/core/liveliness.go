@@ -362,6 +362,24 @@ func (t *LivelinessTracker) AssertManualAt(nowNanos int64) bool {
 	if t.kind != LivelinessManualByTopic {
 		return false
 	}
+	return t.assertManualLocked(nowNanos)
+}
+
+// AssertParticipantAt records one manual by participant assert at
+// nowNanos. Participant-kind trackers have no other assert path: without
+// this they stick at their initial state until the lease moves them to
+// stale with no recovery. Semantics match AssertManualAt.
+func (t *LivelinessTracker) AssertParticipantAt(nowNanos int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.kind != Livelinessqos4ManualByParticipant {
+		return false
+	}
+	return t.assertManualLocked(nowNanos)
+}
+
+// assertManualLocked applies one manual assert. The caller holds the lock.
+func (t *LivelinessTracker) assertManualLocked(nowNanos int64) bool {
 	t.lastAssertNanos = nowNanos
 	if t.state != LivelinessAlive {
 		t.state = LivelinessAlive
@@ -395,9 +413,11 @@ func (t *LivelinessTracker) RecordSampleAt(nowNanos int64) bool {
 //
 // Unconstrained leases (unspecified, infinite, sentinel, negative) always
 // report alive. Backward time rebases last assert to now and reports alive
-// quietly with no bump. Otherwise elapsed under one lease is alive, under
-// two leases is stale, at or past two leases is expired. Each stage change
-// bumps generation once; repeats in one stage never bump.
+// through the normal transition, so generation observers see the rebase
+// like any other stage change. Otherwise elapsed under one lease is
+// alive, under two leases is stale, at or past two leases is expired.
+// Each stage change bumps generation once; repeats in one stage never
+// bump.
 func (t *LivelinessTracker) StateAt(nowNanos int64) LivelinessState {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -407,11 +427,11 @@ func (t *LivelinessTracker) StateAt(nowNanos int64) LivelinessState {
 	}
 	if nowNanos < t.lastAssertNanos {
 		t.lastAssertNanos = nowNanos
-		t.state = LivelinessAlive
+		t.applyStateLocked(LivelinessAlive)
 		return t.state
 	}
 	total := t.lease.TotalNanoseconds()
-	elapsed := nowNanos - t.lastAssertNanos
+	elapsed := saturatingSub(nowNanos, t.lastAssertNanos)
 	want := LivelinessExpired
 	if elapsed < total {
 		want = LivelinessAlive

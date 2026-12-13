@@ -169,6 +169,9 @@ func mismatchPolicyOrder() []PolicyKind {
 		PolicyDeadline,
 		PolicyLiveliness,
 		PolicyLeaseDuration,
+		Policyqos4Ownership,
+		PolicyPresentation,
+		PolicyLatencyBudget,
 	}
 }
 

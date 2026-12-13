@@ -265,6 +265,12 @@ func (d *Decoder) ReadMapKeysOrdered(kind RosTypeID, n int) ([]any, error) {
 		d.drops++
 		return nil, fmt.Errorf("types: map keys count %d exceeds cap %d: %w", n, maxSequenceElements, ErrInvalid)
 	}
+	// Cap the allocation, not just the count: each key occupies at least
+	// one wire byte, so a huge count on a short buffer fails here
+	// instead of allocating hundreds of megabytes of empty interfaces.
+	if err := d.CheckSequenceAllocation(n, 1); err != nil {
+		return nil, err
+	}
 	keys := make([]any, 0, n)
 	for range n {
 		key, err := readMapKeyByKind(d, kind)

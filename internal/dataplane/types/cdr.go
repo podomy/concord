@@ -2519,6 +2519,12 @@ func ParseTypeObjectSeqCDR(wire []byte) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Cap the allocation, not just the count: each element carries at
+	// least its 4 byte DHEADER, so a huge count on a short buffer
+	// fails here instead of allocating hundreds of megabytes.
+	if err := dec.CheckSequenceAllocation(n, 4); err != nil {
+		return nil, err
+	}
 	out := make([][]byte, 0, n)
 	for range n {
 		offBefore := dec.off
