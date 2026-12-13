@@ -178,7 +178,7 @@ func TestStartHintBusRelaysBothBackends(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		bg.Wait()
-		journalview.ClearNotify()
+		journalview.ClearHintObserver()
 	})
 	hintCh := startHintBus(runCtx, logs.NewNop(), []bus.Backend{stubA, stubB}, &bg)
 	if hintCh == nil {
@@ -216,7 +216,7 @@ func TestStartHintBusEmptyDisables(t *testing.T) {
 		t.Fatalf("expected nil channel, got %v", got)
 	}
 	bg.Wait()
-	journalview.ClearNotify()
+	journalview.ClearHintObserver()
 }
 
 // TestOpenHintMQTTBackendBadBroker fails fast on an invalid broker URL

@@ -213,18 +213,19 @@ func runWorkloadRun(ctx context.Context, stdout, stderr io.Writer, args []string
 		image = positional[0]
 		command = positional[1:]
 	}
-	if strings.TrimSpace(image) == "" && !hasStagedBinary(rf.fileFlags, command) {
+	if strings.TrimSpace(image) == "" && !likelyHasStagedBinary(rf.fileFlags, command) {
 		return fmt.Errorf("workload run requires an image or a staged binary: pass [image] or stage a binary with --file") //nolint:perfsprint // plain error, no wrap target
 	}
 	return handleWorkloadRun(ctx, stdout, &rf, image, command)
 }
 
-// hasStagedBinary reports whether --file flags plus command resolve to a
-// binary the runtime can start. It mirrors proc.BinaryPath without needing
-// digests: a command naming a staged path wins, otherwise any executable
-// file counts as a candidate. Unparseable flags count as resolvable so the
-// later push surfaces the real parse error instead of a usage error.
-func hasStagedBinary(fileFlags, command []string) bool {
+// likelyHasStagedBinary reports whether --file flags plus command resolve
+// to a binary the runtime can start. It mirrors proc.BinaryPath without
+// needing digests: a command naming a staged path wins, otherwise any
+// executable file counts as a candidate. Unparseable flags count as
+// resolvable because only the later push knows the real parse error;
+// the name says likely because a true answer needs the server side.
+func likelyHasStagedBinary(fileFlags, command []string) bool {
 	if len(fileFlags) == 0 {
 		return false
 	}

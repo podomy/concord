@@ -42,40 +42,40 @@ func RecordNodeStarted(
 	return nil
 }
 
-// notifyMu guards notifyFn so setting and clearing the observer races
-// nothing with the RecordEvent fast path. Runtime sets before loops
-// start and clears after they drain; the mutex only orders the rare
-// writes against concurrent reads.
-var notifyMu sync.RWMutex
+// hintObserverMu guards hintObserverFn so setting and clearing the hint
+// observer races nothing with the RecordEvent fast path. Runtime sets it
+// before background loops start and clears after they drain; the mutex
+// only orders the rare writes against concurrent reads.
+var hintObserverMu sync.RWMutex
 
-// notifyFn observes locally originated journal events after they commit.
+// hintObserverFn observes locally originated journal events after they commit.
 // Runtime sets it to publish a pull hint on the hint bus. It runs on the
 // recording goroutine, so it must never block. ApplyEvents uses
 // RecordEventSilent and never triggers it, which keeps relayed events
 // from rehinting. Nil means no hints.
-var notifyFn func(event journal.Event)
+var hintObserverFn func(event journal.Event)
 
-// SetNotify installs the observer for locally recorded events. A nil
-// function disables hints. Call before background loops start.
-func SetNotify(fn func(event journal.Event)) {
-	notifyMu.Lock()
-	defer notifyMu.Unlock()
-	notifyFn = fn
+// SetHintObserver installs the hint observer for locally recorded events.
+// A nil function disables hints. Call before background loops start.
+func SetHintObserver(fn func(event journal.Event)) {
+	hintObserverMu.Lock()
+	defer hintObserverMu.Unlock()
+	hintObserverFn = fn
 }
 
-// ClearNotify disables the observer. Call after background loops drain.
-func ClearNotify() {
-	notifyMu.Lock()
-	defer notifyMu.Unlock()
-	notifyFn = nil
+// ClearHintObserver disables the hint observer. Call after background loops drain.
+func ClearHintObserver() {
+	hintObserverMu.Lock()
+	defer hintObserverMu.Unlock()
+	hintObserverFn = nil
 }
 
-// loadNotify returns the installed observer without holding the lock
-// across the call. Nil means hints are disabled.
-func loadNotify() func(event journal.Event) {
-	notifyMu.RLock()
-	defer notifyMu.RUnlock()
-	return notifyFn
+// loadHintObserver returns the installed hint observer without holding the
+// lock across the call. Nil means hints are disabled.
+func loadHintObserver() func(event journal.Event) {
+	hintObserverMu.RLock()
+	defer hintObserverMu.RUnlock()
+	return hintObserverFn
 }
 
 // RecordEventSilent appends an event to the journal and applies it to every configured view.
@@ -121,7 +121,7 @@ func RecordEvent(ctx context.Context, j journal.Journal, views []View, event jou
 	if err != nil {
 		return err
 	}
-	fn := loadNotify()
+	fn := loadHintObserver()
 	if fn != nil {
 		fn(event)
 	}

@@ -129,7 +129,7 @@ func putSpec(b *bolt.Bucket, key, serializedSpec []byte) error {
 // Invalid specs are skipped, never stored and never an error, so replay
 // of remote or hand-written lines converges instead of aborting.
 func (e *Workloads) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancelation"); err != nil {
+	if err := checkContext(ctx, "context cancellation"); err != nil {
 		return err
 	}
 
@@ -194,7 +194,7 @@ func (e *Workloads) replayEvents(ctx context.Context, jr journalreader.Reader, b
 //
 //nolint:dupl // Projection methods intentionally keep rebuild flow local to each view.
 func (e *Workloads) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancelation"); err != nil {
+	if err := checkContext(ctx, "context cancellation"); err != nil {
 		return err
 	}
 

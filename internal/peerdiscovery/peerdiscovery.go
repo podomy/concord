@@ -204,5 +204,4 @@ func MDNSAdvertise(
 // instead.
 var (
 	DNSService = "_concord._udp"
-	DNSPort    = "8053"
 )

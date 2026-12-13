@@ -694,38 +694,28 @@ var stageFetch = func(ctx context.Context, digest, dest string) error {
 // arrived) fails the start so the next tick retries. A required blob
 // that never arrives blocks this workload forever by design; it must
 // not start without its files. See docs/files.
-func startProcess(
-	ctx context.Context,
-	logger *logs.Logger,
-	launcher proc.Launcher,
-	j journal.Journal,
-	nodeID uuid.UUID,
-	spec workload.Spec,
-	running map[uuid.UUID]*WorkloadEntry,
-	exitEvents chan<- ExitEvent,
-	peerService *peerdiscovery.MemberService,
-	views []journalview.View,
-	sampler *node.Sampler,
-) {
-	stageDir, err := stageDirPath(spec.ID)
-	if err != nil {
-		logger.Error("stage dir", logs.Error(err))
-		return
-	}
-
-	var binPath string
-	if len(spec.Files) > 0 {
-		binPath, err = proc.StageFiles(ctx, stageFetch, spec, stageDir)
-		if err != nil {
-			logger.Debug("stage files, retrying next tick", logs.String("id", spec.ID.String()), logs.Error(err))
-			ensureWantedFiles(ctx, logger, spec)
-			return
-		}
-	} else {
+// stageWorkloadBinary stages file artifacts and returns the binary path.
+// An empty Files list means no binary to run, so it fails closed without
+// touching the fetcher. Stage failures nudge a blob fetch and report
+// not-ok so the tick retries instead of launching a half-staged tree.
+func stageWorkloadBinary(ctx context.Context, logger *logs.Logger, spec workload.Spec, stageDir string) (string, bool) {
+	if len(spec.Files) == 0 {
 		logger.Error("no files to stage, workload has no binary", logs.String("id", spec.ID.String()))
-		return
+		return "", false
 	}
+	binPath, err := proc.StageFiles(ctx, stageFetch, spec, stageDir)
+	if err != nil {
+		logger.Debug("stage files, retrying next tick", logs.String("id", spec.ID.String()), logs.Error(err))
+		ensureWantedFiles(ctx, logger, spec)
+		return "", false
+	}
+	return binPath, true
+}
 
+// launchWorkloadProcess starts the staged binary, tracks the entry, and
+// records the running event. Start failures leave no entry behind, so
+// the next tick retries from a clean map.
+func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, binPath string, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View, sampler *node.Sampler) {
 	cfg := buildStartConfig(spec, binPath, sampler)
 	logger.Info("start workload process", logs.String("workload_id", spec.ID.String()), logs.Strings("args", cfg.Args), logs.Int("mem_mb", int(spec.Resources.MemoryMB)))
 	handle, err := launcher.Start(ctx, cfg)
@@ -748,6 +738,33 @@ func startProcess(
 	go monitorProcessExit(ctx, spec.ID, handle, exitEvents)
 
 	recordInstanceEvent(ctx, logger, j, views, spec, nodeID, workload.StateRunning, handle.PID())
+}
+
+func startProcess(
+	ctx context.Context,
+	logger *logs.Logger,
+	launcher proc.Launcher,
+	j journal.Journal,
+	nodeID uuid.UUID,
+	spec workload.Spec,
+	running map[uuid.UUID]*WorkloadEntry,
+	exitEvents chan<- ExitEvent,
+	peerService *peerdiscovery.MemberService,
+	views []journalview.View,
+	sampler *node.Sampler,
+) {
+	stageDir, err := stageDirPath(spec.ID)
+	if err != nil {
+		logger.Error("stage dir for workload", logs.Error(err), logs.String("id", spec.ID.String()))
+		return
+	}
+
+	binPath, ok := stageWorkloadBinary(ctx, logger, spec, stageDir)
+	if !ok {
+		return
+	}
+
+	launchWorkloadProcess(ctx, logger, launcher, j, nodeID, spec, binPath, running, exitEvents, peerService, views, sampler)
 }
 
 // monitorProcessExit waits on Handle.Exited() and forwards the exit status to exitEvents.
