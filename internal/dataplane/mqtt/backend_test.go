@@ -526,6 +526,22 @@ func TestConfigValidate(t *testing.T) {
 	checkConfigRejected(t, bad, "$ will topic")
 
 	bad = testConfig()
+	bad.KeepAliveSecs = 3601
+	checkConfigRejected(t, bad, "keepalive over cap")
+
+	bad = testConfig()
+	bad.TopicPrefix = "concord/\x00bad"
+	checkConfigRejected(t, bad, "NUL prefix")
+
+	bad = testConfig()
+	bad.TopicPrefix = "concord/\xffbad"
+	checkConfigRejected(t, bad, "invalid utf-8 prefix")
+
+	bad = testConfig()
+	bad.Username = "fleet\x00x"
+	checkConfigRejected(t, bad, "NUL username")
+
+	bad = testConfig()
 	bad.TLS.CertFile = "client.pem"
 	checkConfigRejected(t, bad, "lone tls cert")
 
@@ -536,6 +552,18 @@ func TestConfigValidate(t *testing.T) {
 	bad = testConfig()
 	bad.Version = mqtt.Version(99)
 	checkConfigRejected(t, bad, "unknown version")
+
+	tlsGood := testConfig()
+	tlsGood.BrokerURL = "tls://broker:8883"
+	tlsGood.TLS.CertFile = "client.pem"
+	tlsGood.TLS.KeyFile = "client.key"
+	checkConfigAccepted(t, tlsGood)
+
+	bad = testConfig()
+	bad.BrokerURL = "tcp://broker:1883"
+	bad.TLS.CertFile = "client.pem"
+	bad.TLS.KeyFile = "client.key"
+	checkConfigRejected(t, bad, "tls block on plaintext broker")
 
 	if got := mqtt.Version311.String(); got != "3.1.1" {
 		t.Fatalf("version string = %q, want 3.1.1", got)

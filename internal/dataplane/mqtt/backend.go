@@ -54,6 +54,10 @@ type Conn interface {
 	Publish(ctx context.Context, topic string, qos byte, retained bool, payload []byte, props Properties) error
 	// Receive returns the next queued sample, blocking until one arrives.
 	Receive(ctx context.Context) (ConnMessage, error)
+	// Dropped returns samples the connection dropped itself: queue
+	// evictions on a full in-memory double, mid-resume overruns on
+	// the live connection.
+	Dropped() uint64
 	// Close releases the connection. It is idempotent.
 	Close() error
 }
@@ -67,9 +71,9 @@ type Conn interface {
 // Limits of the test double, by design: no retained store (late joiners
 // see only still-queued samples, never broker-replayed history), no QoS 2
 // redelivery dedup (duplicates enqueue twice), no 1024 inflight cap, and
-// full-queue eviction is silent (no drop counter). Close discards queued
-// samples while the live session drains them first; raw-Conn consumers
-// must not depend on post-Close drain order.
+// full-queue eviction drops the oldest with a drop counter. Close
+// discards queued samples while the live session drains them first;
+// raw-Conn consumers must not depend on post-Close drain order.
 type memoryConn struct {
 	// mu guards the queue and the closed flag.
 	mu sync.Mutex
@@ -79,6 +83,8 @@ type memoryConn struct {
 	queue []ConnMessage
 	// closed marks teardown. After Close all data calls fail.
 	closed bool
+	// dropped counts full-queue evictions.
+	dropped uint64
 }
 
 // newMemoryConn returns an empty in-memory connection.
@@ -118,6 +124,7 @@ func (m *memoryConn) Publish(ctx context.Context, topic string, qos byte, retain
 	if len(m.queue) >= maxNetQueue {
 		copy(m.queue, m.queue[1:])
 		m.queue[len(m.queue)-1] = stored
+		m.dropped++
 		m.cond.Broadcast()
 
 		return nil
@@ -127,6 +134,14 @@ func (m *memoryConn) Publish(ctx context.Context, topic string, qos byte, retain
 	m.cond.Broadcast()
 
 	return nil
+}
+
+// Dropped returns the count of full-queue evictions.
+func (m *memoryConn) Dropped() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.dropped
 }
 
 // Receive returns the head envelope, blocking until one is available.
@@ -617,13 +632,10 @@ func (b *Backend) stageWire(wire ConnMessage) {
 }
 
 // Dropped returns the count of take-path losses.
-//
-// Every eviction path on the Backend counts here: a full take inbox,
-// a full cross-leg buffer, and malformed samples discarded on decode
-// (the caller still sees the decode error). Mid-resume overrun is
-// counted separately on the live connection (netConn.Dropped) and is
-// not merged here, so Backend.Dropped stays scoped to take-path loss.
-// Nothing on the take path is lost without this counter moving.
+// Dropped returns every evicted sample: the take-path counter plus the
+// connection's own drops (in-memory queue evictions, mid-resume
+// overruns on live connections). Nothing on either path is lost
+// without this counter moving.
 func (b *Backend) Dropped() uint64 {
 	if b == nil || b.inbox == nil {
 		return 0
@@ -632,7 +644,7 @@ func (b *Backend) Dropped() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	return b.dropped
+	return b.dropped + b.conn.Dropped()
 }
 
 // legToKind maps one contract leg to its MQTT wire kind.
@@ -992,11 +1004,17 @@ func decodeEnvelope(buf []byte) (string, []byte, error) {
 	typeName := string(append([]byte(nil), nameBytes...))
 
 	if len(payloadBytes) == 0 {
+		if err := checkEnvelopeBounds(typeName, nil); err != nil {
+			return "", nil, err
+		}
 		return typeName, nil, nil
 	}
 
 	payload := make([]byte, len(payloadBytes))
 	copy(payload, payloadBytes)
+	if err := checkEnvelopeBounds(typeName, payload); err != nil {
+		return "", nil, err
+	}
 
 	return typeName, payload, nil
 }

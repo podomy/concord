@@ -254,14 +254,14 @@ func DiscoveryGeneration(backend Backend) uint64 {
 	return mb.DiscoveryGeneration()
 }
 
-// Dropped returns the count of take-path losses.
+// Dropped returns the count of lost samples.
 //
 // Inbox and payload bounds are enforced inside the backends and surfaced
 // here: MQTT bounds the take inbox and cross-leg buffers with evict-oldest
 // plus drops, and both MQTT and DDS cap one user payload at 32 MiB with
-// over cap publishes rejected. Every eviction or malformed take-path drop
-// increments this counter. There is no public tuning knob for these bounds
-// in v1. Non-MQTT backends report zero.
+// over cap publishes rejected. Every eviction, malformed take-path drop,
+// or connection-level queue loss increments this counter. There is no
+// public tuning knob for these bounds in v1. Non-MQTT backends report zero.
 func Dropped(backend Backend) uint64 {
 	mb, err := mqttBackend(backend)
 	if err != nil {
