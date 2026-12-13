@@ -1,12 +1,12 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-// Package bus is the public embedding surface for Concord.
+// Package bus is the embedding surface for the Concord dataplane.
 //
-// Concord and other Go programs import this package to use Concord as a
-// library. It re-exports the backend contract and the DDS plus MQTT
+// Concord programs import this package to use the in-tree bus. It
+// re-exports the backend contract and the DDS plus MQTT
 // constructors. All matching, routing, and state machines stay inside
-// internal core. The backends are translators at the border.
+// internal/dataplane/core. The backends are translators at the border.
 package bus
 
 import (

@@ -197,16 +197,11 @@ func MDNSAdvertise(
 }
 
 // Service identifiers for Concord peer discovery. The
-// format follows RFC 6763.
-//
-// * MDNSService (_concord._udp) is used for mDNS / LAN
-// discovery. Nodes on the same local network advertise
-// themselves via multicast.
-// Other nodes discover them by browsing for this service.
-//
-// * DNSService (_concord._udp) names the embedded DNS server's service.
-// Workloads resolve peer names against it; member discovery no longer
-// queries it, gossip carries membership instead.
+// format follows RFC 6763. One name serves both lookups:
+// mDNS advertises and browses _concord._udp for LAN discovery,
+// and the embedded DNS server answers the same name for workloads.
+// Member discovery no longer queries DNS; gossip carries membership
+// instead.
 var (
 	DNSService = "_concord._udp"
 	DNSPort    = "8053"

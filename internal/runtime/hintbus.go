@@ -17,6 +17,7 @@ import (
 	"github.com/podomy/concord/internal/journalview"
 	"github.com/podomy/concord/internal/logs"
 	"github.com/podomy/concord/internal/node"
+	"github.com/podomy/concord/internal/peerdiscovery"
 )
 
 // hintPublishQueue caps queued outgoing hints. A full queue drops,
@@ -26,23 +27,12 @@ const hintPublishQueue = 64
 // hintPublishTimeout bounds one hint publish on the bus.
 const hintPublishTimeout = 2 * time.Second
 
-// openHintBackend joins the Concord bus for pull hints. It reports an
+// openHintBackend joins the DDS bus for pull hints. It reports an
 // error when discovery cannot join, and the caller falls back to the
-// ticker alone. Discovery is scoped to localhost when no anchors exist.
-// With anchors the first anchor IP becomes the DDS unicast peer so SPDP
-// plus later traffic fan out to that host in addition to loopback.
+// ticker alone. Scoping mirrors the discovery plane so both meet the
+// same peers; see peerdiscovery.OpenDDSBackend.
 func openHintBackend(ctx context.Context, participant string, anchors []node.AnchorEntry) (bus.Backend, error) {
-	cfg := bus.DefaultDDSConfig()
-	cfg.Range = bus.DiscoveryRangeLocalhost
-	if host := hintPeerHost(anchors); host != "" {
-		cfg.PeerAddress = host
-	}
-	info := bus.DiscoveryInfo{
-		ParticipantName: participant,
-		DomainID:        cfg.DomainID,
-		Range:           cfg.Range,
-	}
-	backend, err := bus.OpenDDS(ctx, cfg, info)
+	backend, err := peerdiscovery.OpenDDSBackend(ctx, participant, anchors)
 	if err != nil {
 		return nil, fmt.Errorf("open hint backend: %w", err)
 	}
@@ -53,39 +43,11 @@ func openHintBackend(ctx context.Context, participant string, anchors []node.Anc
 // broker URL selects in-memory mode, which the caller never asks for:
 // attachHintBus only opens MQTT when a broker is provisioned.
 func openHintMQTTBackend(ctx context.Context, participant, brokerURL string) (bus.Backend, error) {
-	cfg := bus.DefaultMQTTConfig()
-	cfg.BrokerURL = brokerURL
-	info := bus.DiscoveryInfo{
-		ParticipantName: participant,
-		DomainID:        0,
-		Range:           bus.DiscoveryRangeLocalhost,
-	}
-	backend, err := bus.OpenMQTT(ctx, cfg, info)
+	backend, err := peerdiscovery.OpenMQTTBackend(ctx, participant, brokerURL)
 	if err != nil {
 		return nil, fmt.Errorf("open hint mqtt backend: %w", err)
 	}
 	return backend, nil
-}
-
-// hintPeerHost returns the first valid anchor IP for DDS unicast.
-//
-// It returns empty when no anchors exist so the backend stays
-// loopback only.
-func hintPeerHost(anchors []node.AnchorEntry) string {
-	for _, a := range anchors {
-		if !a.Addr.IsValid() {
-			continue
-		}
-		ip := a.Addr.Addr()
-		if !ip.IsValid() {
-			continue
-		}
-		if ip.IsLoopback() {
-			continue
-		}
-		return ip.String()
-	}
-	return ""
 }
 
 // startHintBus publishes local journal events as hints and relays bus

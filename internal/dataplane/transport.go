@@ -1,9 +1,9 @@
 // Copyright (C) 2026 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
-// Package transports defines the backend interface the DDS bus implements.
+// Package dataplane defines the backend interface the DDS plus MQTT bus implements.
 //
-// internal/core never imports this package. Core owns matching, QoS,
+// internal/dataplane/core never imports this package. Core owns matching, QoS,
 // routing, timeouts, retries, and state machines. The transport is a thin
 // translator at the border: inbound it turns wire bytes into core
 // messages, outbound it turns core messages into wire bytes.
@@ -32,13 +32,13 @@ const DomainEnvVar = "CONCORD_DOMAIN_ID"
 const MaxDomainID uint32 = 101
 
 // ErrBackendClosed reports use after Close.
-var ErrBackendClosed = errors.New("transports: backend closed")
+var ErrBackendClosed = errors.New("dataplane: backend closed")
 
 // ErrNotJoined reports Publish, Take, or Report before JoinDiscovery.
-var ErrNotJoined = errors.New("transports: discovery not joined")
+var ErrNotJoined = errors.New("dataplane: discovery not joined")
 
 // ErrStaleGeneration reports a reused or backward liveliness generation.
-var ErrStaleGeneration = errors.New("transports: stale generation")
+var ErrStaleGeneration = errors.New("dataplane: stale generation")
 
 // DomainConfig carries the configured domain id for a participant.
 //
@@ -60,7 +60,7 @@ type DomainConfig struct {
 func (c DomainConfig) Resolve() (uint32, error) {
 	id, err := ResolveDomainID(c.DomainID)
 	if err != nil {
-		return 0, fmt.Errorf("transports: resolve domain: %w", err)
+		return 0, fmt.Errorf("dataplane: resolve domain: %w", err)
 	}
 
 	return id, nil
@@ -79,7 +79,7 @@ func (c DomainConfig) Resolve() (uint32, error) {
 // override.
 func ResolveDomainID(caller uint32) (uint32, error) {
 	if caller > MaxDomainID {
-		return 0, fmt.Errorf("transports: caller domain id %d above maximum %d", caller, MaxDomainID)
+		return 0, fmt.Errorf("dataplane: caller domain id %d above maximum %d", caller, MaxDomainID)
 	}
 
 	raw, ok := os.LookupEnv(DomainEnvVar)
@@ -94,17 +94,17 @@ func ResolveDomainID(caller uint32) (uint32, error) {
 
 	digits := strings.TrimPrefix(trimmed, "+")
 	if digits == "" {
-		return 0, fmt.Errorf("transports: parse %s %q: missing digits", DomainEnvVar, raw)
+		return 0, fmt.Errorf("dataplane: parse %s %q: missing digits", DomainEnvVar, raw)
 	}
 
 	parsed, err := strconv.ParseUint(digits, 10, 32)
 	if err != nil {
-		return 0, fmt.Errorf("transports: parse %s %q: %w", DomainEnvVar, raw, err)
+		return 0, fmt.Errorf("dataplane: parse %s %q: %w", DomainEnvVar, raw, err)
 	}
 
 	id := uint32(parsed)
 	if id > MaxDomainID {
-		return 0, fmt.Errorf("transports: domain id %d above maximum %d", id, MaxDomainID)
+		return 0, fmt.Errorf("dataplane: domain id %d above maximum %d", id, MaxDomainID)
 	}
 
 	return id, nil
@@ -173,7 +173,7 @@ func ParseDiscoveryRange(s string) (DiscoveryRange, error) {
 	case "system_default":
 		return DiscoveryRangeSystemDefault, nil
 	default:
-		return DiscoveryRangeNotSet, fmt.Errorf("transports: unknown discovery range %q", s)
+		return DiscoveryRangeNotSet, fmt.Errorf("dataplane: unknown discovery range %q", s)
 	}
 }
 
@@ -265,9 +265,9 @@ const (
 // matching requires equal hashes on both sides. V1 code without the
 // field keeps compiling because the field is optional with empty default.
 type OutgoingMessage struct {
-	// TopicName is the fully qualified ROS name such as /chatter.
+	// TopicName is the fully qualified topic name such as /chatter.
 	TopicName string
-	// TypeName is the ROS IDL name such as std_msgs__msg__String.
+	// TypeName is the type name such as std_msgs__msg__String.
 	TypeName string
 	// Payload holds the XCDR1 CDR bytes excluding any transport header.
 	// See the ownership note on the parent type. Nil means empty.
@@ -294,9 +294,9 @@ type OutgoingMessage struct {
 // inline QoS) populate it; others leave it empty. V1 code without the
 // field keeps compiling because the field is optional with empty default.
 type IncomingMessage struct {
-	// TopicName is the fully qualified ROS name the bytes arrived on.
+	// TopicName is the fully qualified topic name the bytes arrived on.
 	TopicName string
-	// TypeName is the ROS IDL name of the payload.
+	// TypeName is the type name of the payload.
 	TypeName string
 	// Payload holds the XCDR1 CDR bytes received from the wire.
 	// See the ownership note on the parent type. Nil means empty.

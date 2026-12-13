@@ -26,13 +26,13 @@ import (
 // errFakeSource is the canned failure of the failing test resolver.
 var errFakeSource = errors.New("fake source failed")
 
-// resolveExtraSources is covered below: each source fails independently,
+// collectBusCandidates is covered below: each source fails independently,
 // self-tracking sources observe the round address, and cancellation
 // propagates.
 
 // A failing source never blocks the healthy ones: the error logs at
 // debug and the round keeps the remaining candidates.
-func TestResolveExtraSourcesIndependent(t *testing.T) {
+func TestCollectBusCandidatesIndependent(t *testing.T) {
 	t.Parallel()
 
 	logger := logs.NewNop()
@@ -42,7 +42,7 @@ func TestResolveExtraSourcesIndependent(t *testing.T) {
 	bad := peerdiscovery.ResolverFunc(func(_ context.Context) ([]netip.AddrPort, error) {
 		return nil, fmt.Errorf("resolve fake: %w", errFakeSource)
 	})
-	got := resolveExtraSources(context.Background(), logger, netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{bad, good})
+	got := collectBusCandidates(context.Background(), logger, netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{bad, good})
 	if len(got) != 1 || got[0] != netip.MustParseAddrPort("10.9.0.2:7946") {
 		t.Fatalf("candidates = %v, want [10.9.0.2:7946]", got)
 	}
@@ -50,12 +50,12 @@ func TestResolveExtraSourcesIndependent(t *testing.T) {
 
 // Sources tracking our endpoint observe the round's local address before
 // resolving, so a changed bind propagates without a restart.
-func TestResolveExtraSourcesUpdatesSelfAddr(t *testing.T) {
+func TestCollectBusCandidatesUpdatesSelfAddr(t *testing.T) {
 	t.Parallel()
 
 	recorder := &fakeSelfTracker{}
 	local := netip.MustParseAddrPort("10.9.0.7:7946")
-	_ = resolveExtraSources(context.Background(), logs.NewNop(), local, []peerdiscovery.Resolver{recorder})
+	_ = collectBusCandidates(context.Background(), logs.NewNop(), local, []peerdiscovery.Resolver{recorder})
 	if recorder.seen != local {
 		t.Fatalf("self addr = %v, want %v", recorder.seen, local)
 	}
@@ -63,7 +63,7 @@ func TestResolveExtraSourcesUpdatesSelfAddr(t *testing.T) {
 
 // Cancellation propagates: a source reporting the caller error yields no
 // candidates from that source and no failure for the round.
-func TestResolveExtraSourcesContextCancelled(t *testing.T) {
+func TestCollectBusCandidatesContextCancelled(t *testing.T) {
 	t.Parallel()
 
 	cancelled := peerdiscovery.ResolverFunc(func(ctx context.Context) ([]netip.AddrPort, error) {
@@ -71,9 +71,88 @@ func TestResolveExtraSourcesContextCancelled(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	got := resolveExtraSources(ctx, logs.NewNop(), netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{cancelled})
+	got := collectBusCandidates(ctx, logs.NewNop(), netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{cancelled})
 	if len(got) != 0 {
 		t.Fatalf("candidates = %v, want empty", got)
+	}
+}
+
+// Candidates concatenate in source order with duplicates kept: dedupe
+// belongs to the funnel, not the collector, so a repeated address
+// surfaces twice here and once after dedupeAddrs.
+func TestCollectBusCandidatesOrderAndDuplicates(t *testing.T) {
+	t.Parallel()
+
+	first := peerdiscovery.ResolverFunc(func(_ context.Context) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("10.9.0.2:7946")}, nil
+	})
+	second := peerdiscovery.ResolverFunc(func(_ context.Context) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("10.9.0.2:7946"), netip.MustParseAddrPort("10.9.0.3:7946")}, nil
+	})
+	got := collectBusCandidates(context.Background(), logs.NewNop(), netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{first, second})
+	want := []netip.AddrPort{netip.MustParseAddrPort("10.9.0.2:7946"), netip.MustParseAddrPort("10.9.0.2:7946"), netip.MustParseAddrPort("10.9.0.3:7946")}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
+	}
+	if deduped := dedupeAddrs(got); len(deduped) != 2 {
+		t.Fatalf("deduped = %v, want 2", deduped)
+	}
+}
+
+// A source returning addresses alongside an error contributes nothing:
+// partial results never enter the round.
+func TestCollectBusCandidatesDropsPartialResults(t *testing.T) {
+	t.Parallel()
+
+	partial := peerdiscovery.ResolverFunc(func(_ context.Context) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("10.9.0.9:7946")}, errFakeSource //nolint:wrapcheck // test sentinel, no wrap target
+	})
+	got := collectBusCandidates(context.Background(), logs.NewNop(), netip.MustParseAddrPort("10.9.0.1:7946"), []peerdiscovery.Resolver{partial})
+	if len(got) != 0 {
+		t.Fatalf("candidates = %v, want empty", got)
+	}
+}
+
+// No sources means no candidates, not an error.
+func TestCollectBusCandidatesEmpty(t *testing.T) {
+	t.Parallel()
+
+	if got := collectBusCandidates(context.Background(), logs.NewNop(), netip.MustParseAddrPort("10.9.0.1:7946"), nil); len(got) != 0 {
+		t.Fatalf("candidates = %v, want empty", got)
+	}
+}
+
+// attachBusDiscovery with no broker attaches the DDS source only; an
+// invalid broker degrades the MQTT source without failing the round.
+// Both use the loopback DDS backend, so the test needs no fleet.
+func TestAttachBusDiscoveryBrokerHandling(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	self := uuid.New()
+	selfAddr := netip.MustParseAddrPort("127.0.0.1:7946")
+
+	sources, cleanup := attachBusDiscovery(ctx, logs.NewNop(), self, nil, "", selfAddr)
+	t.Cleanup(cleanup)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %d, want 1 (DDS only)", len(sources))
+	}
+
+	sources, cleanup = attachBusDiscovery(ctx, logs.NewNop(), self, nil, "  ", selfAddr)
+	t.Cleanup(cleanup)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %d, want 1 (bad broker degrades MQTT)", len(sources))
+	}
+
+	bd, ok := sources[0].(*peerdiscovery.BusDiscovery)
+	if !ok {
+		t.Fatalf("source = %T, want *BusDiscovery", sources[0])
+	}
+	if err := bd.Close(); err != nil {
+		t.Fatalf("close = %v, want nil", err)
+	}
+	if err := bd.Close(); err != nil {
+		t.Fatalf("second close = %v, want nil", err)
 	}
 }
 

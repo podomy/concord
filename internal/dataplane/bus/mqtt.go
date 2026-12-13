@@ -97,10 +97,10 @@ func NewWithConn(cfg MQTTConfig, conn Conn) (Backend, error) {
 	return backend, nil
 }
 
-// EncodeTopic maps one ROS topic to its MQTT wire form.
+// EncodeTopic maps one topic to its MQTT wire form.
 //
-// The form is prefix/domain/kind/stripped where stripped is the ROS name
-// without its leading slash. The root ROS topic slash encodes without a
+// The form is prefix/domain/kind/stripped where stripped is the topic name
+// without its leading slash. The root topic slash encodes without a
 // trailing stripped level.
 func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (string, error) {
 	topic, err := mqtt.EncodeTopic(prefix, domain, kind, rosTopic)
@@ -111,7 +111,7 @@ func EncodeTopic(prefix string, domain uint32, kind Kind, rosTopic string) (stri
 	return topic, nil
 }
 
-// DecodeTopic parses one MQTT wire topic back to domain, kind, and ROS name.
+// DecodeTopic parses one MQTT wire topic back to domain, kind, and topic name.
 //
 // The prefix argument is normalized the same way as EncodeTopic so empty
 // means the default concord root. The result round trips through EncodeTopic.
@@ -127,7 +127,7 @@ func DecodeTopic(prefix, mqttTopic string) (uint32, Kind, string, error) {
 // EncodeDiscoveryTopic maps one endpoint to its retained discovery topic.
 //
 // The form is prefix/domain/sdp/<participant>/<kind>/<stripped> where kind
-// is rt, rq, or rr and stripped is the ROS name without its leading slash.
+// is rt, rq, or rr and stripped is the topic name without its leading slash.
 func EncodeDiscoveryTopic(prefix string, domain uint32, participant string, kind Kind, rosTopic string) (string, error) {
 	topic, err := mqtt.EncodeDiscoveryTopic(prefix, domain, participant, kind, rosTopic)
 	if err != nil {

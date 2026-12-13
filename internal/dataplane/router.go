@@ -34,12 +34,12 @@ type RouterConfig struct {
 // Validate checks structural config without backend existence.
 func (c RouterConfig) Validate() error {
 	if c.Default == "" {
-		return errors.New("transports: router default backend name is empty") //nolint:wrapcheck // new error, nothing to wrap
+		return errors.New("dataplane: router default backend name is empty") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	for i, route := range c.Routes {
 		if route.BackendName == "" {
-			return fmt.Errorf("transports: router route %d has empty backend name", i)
+			return fmt.Errorf("dataplane: router route %d has empty backend name", i)
 		}
 	}
 
@@ -86,7 +86,7 @@ var _ Backend = (*Router)(nil)
 // nothing and marking a zero router joined.
 func (r *Router) checkReady() error {
 	if r == nil || r.backends == nil {
-		return errors.New("transports: router not initialized, use NewRouter") //nolint:wrapcheck // new error, nothing to wrap
+		return errors.New("dataplane: router not initialized, use NewRouter") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	return nil
@@ -96,26 +96,26 @@ func (r *Router) checkReady() error {
 func NewRouter(backends map[string]Backend, cfg RouterConfig) (*Router, error) {
 	err := cfg.Validate()
 	if err != nil {
-		return nil, fmt.Errorf("transports: router invalid config: %w", err)
+		return nil, fmt.Errorf("dataplane: router invalid config: %w", err)
 	}
 
 	if len(backends) == 0 {
-		return nil, errors.New("transports: router needs at least one backend") //nolint:wrapcheck // new error, nothing to wrap
+		return nil, errors.New("dataplane: router needs at least one backend") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
 	if _, ok := backends[cfg.Default]; !ok {
-		return nil, fmt.Errorf("transports: router unknown default backend %q", cfg.Default)
+		return nil, fmt.Errorf("dataplane: router unknown default backend %q", cfg.Default)
 	}
 
 	for i, route := range cfg.Routes {
 		if _, ok := backends[route.BackendName]; !ok {
-			return nil, fmt.Errorf("transports: router route %d unknown backend %q", i, route.BackendName)
+			return nil, fmt.Errorf("dataplane: router route %d unknown backend %q", i, route.BackendName)
 		}
 	}
 
 	for name, backend := range backends {
 		if backend == nil {
-			return nil, fmt.Errorf("transports: router backend %q is nil", name)
+			return nil, fmt.Errorf("dataplane: router backend %q is nil", name)
 		}
 	}
 
@@ -174,7 +174,7 @@ func selectBackendName(cfg RouterConfig, topic string) string {
 func (r *Router) PublishBytes(ctx context.Context, msg OutgoingMessage) error {
 	err := ctx.Err()
 	if err != nil {
-		return fmt.Errorf("transports: router publish context done: %w", err)
+		return fmt.Errorf("dataplane: router publish context done: %w", err)
 	}
 
 	if err := r.checkReady(); err != nil {
@@ -199,12 +199,12 @@ func (r *Router) PublishBytes(ctx context.Context, msg OutgoingMessage) error {
 
 	target, ok := backends[name]
 	if !ok {
-		return fmt.Errorf("transports: router missing backend %q", name)
+		return fmt.Errorf("dataplane: router missing backend %q", name)
 	}
 
 	err = target.PublishBytes(ctx, msg)
 	if err != nil {
-		return fmt.Errorf("transports: router publish via %q: %w", name, err)
+		return fmt.Errorf("dataplane: router publish via %q: %w", name, err)
 	}
 
 	return nil
@@ -292,7 +292,7 @@ func raceTakes(ctx context.Context, r *Router, order []string, backends map[stri
 		go func(target string) {
 			msg, err := backends[target].TakeBytes(child)
 			if err != nil {
-				err = fmt.Errorf("transports: router take via %q: %w", target, err)
+				err = fmt.Errorf("dataplane: router take via %q: %w", target, err)
 			}
 
 			results <- routerTakeResult{msg: msg, err: err, name: target}
@@ -327,7 +327,7 @@ func raceTakes(ctx context.Context, r *Router, order []string, backends map[stri
 		return IncomingMessage{}, lastErr
 	}
 
-	return IncomingMessage{}, errors.New("transports: router has no backends to take from") //nolint:wrapcheck // new error, nothing to wrap
+	return IncomingMessage{}, errors.New("dataplane: router has no backends to take from") //nolint:wrapcheck // new error, nothing to wrap
 }
 
 // abortRace harvests arrived outcomes, parks stragglers in the
@@ -350,7 +350,7 @@ func (r *Router) abortRace(ctx context.Context, results <-chan routerTakeResult,
 		default:
 			go r.drainRaceResults(results, remaining)
 
-			return fmt.Errorf("transports: router take context done: %w", err)
+			return fmt.Errorf("dataplane: router take context done: %w", err)
 		}
 	}
 }
@@ -381,7 +381,7 @@ func (r *Router) TakeBytes(ctx context.Context) (IncomingMessage, error) {
 
 	err := ctx.Err()
 	if err != nil {
-		return IncomingMessage{}, fmt.Errorf("transports: router take context done: %w", err)
+		return IncomingMessage{}, fmt.Errorf("dataplane: router take context done: %w", err)
 	}
 
 	if err := r.checkReady(); err != nil {
@@ -420,7 +420,7 @@ func (r *Router) TakeBytes(ctx context.Context) (IncomingMessage, error) {
 func (r *Router) fanOut(ctx context.Context, op string, call func(Backend) error) error {
 	err := ctx.Err()
 	if err != nil {
-		return fmt.Errorf("transports: router %s context done: %w", op, err)
+		return fmt.Errorf("dataplane: router %s context done: %w", op, err)
 	}
 
 	r.mu.Lock()
@@ -438,7 +438,7 @@ func (r *Router) fanOut(ctx context.Context, op string, call func(Backend) error
 	for _, name := range order {
 		err := call(backends[name])
 		if err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("transports: router %s backend %q: %w", op, name, err)
+			firstErr = fmt.Errorf("dataplane: router %s backend %q: %w", op, name, err)
 		}
 	}
 
@@ -528,7 +528,7 @@ func (r *Router) Close() error {
 		err := backends[name].Close()
 		if err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("transports: router close backend %q: %w", name, err)
+				firstErr = fmt.Errorf("dataplane: router close backend %q: %w", name, err)
 			}
 		}
 	}

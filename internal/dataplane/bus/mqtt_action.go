@@ -55,7 +55,7 @@ func MQTTGetResultServiceName(action string) (string, error) {
 	return name, nil
 }
 
-// FeedbackTopicName returns the ROS topic name for feedback on MQTT.
+// FeedbackTopicName returns the topic name for feedback on MQTT.
 func MQTTFeedbackTopicName(action string) (string, error) {
 	name, err := mqtt.FeedbackTopicName(action)
 	if err != nil {
@@ -65,7 +65,7 @@ func MQTTFeedbackTopicName(action string) (string, error) {
 	return name, nil
 }
 
-// StatusTopicName returns the ROS topic name for status on MQTT.
+// StatusTopicName returns the topic name for status on MQTT.
 func MQTTStatusTopicName(action string) (string, error) {
 	name, err := mqtt.StatusTopicName(action)
 	if err != nil {

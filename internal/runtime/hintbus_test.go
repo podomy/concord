@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -226,5 +227,8 @@ func TestOpenHintMQTTBackendBadBroker(t *testing.T) {
 	_, err := openHintMQTTBackend(context.Background(), "concord-test", "  ")
 	if err == nil {
 		t.Fatal("expected error for whitespace broker URL")
+	}
+	if got := err.Error(); !strings.Contains(got, "mqtt") {
+		t.Fatalf("error = %q, want mqtt context", got)
 	}
 }
