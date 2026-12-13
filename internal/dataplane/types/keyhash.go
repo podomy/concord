@@ -5,6 +5,7 @@ package types
 import (
 	"crypto/md5" //nolint:gosec // G501: MD5 is mandated by DDS-XTypes 7.6.8.1 for KeyHash
 	"fmt"
+	"math"
 )
 
 // KeyHash computation per DDS-XTypes 1.4 section 7.6.8.1.
@@ -362,54 +363,85 @@ func toLongDouble(v any) (LongDouble, bool) {
 	}
 }
 
-// toUint32 converts integer Go values to uint32 for key encoding.
-func toUint32(v any) (uint32, bool) {
+// unsignedValue converts any unsigned integer Go value to uint64.
+func unsignedValue(v any) (uint64, bool) {
 	switch x := v.(type) {
-	case uint32:
-		return x, true
-	case uint8:
-		return uint32(x), true
-	case uint16:
-		return uint32(x), true
 	case uint64:
-		if x > 0xFFFFFFFF {
-			return 0, false
-		}
-		return uint32(x), true
-	case int:
-		if x < 0 || uint64(x) > 0xFFFFFFFF {
-			return 0, false
-		}
-		return uint32(x), true
-	case int32:
-		if x < 0 {
-			return 0, false
-		}
-		return uint32(x), true
+		return x, true
+	case uint32:
+		return uint64(x), true
+	case uint16:
+		return uint64(x), true
+	case uint8:
+		return uint64(x), true
+	case uint:
+		return uint64(x), true
 	default:
 		return 0, false
 	}
 }
 
-// toInt32 converts integer Go values to int32 for key encoding.
-func toInt32(v any) (int32, bool) {
+// signedValue converts any signed integer Go value to int64 with sign
+// extension.
+func signedValue(v any) (int64, bool) {
 	switch x := v.(type) {
-	case int32:
+	case int64:
 		return x, true
-	case int8:
-		return int32(x), true
+	case int32:
+		return int64(x), true
 	case int16:
-		return int32(x), true
+		return int64(x), true
+	case int8:
+		return int64(x), true
 	case int:
-		if int64(x) < -2147483648 || int64(x) > 2147483647 {
-			return 0, false
-		}
-		return int32(x), true
-	case uint8:
-		return int32(x), true
+		return int64(x), true
 	default:
 		return 0, false
 	}
+}
+
+// uint64Value converts any integer Go value to uint64, rejecting
+// negatives without reinterpreting them as two's complement.
+func uint64Value(v any) (uint64, bool) {
+	if u, ok := unsignedValue(v); ok {
+		return u, true
+	}
+	if i, ok := signedValue(v); ok && i >= 0 {
+		return uint64(i), true
+	}
+	return 0, false
+}
+
+// int64Value converts any integer Go value to int64 with range checks.
+// Unsigned inputs must fit in MaxInt64; larger values fail instead of
+// reinterpreting as negative. Signed inputs keep their value with
+// sign extension.
+func int64Value(v any) (int64, bool) {
+	if i, ok := signedValue(v); ok {
+		return i, true
+	}
+	if u, ok := unsignedValue(v); ok && u <= math.MaxInt64 {
+		return int64(u), true
+	}
+	return 0, false
+}
+
+// toUint32 converts integer Go values to uint32 for key encoding.
+func toUint32(v any) (uint32, bool) {
+	u, ok := uint64Value(v)
+	if !ok || u > 0xFFFFFFFF {
+		return 0, false
+	}
+	return uint32(u), true
+}
+
+// toInt32 converts integer Go values to int32 for key encoding.
+func toInt32(v any) (int32, bool) {
+	i, ok := int64Value(v)
+	if !ok || i < -2147483648 || i > 2147483647 {
+		return 0, false
+	}
+	return int32(i), true
 }
 
 // toUint64 converts integer Go values to uint64 for unsigned key encoding.
@@ -418,29 +450,7 @@ func toInt32(v any) (int32, bool) {
 // reinterpreting as two's complement. This keeps unsigned key fields
 // fail-closed: a negative int never aliases a large uint64 on the wire.
 func toUint64(v any) (uint64, bool) {
-	switch x := v.(type) {
-	case uint64:
-		return x, true
-	case int64:
-		if x < 0 {
-			return 0, false
-		}
-		return uint64(x), true
-	case uint32:
-		return uint64(x), true
-	case int32:
-		if x < 0 {
-			return 0, false
-		}
-		return uint64(x), true
-	case int:
-		if x < 0 {
-			return 0, false
-		}
-		return uint64(x), true
-	default:
-		return 0, false
-	}
+	return uint64Value(v)
 }
 
 // toInt64 converts integer Go values to int64 for signed key encoding.
@@ -449,23 +459,7 @@ func toUint64(v any) (uint64, bool) {
 // of reinterpreting as negative. Signed inputs keep their value with
 // sign extension.
 func toInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int64:
-		return x, true
-	case int32:
-		return int64(x), true
-	case int:
-		return int64(x), true
-	case uint64:
-		if x > 0x7FFFFFFFFFFFFFFF {
-			return 0, false
-		}
-		return int64(x), true
-	case uint32:
-		return int64(x), true
-	default:
-		return 0, false
-	}
+	return int64Value(v)
 }
 
 // EncodeKeyFieldChunks builds holder chunks from live values.
