@@ -18,6 +18,12 @@ type JSONL struct {
 	mu   sync.Mutex
 }
 
+// maxEventBytes caps one journal line. The reader accepts up to 10 MiB,
+// but anything past 1 MiB is a producer bug: sync already caps payloads
+// there, so the local write path stays at least as strict and one giant
+// line can never brick every reboot.
+const maxEventBytes = 1 << 20
+
 // Append marshals the event and appends it as a JSON line to the journal file.
 // It checks for context cancellation before acquiring the write lock.
 // Each append ends with one newline and an fsync, so a crash can leave
@@ -37,6 +43,9 @@ func (j *JSONL) Append(ctx context.Context, event Event) error {
 	data, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("marshal journal event: %w", err)
+	}
+	if len(data) > maxEventBytes {
+		return fmt.Errorf("journal event exceeds %d bytes: %d", maxEventBytes, len(data))
 	}
 
 	_, err = j.file.Write(append(data, '\n'))

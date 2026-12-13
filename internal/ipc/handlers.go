@@ -6,6 +6,7 @@ package ipc
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -137,6 +138,13 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 
 	if input.ID == uuid.Nil {
 		input.ID = uuid.New()
+	} else if existing, err := s.workloads.Get(r.Context(), input.ID); err != nil {
+		s.logger.Error("failed to check workload id", logs.Error(err))
+		writeError(w, http.StatusInternalServerError, "failed to check workload id: "+err.Error())
+		return
+	} else if existing != nil {
+		writeError(w, http.StatusConflict, "workload id already exists")
+		return
 	}
 
 	spec := sdkToInternalWorkload(input)
@@ -362,6 +370,10 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 
 	updated := *spec
 	updated.Image = strings.TrimSpace(input.Image)
+	if updated.AssignmentEpoch == math.MaxUint64 {
+		writeError(w, http.StatusConflict, "workload epoch exhausted, resubmit as new")
+		return
+	}
 	updated.AssignmentEpoch++
 	if err := updated.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid workload: "+err.Error())
@@ -415,6 +427,9 @@ func (s *Server) handleDeleteWorkload(w http.ResponseWriter, r *http.Request) {
 
 	tombstone := *spec
 	tombstone.Removed = true
+	if tombstone.AssignmentEpoch < math.MaxUint64 {
+		tombstone.AssignmentEpoch++
+	}
 
 	payload, err := json.Marshal(tombstone)
 	if err != nil {

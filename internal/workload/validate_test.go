@@ -59,7 +59,26 @@ func TestSpecValidateRejects(t *testing.T) {
 		{"bad file", func(s *Spec) {
 			s.Files = []FileRef{{Path: "relative", Digest: "sha256:" + strings.Repeat("a", 64)}}
 		}},
+		{"duplicate file", func(s *Spec) {
+			f := FileRef{Path: "/bin/x", Digest: "sha256:" + strings.Repeat("a", 64)}
+			s.Files = []FileRef{f, f}
+		}},
 		{"self dependency", func(s *Spec) { s.DependsOn = []uuid.UUID{id} }},
+		{"duplicate dependency", func(s *Spec) {
+			other := uuid.New()
+			s.DependsOn = []uuid.UUID{other, other}
+		}},
+		{"nil id", func(s *Spec) { s.ID = uuid.Nil }},
+		{"negative stop timeout", func(s *Spec) { s.StopTimeoutSeconds = -1 }},
+		{"huge stop timeout", func(s *Spec) { s.StopTimeoutSeconds = 1 << 30 }},
+		{"relative health path", func(s *Spec) { s.HealthPath = "health" }},
+		{"health path query smuggle", func(s *Spec) { s.HealthPath = "/health?x=1" }},
+		{"oversized command", func(s *Spec) {
+			s.Command = make([]string, 65)
+		}},
+		{"loader env override", func(s *Spec) { s.Env = map[string]string{"LD_PRELOAD": "/tmp/x.so"} }},
+		{"bad env key", func(s *Spec) { s.Env = map[string]string{"9LIVES": "x"} }},
+		{"huge cpu shares", func(s *Spec) { s.Resources.CPUShares = 1<<20 + 1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
