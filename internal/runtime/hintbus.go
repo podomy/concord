@@ -65,7 +65,7 @@ func startHintBus(
 	}
 	publishCh := make(chan hints.Hint, hintPublishQueue)
 	hintCh := hints.NewChannel()
-	journalview.SetNotify(func(event journal.Event) {
+	journalview.SetHintObserver(func(event journal.Event) {
 		h := hints.Hint{Origin: event.NodeID, Tip: event.ID}
 		select {
 		case publishCh <- h:
@@ -118,7 +118,7 @@ func attachHintBus(
 	}
 	hintCh := startHintBus(runCtx, logger, backends, bg)
 	return hintCh, func() {
-		journalview.ClearNotify()
+		journalview.ClearHintObserver()
 		for _, backend := range backends {
 			err := backend.Close()
 			if err != nil {

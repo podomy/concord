@@ -60,7 +60,7 @@ func (e *EventsByID) putEvent(b *bolt.Bucket, event journal.Event) error {
 //
 //nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByID) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancelation"); err != nil {
+	if err := checkContext(ctx, "context cancellation"); err != nil {
 		return err
 	}
 
@@ -113,7 +113,7 @@ func (e *EventsByID) replayEvents(ctx context.Context, jr journalreader.Reader, 
 
 // readEvent reads the next event from the journal reader while respecting context cancellation.
 func readEvent(ctx context.Context, jr journalreader.Reader) (*journal.Event, error) {
-	if err := checkContext(ctx, "context cancelation during rebuild"); err != nil {
+	if err := checkContext(ctx, "context cancellation during rebuild"); err != nil {
 		return nil, err
 	}
 
@@ -132,7 +132,7 @@ func readEvent(ctx context.Context, jr journalreader.Reader) (*journal.Event, er
 //
 //nolint:dupl // Projection methods intentionally keep rebuild flow local to each view.
 func (e *EventsByID) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancelation"); err != nil {
+	if err := checkContext(ctx, "context cancellation"); err != nil {
 		return err
 	}
 

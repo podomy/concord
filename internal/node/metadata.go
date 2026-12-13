@@ -60,17 +60,17 @@ func GetTotalMemoryMB() (uint64, error) {
 // GetCPUFreqMHz reads the aggregate CPU frequency in MHz across all active
 // CPU cores listed in /proc/cpuinfo.
 func GetCPUFreqMHz() (float64, error) {
-	mhz, err := readProcCPU()
+	mhz, err := readCPUFreqMHz()
 	if err != nil {
-		return 0, fmt.Errorf("read sys cpu freq: %w", err)
+		return 0, fmt.Errorf("read cpu MHz from /proc/cpuinfo: %w", err)
 	}
 
 	return mhz, nil
 }
 
-// readProcCPU parses /proc/cpuinfo to compute the aggregate clock frequency in MHz
-// across all CPU cores present on the system.
-func readProcCPU() (float64, error) {
+// readCPUFreqMHz parses /proc/cpuinfo to compute the aggregate clock
+// frequency in MHz across all CPU cores present on the system.
+func readCPUFreqMHz() (float64, error) {
 	file, err := os.Open("/proc/cpuinfo")
 	if err != nil {
 		return 0, fmt.Errorf("open file: %w", err)

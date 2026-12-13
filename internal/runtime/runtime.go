@@ -18,6 +18,7 @@ import (
 	"github.com/podomy/concord/internal/certs"
 	"github.com/podomy/concord/internal/cn"
 	"github.com/podomy/concord/internal/dnsserver"
+	"github.com/podomy/concord/internal/geo"
 	"github.com/podomy/concord/internal/ipc"
 	"github.com/podomy/concord/internal/journal"
 	"github.com/podomy/concord/internal/journalview"
@@ -525,7 +526,7 @@ func nodeIndex(
 ) (int, error) {
 	err := ctx.Err()
 	if err != nil {
-		return 0, fmt.Errorf("context cancelation: %w", err)
+		return 0, fmt.Errorf("node index: %w", err)
 	}
 
 	members, err := peerService.Members()
@@ -773,45 +774,13 @@ func refreshAnchors(logger *logs.Logger, fallbackAnchors []node.AnchorEntry) []n
 	return config.Anchors
 }
 
-// discoverAndJoin performs one discovery round: mDNS LAN candidates plus
-// configured anchors ordered nearest-first plus dataplane announcements,
-// filtered, and Join. Anchors reload from config every round; position
-// arrives over IPC instead, so the file is never polled for it. See
-// docs/trail.
-func discoverAndJoin(
-	ctx context.Context,
-	logger *logs.Logger,
-	peerService *peerdiscovery.MemberService,
-	anchors []node.AnchorEntry,
-	sampler *node.Sampler,
-	discoverySources []peerdiscovery.Resolver,
-) {
-	// Anchor edits take effect without a restart; a boot snapshot is
-	// never used past the first round's fallback.
-	liveAnchors := refreshAnchors(logger, anchors)
-	pos := sampler.LastPosition()
-	if err := peerService.Publish(); err != nil {
-		logger.Debug("publish metadata", logs.Error(err))
-	}
-
-	localAddress, err := peerService.LocalAddr()
-	if err != nil {
-		logger.Warn("peer service local addr failed",
-			logs.Error(err))
-		return
-	}
-
-	members, err := peerService.Members()
-	if err != nil {
-		logger.Warn(
-			"peer service members failed",
-			logs.Error(err),
-		)
-		return
-	}
-
-	// Each source fails independently: mDNS fails off-LAN by design, and
-	// anchors must work exactly there, so neither failure stops the other.
+// collectDiscoveryCandidates merges mDNS, anchor, and bus sources and
+// dedupes the result. Each source fails independently: mDNS fails
+// off-LAN by design, and anchors must work exactly there, so neither
+// failure stops the other. An anchor failure aborts the round with nil
+// so a bad anchor config is loud instead of silently joining a partial
+// view; mDNS and bus failures only skip their source.
+func collectDiscoveryCandidates(ctx context.Context, logger *logs.Logger, pos *geo.Point, liveAnchors []node.AnchorEntry, localAddress netip.AddrPort, discoverySources []peerdiscovery.Resolver) []netip.AddrPort {
 	var candidates []netip.AddrPort
 	mdnsResolver := peerdiscovery.MDNSResolver{
 		Timeout: 5 * time.Second,
@@ -833,17 +802,16 @@ func discoverAndJoin(
 			"anchor resolve failed",
 			logs.Error(err),
 		)
-		return
+		return nil
 	}
 	candidates = append(candidates, anchorAddrs...)
 	candidates = append(candidates, collectBusCandidates(ctx, logger, localAddress, discoverySources)...)
-	candidates = dedupeAddrs(candidates)
-	if len(candidates) == 0 {
-		logger.Debug("peer discovery: no candidates")
-		logMemberlist(logger, peerService)
-		return
-	}
+	return dedupeAddrs(candidates)
+}
 
+// joinCollected filters already-known addresses, joins the rest, and
+// logs the outcome. It reports whether the round joined anything new.
+func joinCollected(logger *logs.Logger, peerService *peerdiscovery.MemberService, candidates []netip.AddrPort, localAddress netip.AddrPort, members []peerdiscovery.Node) {
 	candidates = filterJoinCandidates(
 		candidates,
 		localAddress,
@@ -883,6 +851,53 @@ func discoverAndJoin(
 		)
 	}
 	logMemberlist(logger, peerService)
+}
+
+// discoverAndJoin performs one discovery round: mDNS LAN candidates plus
+// configured anchors ordered nearest-first plus dataplane announcements,
+// filtered, and Join. Anchors reload from config every round; position
+// arrives over IPC instead, so the file is never polled for it. See
+// docs/trail.
+func discoverAndJoin(
+	ctx context.Context,
+	logger *logs.Logger,
+	peerService *peerdiscovery.MemberService,
+	anchors []node.AnchorEntry,
+	sampler *node.Sampler,
+	discoverySources []peerdiscovery.Resolver,
+) {
+	// Anchor edits take effect without a restart; a boot snapshot is
+	// never used past the first round's fallback.
+	liveAnchors := refreshAnchors(logger, anchors)
+	pos := sampler.LastPosition()
+	if err := peerService.Publish(); err != nil {
+		logger.Debug("publish metadata", logs.Error(err))
+	}
+
+	localAddress, err := peerService.LocalAddr()
+	if err != nil {
+		logger.Warn("peer service local addr failed",
+			logs.Error(err))
+		return
+	}
+
+	members, err := peerService.Members()
+	if err != nil {
+		logger.Warn(
+			"peer service members failed",
+			logs.Error(err),
+		)
+		return
+	}
+
+	candidates := collectDiscoveryCandidates(ctx, logger, pos, liveAnchors, localAddress, discoverySources)
+	if len(candidates) == 0 {
+		logger.Debug("peer discovery: no candidates")
+		logMemberlist(logger, peerService)
+		return
+	}
+
+	joinCollected(logger, peerService, candidates, localAddress, members)
 }
 
 // logMemberlist writes the current memberlist view: id, address, state.

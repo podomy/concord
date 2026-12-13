@@ -243,6 +243,10 @@ var (
 	dnsSrv *dns.Server
 )
 
+// DNSPort is the embedded DNS server UDP port, owned here next to the
+// listener that binds it.
+const DNSPort = "8053"
+
 // Stop shuts down the server started by Start. It is idempotent and safe
 // when Start never ran: with no server registered it is a no-op, and a
 // second call after shutdown (or after context cancel) shuts down
@@ -275,7 +279,7 @@ func takeDNSServer() *dns.Server {
 // with TC set; see maxUDPResponse.
 func Start(ctx context.Context, memberService *peerdiscovery.MemberService, logger *logs.Logger, addr string) error {
 	if addr == "" {
-		addr = ":" + peerdiscovery.DNSPort
+		addr = ":" + DNSPort
 	}
 
 	var lc net.ListenConfig

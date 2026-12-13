@@ -127,7 +127,7 @@ func runHealthChecks(ctx context.Context, logger *logs.Logger, running map[uuid.
 			if entry.Spec.Restart == workload.RestartNever {
 				continue
 			}
-			logger.Warn("restarting unhealthy workload")
+			logger.Warn("restarting unhealthy workload", logs.String("id", entry.Spec.ID.String()))
 			stopWorkloadProcess(logger, entry.Spec, running)
 		case workload.HealthActionSignal:
 			signalUnhealthy(ctx, logger, entry, j, views, nodeID)
@@ -191,7 +191,7 @@ func signalUnhealthy(ctx context.Context, logger *logs.Logger, entry *WorkloadEn
 	if entry.unhealthyReported {
 		return
 	}
-	logger.Warn("signaling unhealthy workload")
+	logger.Warn("signaling unhealthy workload", logs.String("id", entry.Spec.ID.String()))
 	payload, err := json.Marshal(workload.Unhealthy{WorkloadID: entry.Spec.ID})
 	if err != nil {
 		logger.Error("marshal unhealthy event", logs.Error(err))

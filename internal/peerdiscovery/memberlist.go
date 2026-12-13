@@ -32,7 +32,10 @@ import (
 
 // OverlayPrefix is the workload and WireGuard mesh.
 // Memberlist must not advertise or Join addresses in this
-// range. It must stay disjoint from the underlay NIC.
+// range. It must stay disjoint from the underlay NIC. It is a var
+// because netip.Prefix has no const form; treat it as frozen and do
+// not reassign: dialability checks across peerdiscovery compare
+// against this single value.
 var OverlayPrefix = netip.MustParsePrefix("10.0.0.0/16")
 
 // MemberService wraps memberlist membership tracking for
@@ -174,13 +177,10 @@ func (w *MemberlistLogWriter) Write(p []byte) (int, error) {
 // identity is this node's Noise identity for gossip. An empty identity (nil
 // Pub) advertises no Noise key; peers then cannot open Noise sessions to this
 // node until it restarts with an identity.
-func Start(
-	logger *logs.Logger,
-	node Node,
-	join []netip.AddrPort,
-	advertise netip.Addr,
-	identity NoiseIdentity,
-) (*MemberService, error) {
+// baseMemberlistConfig returns the tuned local config for node. Probe
+// intervals relax toward LAN values so jitter stops false-suspecting
+// healthy peers; TCPTimeout stays 1s so dead anchors fail fast.
+func baseMemberlistConfig(logger *logs.Logger, node Node, advertise netip.Addr, gossipKey []byte) (*memberlist.Config, error) {
 	config := memberlist.DefaultLocalConfig()
 	config.Name = node.ID.String()
 	config.BindAddr = node.Address.Addr().String()
@@ -202,10 +202,6 @@ func Start(
 	// their direction. Key rotation has no protocol here: the key is fixed
 	// at provision time and node-key rotation rides NoiseGeneration
 	// (highest generation wins), not a gossip rekey.
-	gossipKey, gossipFP, err := gossipConfig(logger)
-	if err != nil {
-		return nil, fmt.Errorf("load gossip key: %w", err)
-	}
 	config.SecretKey = gossipKey
 	config.GossipVerifyIncoming = true
 	config.GossipVerifyOutgoing = true
@@ -229,12 +225,13 @@ func Start(
 			}, "", 0,
 		)
 	}
+	return config, nil
+}
 
-	cpuMHz, memoryMB, err := sampleCapacity()
-	if err != nil {
-		return nil, err
-	}
-
+// newNodeDelegate returns the metadata delegate for node. Capacity is
+// snapshotted once at startup; pressure and position update live through
+// the delegate atomics.
+func newNodeDelegate(node Node, identity NoiseIdentity, cpuMHz float64, memoryMB uint64) *nodeMetadataDelegate {
 	delegate := &nodeMetadataDelegate{}
 	delegate.meta = func() NodeMetadata {
 		return NodeMetadata{
@@ -254,6 +251,31 @@ func Start(
 			NoiseGeneration: identity.Generation,
 		}
 	}
+	return delegate
+}
+
+func Start(
+	logger *logs.Logger,
+	node Node,
+	join []netip.AddrPort,
+	advertise netip.Addr,
+	identity NoiseIdentity,
+) (*MemberService, error) {
+	gossipKey, gossipFP, err := gossipConfig(logger)
+	if err != nil {
+		return nil, fmt.Errorf("load gossip key: %w", err)
+	}
+	config, err := baseMemberlistConfig(logger, node, advertise, gossipKey)
+	if err != nil {
+		return nil, err
+	}
+
+	cpuMHz, memoryMB, err := sampleCapacity()
+	if err != nil {
+		return nil, err
+	}
+
+	delegate := newNodeDelegate(node, identity, cpuMHz, memoryMB)
 	// Seed published with the initial snapshot so the first Publish is a
 	// no-op: memberlist already gossips this meta on join, an immediate
 	// UpdateNode would rebroadcast identical bytes.
