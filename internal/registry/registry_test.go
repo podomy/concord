@@ -99,7 +99,7 @@ func TestBlobManifestTagsRoundTrip(t *testing.T) {
 	if !bytes.Equal(rec.Body.Bytes(), data) {
 		t.Fatal("blob bytes differ from upload")
 	}
-	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+	manifest := []byte(`{"hello":"layer"}`)
 	rec = serve(t, reg, http.MethodPut, "/v2/"+repo+"/manifests/latest", manifest)
 	requireCode(t, rec, http.StatusCreated)
 	rec = serve(t, reg, http.MethodGet, "/v2/"+repo+"/manifests/latest", nil)
@@ -135,8 +135,8 @@ func TestBlobManifestTagsRoundTrip(t *testing.T) {
 func TestTagOverwriteChangesServedManifest(t *testing.T) {
 	reg := newTestRegistry(t)
 	repo := "testrepo/overwrite"
-	first := []byte(`{"schemaVersion":2,"hello":"one"}`)
-	second := []byte(`{"schemaVersion":2,"hello":"two"}`)
+	first := []byte(`{"hello":"one"}`)
+	second := []byte(`{"hello":"two"}`)
 	if digestOf(first) == digestOf(second) {
 		t.Fatal("test manifests must hash differently")
 	}
@@ -159,7 +159,7 @@ func TestTagOverwriteChangesServedManifest(t *testing.T) {
 // TestManifestDigestMismatch covers PUT by digest with a wrong body.
 func TestManifestDigestMismatch(t *testing.T) {
 	reg := newTestRegistry(t)
-	body := []byte(`{"schemaVersion":2}`)
+	body := []byte(`{"hello":"mismatch"}`)
 	wrong := digestOf([]byte("something else"))
 	rec := serve(t, reg, http.MethodPut, "/v2/testrepo/mismatch/manifests/"+wrong, body)
 	requireCode(t, rec, http.StatusBadRequest)
@@ -232,7 +232,7 @@ func TestUppercaseDigestNormalization(t *testing.T) {
 	if rec.Header().Get("Docker-Content-Digest") != digest {
 		t.Fatal("blob digest header not normalized to lowercase")
 	}
-	manifest := []byte(`{"schemaVersion":2}`)
+	manifest := []byte(`{"hello":"case"}`)
 	manDigest := digestOf(manifest)
 	rec = serve(t, reg, http.MethodPut, "/v2/"+repo+"/manifests/"+upperDigest(manDigest), manifest)
 	requireCode(t, rec, http.StatusCreated)
