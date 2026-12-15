@@ -7,7 +7,7 @@ Concord runs on Linux edge nodes, servers, and embedded controllers.
 Prerequisites
 
 - Operating System: Linux kernel 5.10+.
-- Architecture: amd64, arm64, armv7, or riscv64.
+- Architecture: amd64, arm64, armv7, armv6, or riscv64.
 - Runtime: runs as the daemon user; no root or CAP_SYS_ADMIN required.
 
 ---

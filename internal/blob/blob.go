@@ -24,7 +24,7 @@ const ChunkSize = 256 * 1024
 // Caps: the same budget bounds the registry wire fetch, the bundle
 // rootfs extract, and manifest total validation. Typed int64 (not
 // untyped) so 32-bit targets compile: the value overflows int on
-// armv7 and riscv64.
+// 32-bit arm and riscv64.
 const MaxImageBytes int64 = 32 << 30
 
 // DefaultDirName is the directory name used for blob storage under
