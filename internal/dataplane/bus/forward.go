@@ -27,15 +27,9 @@ func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error)
 
 // ForwardLoop relays every message from src to dst until ctx ends.
 //
-// It calls ForwardOnce in a loop. A nil backend fails fast on the first
-// iteration instead of hanging the loop. Context cancellation ends the
-// loop and reports ctx.Err. Any other take or publish error ends the loop
-// with a wrapped error naming the failed leg.
+// It calls ForwardOnce in a loop. The loop never returns nil: it ends
+// only on context cancellation, a nil backend, or a take/publish
+// failure, each reported as an error naming the failed leg.
 func ForwardLoop(ctx context.Context, src, dst Backend) error {
-	err := dataplane.ForwardLoop(ctx, src, dst)
-	if err != nil {
-		return fmt.Errorf("bus: forward loop: %w", err)
-	}
-
-	return nil
+	return fmt.Errorf("bus: forward loop: %w", dataplane.ForwardLoop(ctx, src, dst))
 }

@@ -368,9 +368,8 @@ func TestSandboxLiveTinyRootfs(t *testing.T) {
 	var out bytes.Buffer
 	handle, err := launcher.Start(ctx, proc.StartConfig{ID: uuid.New(), BinPath: "/hello", Dir: "/", Stdout: &out})
 	if err != nil {
-		var tierErr *sandbox.TierError
-		if errors.As(err, &tierErr) {
-			t.Skipf("host refused Strong at start, skipping live run: %v", err)
+		if tierErr, ok := errors.AsType[*sandbox.TierError](err); ok {
+			t.Skipf("host refused Strong at start, skipping live run: %v", tierErr)
 		}
 		t.Fatalf("sandbox start: %v", err)
 	}

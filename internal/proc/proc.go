@@ -138,8 +138,7 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 		code := 0
 		if werr != nil {
 			code = -1
-			var exitErr *exec.ExitError
-			if errors.As(werr, &exitErr) {
+			if exitErr, ok := errors.AsType[*exec.ExitError](werr); ok {
 				code = exitErr.ExitCode()
 			}
 		}
