@@ -1303,6 +1303,47 @@ func (r *Registry) writeManifestPutHeaders(w http.ResponseWriter, repo, tag, dig
 	w.WriteHeader(http.StatusCreated)
 }
 
+// hasManifestBlob reports whether a digest exists as raw or chunked.
+// Raw covers small and large monolithic blobs, chunked covers split blobs.
+func (r *Registry) hasManifestBlob(digest string) bool {
+	if r.store.HasRaw(digest) {
+		return true
+	}
+	return r.store.HasBlob(digest)
+}
+
+// hasImageBlobs reports whether every config and layer blob exists.
+func (r *Registry) hasImageBlobs(m blob.ImageManifest) bool {
+	if !r.hasManifestBlob(m.Config.Digest) {
+		return false
+	}
+	for _, l := range m.Layers {
+		if !r.hasManifestBlob(l.Digest) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkImageManifest validates an image manifest and its blob references.
+// Over-cap totals fail 413, other problems fail 400 with MANIFEST_INVALID.
+func (r *Registry) checkImageManifest(w http.ResponseWriter, raw []byte) bool {
+	m, err := blob.ValidateImageManifest(raw, 32<<30)
+	if err != nil {
+		if strings.Contains(err.Error(), "too large") {
+			writeError(w, http.StatusRequestEntityTooLarge, "MANIFEST_INVALID", "manifest too large")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "MANIFEST_INVALID", "invalid image manifest")
+		return false
+	}
+	if !r.hasImageBlobs(m) {
+		writeError(w, http.StatusBadRequest, "MANIFEST_INVALID", "unknown blob")
+		return false
+	}
+	return true
+}
+
 // serveManifestPut stores a manifest under a tag or verifies a digest PUT.
 // It shares the blob upload concurrency bound and disk precheck: excess
 // PUTs fail fast 503 and a full disk fails 413 before any body is read.
@@ -1320,6 +1361,11 @@ func (r *Registry) serveManifestPut(w http.ResponseWriter, req *http.Request, re
 	}
 	if !checkManifestJSON(w, raw) {
 		return
+	}
+	if blob.IsImageManifestJSON(raw) {
+		if !r.checkImageManifest(w, raw) {
+			return
+		}
 	}
 	if isDigest {
 		r.storeManifestBytes(w, req.Context(), repo, "", digest, raw)

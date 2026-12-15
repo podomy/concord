@@ -24,7 +24,7 @@ func TestRobustManifestPutSaturated503(t *testing.T) {
 
 	reg := newTestRegistry(t)
 	target := "/v2/testrepo/robust-bound/manifests/latest"
-	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+	manifest := []byte(`{"hello":"robust-bound"}`)
 
 	for range maxConcurrentUploads {
 		uploadSlots <- struct{}{}
@@ -60,7 +60,7 @@ func TestRobustManifestPutUnknownLength201(t *testing.T) {
 	// No t.Parallel: serveManifestPut takes an upload slot, which the
 	// saturated-bound test holds while it runs.
 	reg := newTestRegistry(t)
-	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+	manifest := []byte(`{"hello":"robust-chunked"}`)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/v2/testrepo/robust-chunked/manifests/latest", io.NopCloser(bytes.NewReader(manifest)))
 	req.ContentLength = -1
 	rec := httptest.NewRecorder()
