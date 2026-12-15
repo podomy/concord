@@ -43,13 +43,12 @@ const imageRootfsName = "rootfs"
 const fileArtifactLayerMedia = "application/vnd.concord.file.v1+binary"
 
 // isFileArtifactManifest reports whether m names file blobs instead of
-// image layers: zero layers, or any file-artifact binary layer. The
-// manifest allowlist keeps that one custom type for SDK file pushes, so
-// the stage path catches it here and refuses with the file-digest hint.
+// image layers: any file-artifact binary layer. The manifest allowlist
+// keeps that one custom type for SDK file pushes, so the stage path
+// catches it here and refuses with the file-digest hint. No empty-layers
+// arm: ValidateImageManifest rejects layerless manifests first, so the
+// stage path never sees one.
 func isFileArtifactManifest(m blob.ImageManifest) bool {
-	if len(m.Layers) == 0 {
-		return true
-	}
 	for _, l := range m.Layers {
 		if l.MediaType == fileArtifactLayerMedia {
 			return true
@@ -165,11 +164,24 @@ func imageMissDigests(spec workload.Spec, manifest blob.ImageManifest) []string 
 }
 
 // checkImageEntrypointExists stats the merged entrypoint inside the
-// assembled rootfs and fails closed when it is missing or not a regular
-// file. The resolved path names every failure so a missing payload file
-// is attributable.
+// assembled rootfs and fails closed when it is missing, escapes the
+// rootfs, or is not an executable regular file. The resolved path
+// names every failure so a missing payload file is attributable. It is
+// the single choke point for entrypoint shape: callers pass the raw
+// argv[0] and this func cleans, confines, and stats it.
 func checkImageEntrypointExists(rootfs string, argv []string) error {
-	target := filepath.Join(rootfs, filepath.FromSlash(argv[0]))
+	if len(argv) == 0 {
+		return fmt.Errorf("image entrypoint argv is empty") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	cleaned, err := cleanImageEntrypoint(argv[0])
+	if err != nil {
+		return err
+	}
+	base := filepath.Clean(rootfs)
+	target := filepath.Join(base, cleaned)
+	if target != base && !strings.HasPrefix(target, base+string(filepath.Separator)) {
+		return fmt.Errorf("image entrypoint %q escapes the rootfs", argv[0])
+	}
 	fi, err := os.Lstat(target)
 	if err != nil {
 		return fmt.Errorf("image entrypoint %q missing from rootfs at %s: %w", argv[0], target, err)
@@ -177,7 +189,37 @@ func checkImageEntrypointExists(rootfs string, argv []string) error {
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("image entrypoint %q at %s is not a regular file", argv[0], target)
 	}
+	if fi.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("image entrypoint %q at %s is not executable", argv[0], target)
+	}
 	return nil
+}
+
+// cleanImageEntrypoint cleans argv[0] and rejects rootfs escapes: an
+// empty entry, a non-absolute path, a bare dot, or any dot or dot-dot
+// element. The dot-dot scan runs on the raw entry because Clean
+// lexically drops a leading .. above root (/x/../../etc becomes /etc),
+// which would hide the traversal from a post-Clean check; the Join-site
+// prefix check stays as the second bar for anything normalization
+// still moves.
+func cleanImageEntrypoint(entry string) (string, error) {
+	if entry == "" {
+		return "", fmt.Errorf("image entrypoint is empty") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	slashed := filepath.FromSlash(entry)
+	if !filepath.IsAbs(slashed) {
+		return "", fmt.Errorf("image entrypoint %q is not absolute", entry)
+	}
+	for el := range strings.SplitSeq(slashed, string(filepath.Separator)) {
+		if el == ".." || el == "." {
+			return "", fmt.Errorf("image entrypoint %q escapes the rootfs", entry)
+		}
+	}
+	cleaned := filepath.Clean(slashed)
+	if cleaned == "." {
+		return "", fmt.Errorf("image entrypoint %q escapes the rootfs", entry)
+	}
+	return cleaned, nil
 }
 
 // ensureImageWorkDir creates the resolved workdir inside the assembled
@@ -264,7 +306,7 @@ func finishImageStage(ctx context.Context, logger *logs.Logger, spec workload.Sp
 	}
 	err = ensureImageWorkDir(rootfs, imgCfg.Config.WorkingDir)
 	if err != nil {
-		return "", err
+		return "", refuseImage(err)
 	}
 	err = checkImageEntrypointExists(rootfs, argv)
 	if err != nil {
@@ -608,16 +650,21 @@ func checkImageRunningTotal(digest string, total, size int64) error {
 }
 
 // stageOneLayer fetches one layer digest into a temp file and reports
-// its path. A failed fetch removes the temp.
+// its path. A failed fetch removes the temp. The fetch runs through
+// stageFetchCapped at the image total cap: the poll aborts a runaway
+// layer before the post-fetch stat gates. That relies on PullTo
+// streaming bytes to dest as it goes; a client that buffers elsewhere
+// and renames at the end would only trip the stat gates after the
+// fetch lands.
 func stageOneLayer(ctx context.Context, digest, stageDir string) (string, error) {
 	name, cleanup, err := createFetchTemp(stageDir, "layer-*.part")
 	if err != nil {
 		return "", err
 	}
-	err = stageFetch(ctx, digest, name)
+	err = stageFetchCapped(ctx, digest, name, imageTotalCapBytes)
 	if err != nil {
 		cleanup()
-		return "", fmt.Errorf("image layer fetch %s: %w", digest, err)
+		return "", err
 	}
 	return name, nil
 }

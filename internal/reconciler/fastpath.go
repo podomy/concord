@@ -274,9 +274,9 @@ func sampleWorkloadEntry(logger *logs.Logger, sampler *node.Sampler, entry *Work
 		logger.Debug("sample workload stats", logs.String("id", entry.Spec.ID.String()), logs.Error(err))
 		return
 	}
-	var memLimit uint64
-	if entry.Spec.Resources.MemoryMB > 0 {
-		memLimit = uint64(entry.Spec.Resources.MemoryMB) * 1024 * 1024
-	}
+	// Saturate through proc.MemBytes: a hand-written spec bypasses
+	// submit validation, and a raw shift wraps a huge MemoryMB into a
+	// small limit.
+	memLimit := proc.MemBytes(entry.Spec.Resources.MemoryMB)
 	sampler.SampleWorkload(entry.Spec.ID, cpuTotal, memBytes, memLimit, clock.Now())
 }

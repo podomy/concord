@@ -93,6 +93,12 @@ func isLayerMediaType(mt string) bool {
 	if mt == "application/vnd.docker.image.rootfs.diff.tar.gzip" {
 		return true
 	}
+	if mt == "application/vnd.docker.image.rootfs.diff.tar+zstd" {
+		return true
+	}
+	if mt == "application/vnd.docker.image.rootfs.diff.tar+gzip" {
+		return true
+	}
 	if mt == "application/vnd.docker.image.rootfs.diff.tar.zstd" {
 		return true
 	}
