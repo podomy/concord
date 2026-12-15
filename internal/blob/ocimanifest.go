@@ -6,7 +6,6 @@ package blob
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 )
 
 // Descriptor binds a media type to content by digest and size.
@@ -24,10 +23,13 @@ type ImageManifest struct {
 	Layers        []Descriptor `json:"layers"`
 }
 
-// ImageConfig is the image config subset the registry reads.
+// ImageConfig is the image config subset the registry reads. Variant
+// is parsed and carried but never enforced: pure Go reports no host
+// variant, so there is nothing sound to compare against.
 type ImageConfig struct {
 	Architecture string `json:"architecture"`
 	OS           string `json:"os"`
+	Variant      string `json:"variant"`
 	Config       struct {
 		Env        []string `json:"Env"`
 		Entrypoint []string `json:"Entrypoint"`
@@ -37,32 +39,24 @@ type ImageConfig struct {
 	} `json:"config"`
 }
 
-// IsImageManifestJSON reports whether raw looks like an OCI image manifest.
-// It returns true when the JSON object has a schemaVersion field or a
-// mediaType containing manifest. Chunked manifests have neither, so they
-// pass through untouched.
+// IsImageManifestJSON reports whether raw is an OCI image manifest.
+// It requires schemaVersion 2 and a manifest media type from the
+// allowlist. OCI indexes and odd JSON fail here and stay opaque
+// passthrough: stored but never routable, since stageImageRootfs
+// always validates through ValidateImageManifest before assembling.
 func IsImageManifestJSON(raw []byte) bool {
-	var obj map[string]json.RawMessage
-	err := json.Unmarshal(raw, &obj)
+	var doc struct {
+		SchemaVersion int    `json:"schemaVersion"`
+		MediaType     string `json:"mediaType"`
+	}
+	err := json.Unmarshal(raw, &doc)
 	if err != nil {
 		return false
 	}
-	if obj == nil {
+	if doc.SchemaVersion != 2 {
 		return false
 	}
-	if _, ok := obj["schemaVersion"]; ok {
-		return true
-	}
-	mtRaw, ok := obj["mediaType"]
-	if !ok {
-		return false
-	}
-	var mt string
-	err = json.Unmarshal(mtRaw, &mt)
-	if err != nil {
-		return false
-	}
-	return strings.Contains(mt, "manifest")
+	return isManifestMediaType(doc.MediaType)
 }
 
 // isManifestMediaType reports whether mt is a known image manifest type.
@@ -78,7 +72,11 @@ func isConfigMediaType(mt string) bool {
 }
 
 // isLayerMediaType reports whether mt is a known layer type in the tar
-// family plus the file artifact binary layer kept for compat.
+// family plus the file artifact binary layer kept as the compat
+// exception: the SDK fileart client pushes schema-valid manifests with
+// this one custom layer, pinned by TestFileartPushAgainstRealRegistry,
+// so the allowlist keeps it while every other unknown layer media type
+// fails closed.
 func isLayerMediaType(mt string) bool {
 	if mt == "application/vnd.oci.image.layer.v1.tar" {
 		return true
@@ -109,20 +107,19 @@ func checkImageVersion(v int) error {
 	return nil
 }
 
-// checkImageMediaType validates the manifest media type.
+// checkImageMediaType requires an explicit manifest media type from the
+// allowlist. The SDK fileart client always sets the OCI manifest type,
+// so an empty type is a foreign shape and fails closed here.
 func checkImageMediaType(mt string) error {
-	if mt == "" {
-		return nil
-	}
 	if isManifestMediaType(mt) {
 		return nil
 	}
 	return fmt.Errorf("blob: unsupported image manifest media type %q", mt)
 }
 
-// checkImageConfig validates the config descriptor form.
-func checkImageConfig(c Descriptor) error {
-	_, err := verifyDigest(c.Digest)
+// checkImageConfigDescriptor validates the config descriptor form.
+func checkImageConfigDescriptor(c Descriptor) error {
+	_, err := VerifyDigest(c.Digest)
 	if err != nil {
 		return fmt.Errorf("blob: bad config digest %q: %w", c.Digest, err)
 	}
@@ -137,7 +134,7 @@ func checkImageConfig(c Descriptor) error {
 
 // checkImageLayer validates one layer descriptor form.
 func checkImageLayer(l Descriptor) error {
-	_, err := verifyDigest(l.Digest)
+	_, err := VerifyDigest(l.Digest)
 	if err != nil {
 		return fmt.Errorf("blob: bad layer digest %q: %w", l.Digest, err)
 	}
@@ -169,6 +166,18 @@ func checkImageLayers(layers []Descriptor) error {
 	return nil
 }
 
+// checkImageConfigLayered rejects a config digest reused as a layer.
+// One blob cannot be both config and layer content; overlap signals a
+// confused or malicious manifest.
+func checkImageConfigLayered(m ImageManifest) error {
+	for _, l := range m.Layers {
+		if l.Digest == m.Config.Digest {
+			return fmt.Errorf("blob: config digest reused as layer %q", l.Digest)
+		}
+	}
+	return nil
+}
+
 // checkImageTotal validates the summed config plus layer sizes fit the cap.
 func checkImageTotal(m ImageManifest, maxTotalBytes int64) error {
 	if m.Config.Size < 0 {
@@ -191,9 +200,11 @@ func checkImageTotal(m ImageManifest, maxTotalBytes int64) error {
 }
 
 // ValidateImageManifest parses and validates an OCI image manifest.
-// Schema version must be 2, media types must be known, digests must be
-// valid sha256, at least one layer is required, layer digests must be
-// unique, and summed sizes must fit maxTotalBytes.
+// Schema version must be 2, the manifest media type must be explicit
+// and known, config and layer media types must be known, digests must
+// be valid sha256, at least one layer is required, layer digests must
+// be unique and must not repeat the config digest, and summed sizes
+// must fit maxTotalBytes.
 func ValidateImageManifest(raw []byte, maxTotalBytes int64) (ImageManifest, error) {
 	var m ImageManifest
 	err := json.Unmarshal(raw, &m)
@@ -208,11 +219,15 @@ func ValidateImageManifest(raw []byte, maxTotalBytes int64) (ImageManifest, erro
 	if err != nil {
 		return ImageManifest{}, err
 	}
-	err = checkImageConfig(m.Config)
+	err = checkImageConfigDescriptor(m.Config)
 	if err != nil {
 		return ImageManifest{}, err
 	}
 	err = checkImageLayers(m.Layers)
+	if err != nil {
+		return ImageManifest{}, err
+	}
+	err = checkImageConfigLayered(m)
 	if err != nil {
 		return ImageManifest{}, err
 	}

@@ -50,6 +50,7 @@ func TestSpecValidateRejects(t *testing.T) {
 	}{
 		{"bad restart", func(s *Spec) { s.Restart = "sometimes" }},
 		{"negative memory", func(s *Spec) { s.Resources.MemoryMB = -1 }},
+		{"huge memory", func(s *Spec) { s.Resources.MemoryMB = 1<<20 + 1 }},
 		{"bad health action", func(s *Spec) { s.HealthAction = 7 }},
 		{"bad health probe", func(s *Spec) { s.HealthProbe = "smoke-signals" }},
 		{"exec without command", func(s *Spec) { s.HealthProbe = HealthProbeExec }},
@@ -76,7 +77,12 @@ func TestSpecValidateRejects(t *testing.T) {
 		{"oversized command", func(s *Spec) {
 			s.Command = make([]string, 65)
 		}},
+		{"empty command element", func(s *Spec) {
+			s.Command = []string{"/bin/x", ""}
+		}},
 		{"loader env override", func(s *Spec) { s.Env = map[string]string{"LD_PRELOAD": "/tmp/x.so"} }},
+		{"env key control bytes", func(s *Spec) { s.Env = map[string]string{"A\x00B": "x"} }},
+		{"env value control bytes", func(s *Spec) { s.Env = map[string]string{"A": "x\x7fy"} }},
 		{"bad env key", func(s *Spec) { s.Env = map[string]string{"9LIVES": "x"} }},
 		{"huge cpu shares", func(s *Spec) { s.Resources.CPUShares = 1<<20 + 1 }},
 	}
@@ -100,6 +106,21 @@ func TestSpecValidateMemoryZeroUnlimited(t *testing.T) {
 	spec := Spec{ID: uuid.New(), Image: "x", Resources: Resources{MemoryMB: 0}}
 	if err := spec.Validate(); err != nil {
 		t.Fatalf("zero memory rejected: %v", err)
+	}
+}
+
+// Memory at exactly 1TB passes, one MB over fails: the cap bounds the
+// launcher shift so absurd hand-written values never wrap small.
+func TestSpecValidateMemoryBounds(t *testing.T) {
+	t.Parallel()
+
+	fits := Spec{ID: uuid.New(), Image: "x", Resources: Resources{MemoryMB: 1 << 20}}
+	if err := fits.Validate(); err != nil {
+		t.Fatalf("1TB memory rejected: %v", err)
+	}
+	over := Spec{ID: uuid.New(), Image: "x", Resources: Resources{MemoryMB: 1<<20 + 1}}
+	if err := over.Validate(); err == nil {
+		t.Fatal("over-1TB memory accepted, want rejection")
 	}
 }
 

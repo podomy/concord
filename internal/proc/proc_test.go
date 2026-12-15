@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -151,6 +152,30 @@ func TestFakeLauncherStartErr(t *testing.T) {
 	}
 }
 
+// The fake handle tolerates concurrent signals: Signal guards its
+// recorded list with a mutex, so the race detector stays quiet.
+func TestFakeHandleConcurrentSignals(t *testing.T) {
+	t.Parallel()
+
+	fake := &proc.FakeLauncher{}
+	h, err := fake.Start(context.Background(), proc.StartConfig{ID: uuid.New(), BinPath: "/bin/app"})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_ = h.Signal(syscall.SIGTERM) //nolint:errcheck // signal always succeeds on the fake
+		})
+	}
+	wg.Wait()
+	select {
+	case <-h.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("no exit after concurrent signals")
+	}
+}
+
 // Nil streams discard: a noisy child with nowhere to write still exits.
 func TestOsLauncherNilStreamsDiscard(t *testing.T) {
 	t.Parallel()
@@ -166,5 +191,50 @@ func TestOsLauncherNilStreamsDiscard(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no exit within bound")
+	}
+}
+
+// The exit channel closes after the single send: a second receive
+// returns the zero value at once instead of blocking.
+func TestOsLauncherExitedStaysReady(t *testing.T) {
+	t.Parallel()
+
+	h, err := proc.OsLauncher{}.Start(context.Background(), proc.StartConfig{ID: uuid.New(), BinPath: "/bin/true"})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	select {
+	case st := <-h.Exited():
+		if st.Code != 0 {
+			t.Fatalf("code = %d, want 0", st.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no exit within bound")
+	}
+	select {
+	case <-h.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("second receive blocked on a closed channel")
+	}
+}
+
+// The fake preloads its scripted status and closes the channel, so
+// late readers stay unblocked with the zero value.
+func TestFakeLauncherExitedStaysReady(t *testing.T) {
+	t.Parallel()
+
+	fake := &proc.FakeLauncher{Status: proc.ExitStatus{Code: 3}}
+	h, err := fake.Start(context.Background(), proc.StartConfig{ID: uuid.New(), BinPath: "/bin/app"})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	st := <-h.Exited()
+	if st.Code != 3 {
+		t.Fatalf("code = %d, want 3", st.Code)
+	}
+	select {
+	case <-h.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("second receive blocked on a closed channel")
 	}
 }

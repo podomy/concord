@@ -145,6 +145,22 @@ config and each layer, assembles the rootfs under the stage directory,
 then runs the entrypoint inside the sandbox. Layer bytes already on
 the node dedup by digest like any other blob.
 
+OCI subset: layers carry tar or tar+gzip only. PAX extensions, sparse
+files, and xattrs are not preserved; symlinks, hardlinks, devices, and
+setuid bits are refused fail closed. Zstd layers fail closed at stage
+even though the media family names them, because the extractor has no
+zstd decoder and decoding is chosen by magic bytes, never by media type.
+
+Opaque passthrough: the registry stores unknown JSON manifests as blobs
+but the reconciler never routes them. Only a validated image manifest
+reaches stageImageRootfs; anything else stays stored and unroutable.
+
+Digest confusion hint: a file blob digest and an image manifest digest
+share the same sha256: form. Pointing Image at a file digest fails
+manifest validation on fetch, and pointing Files at a manifest digest
+stages JSON bytes the binary path never finds. Check the digest source
+when a stage fails on a known digest.
+
 Entrypoint and env merge rules: the spec command wins whole when set,
 else the image entrypoint plus command run (at least one is required).
 Image env loads first, spec env overlays per key with the spec winning;
@@ -161,6 +177,25 @@ silent fallback to a weaker row. The network stays shared with the
 host: ROS DDS discovery must keep working, and denying it would break
 the mesh the fleet runs on. Strong needs userns mounts on the kernel;
 a kernel with them disabled cannot run image workloads by design.
+
+Network posture: SandboxLauncher.Network true shares the host network
+with the sandbox. True preserves current ROS behavior: DDS discovery
+keeps working and the loopback registry stays reachable for pulls.
+The tradeoff is posture, not function: a compromised image workload
+sees host interfaces and traffic like any other host process, so treat
+image payloads with the same trust as the binaries they replace.
+False would isolate the network namespace instead, but loopback pulls
+then fail, so the default stays shared.
+
+Health probes run on the host against workload ports and commands;
+there is no container to enter. Exec probes are refused for image
+workloads at stage time: an image payload has no host command to run,
+and running one would execute host binaries outside the sandbox.
+
+Ports: HostPort and ContainerPort are ignored for image workloads.
+The payload binds its own ports on the shared host network, so keep
+both at 0/0. Port edits never restart an image workload; drift still
+covers image, resources, command, env, health, stop timeout, and QoS.
 
 Memory: spec Resources.MemoryMB maps to the sandbox memory cap, with
 0 meaning unlimited passed through. The reconciler still reports the
@@ -179,9 +214,10 @@ Where it lives
 Artifact client (sdk/fileart, shared by SDK, CLI, and daemon),
 spec pointers (Files in internal/workload/workload.go, mirrored
 in sdk/types.go), submit validation (internal/ipc/handlers.go),
-materialization (startProcess with proc.StageFiles for binaries,
-stageImageRootfs plus proc.SandboxLauncher for image workloads, in
-internal/reconciler/reconciler.go and internal/reconciler/image.go, nudges syncer Ensure on miss, retries
+materialization (startProcess with proc.StageFiles for binaries in
+internal/reconciler/reconciler.go, startImageProcess plus stageImageRootfs
+for image workloads in internal/reconciler/image.go with launchWithConfig
+in internal/reconciler/reconciler.go, nudges syncer Ensure on miss, retries
 next tick), flags (--file in
 internal/cli/workload.go), store (internal/registry binds 0.0.0.0:registry.Port
 for peer sync; clients use 127.0.0.1:registry.Port loopback), chunk sync (internal/peersync, started in

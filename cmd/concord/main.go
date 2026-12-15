@@ -12,11 +12,11 @@ import (
 	"syscall"
 
 	// Blank import: the sandbox package init owns the re-exec takeover
-	// for sandboxed children on Linux and macOS, so it must stay linked
-	// into this binary even where no direct reference names it. The
-	// re-exec child runs every package init in a bare marker-only
-	// environment before the takeover, so consumer inits must stay free
-	// of host-state side effects.
+	// for image and sandbox wiring on Linux and macOS, so it must stay
+	// linked into this binary even where no direct reference names it and
+	// no CLI flag gates it. The re-exec child runs every package init in
+	// a bare marker-only environment before the takeover, so consumer
+	// inits must stay free of host-state side effects.
 	_ "github.com/greatliontech/sandbox"
 
 	"github.com/podomy/concord/internal/cli"
@@ -24,6 +24,7 @@ import (
 	concordruntime "github.com/podomy/concord/internal/runtime"
 )
 
+// startDaemon inits logging and runs the node runtime until ctx ends.
 func startDaemon(ctx context.Context, level logs.Level) error {
 	logger, syncLogs, err := logs.Init(level)
 	if err != nil {
@@ -42,6 +43,7 @@ func startDaemon(ctx context.Context, level logs.Level) error {
 	return nil
 }
 
+// run routes leading daemon flags to the daemon and the rest to the CLI.
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

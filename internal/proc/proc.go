@@ -6,7 +6,8 @@
 // It owns host process lifecycle only: start from a materialized binary
 // path, report the pid and exit, signal on request. No cgroup, no
 // namespaces, no networking. Higher layers decide what to run and when
-// to restart it; this package only carries out the mechanics.
+// to restart it; this package only carries out the mechanics. Image
+// digests run sandboxed instead of bare on the host.
 package proc
 
 import (
@@ -21,9 +22,11 @@ import (
 )
 
 // ExitStatus is the outcome of one process run: the wait exit code plus
-// the wait error when the run itself failed.
+// the wait error. Err is nil exactly on a clean zero exit: a non-zero
+// exit carries the wait error on both the host and sandbox paths, and a
+// transport failure reports code -1 with the failure cause.
 type ExitStatus struct {
-	// Err is the wait error, nil on a clean wait even for non-zero codes.
+	// Err is the wait error, nil only on a clean zero exit.
 	Err error
 	// Code is the process exit code, or -1 when no code is available.
 	Code int
@@ -31,11 +34,15 @@ type ExitStatus struct {
 
 // Handle is one running or finished host process.
 type Handle interface {
-	// PID reports the host pid started for the workload.
+	// PID reports the host pid started for the workload, or 0 when no
+	// host pid exists: sandboxed runs stay behind the boundary and
+	// report 0.
 	PID() int
 	// Signal delivers a signal to the running process.
 	Signal(os.Signal) error
-	// Exited reports the process outcome exactly once, then stays ready.
+	// Exited reports the process outcome on the first receive, then
+	// stays ready: the channel closes after the single send, so later
+	// receives return the zero value immediately instead of blocking.
 	Exited() <-chan ExitStatus
 }
 
@@ -69,8 +76,8 @@ type Launcher interface {
 }
 
 // osExecHandle is the production Handle: one exec.Cmd plus a waiter
-// goroutine feeding a buffered exit channel, so exactly one outcome is
-// ever observed and late readers still get it.
+// goroutine feeding one buffered outcome, then closing the channel so
+// late readers stay unblocked with the zero value.
 type osExecHandle struct {
 	cmd    *exec.Cmd
 	pid    int
@@ -94,7 +101,8 @@ func (h *osExecHandle) Signal(sig os.Signal) error {
 	return nil
 }
 
-// Exited reports the process outcome exactly once, then stays ready.
+// Exited reports the process outcome on the first receive, then stays
+// ready on the closed channel.
 func (h *osExecHandle) Exited() <-chan ExitStatus {
 	return h.exited
 }
@@ -136,6 +144,7 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 			}
 		}
 		h.exited <- ExitStatus{Err: werr, Code: code}
+		close(h.exited)
 	}()
 	return h, nil
 }

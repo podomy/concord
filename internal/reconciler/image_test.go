@@ -77,10 +77,16 @@ func imageManifestJSON(t *testing.T, configSize, layerSize int) []byte {
 // imageLayerTar packs one regular file into a tar layer.
 func imageLayerTar(t *testing.T) []byte {
 	t.Helper()
+	return imageLayerTarNamed(t, "entry")
+}
+
+// imageLayerTarNamed packs one regular file under name into a tar layer.
+func imageLayerTarNamed(t *testing.T, name string) []byte {
+	t.Helper()
 	content := []byte("#!/bin/sh\necho hi\n")
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	hdr := &tar.Header{Name: "entry", Mode: 0o755, Size: int64(len(content)), Typeflag: tar.TypeReg}
+	hdr := &tar.Header{Name: name, Mode: 0o755, Size: int64(len(content)), Typeflag: tar.TypeReg}
 	if err := tw.WriteHeader(hdr); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +139,7 @@ func TestStageImageRootfsAssembles(t *testing.T) {
 	spec := imageSpec()
 	stageDir := t.TempDir()
 
-	rootfs, imgCfg, err := stageImageRootfs(t.Context(), spec, stageDir)
+	rootfs, imgCfg, err := stageImageRootfs(t.Context(), logs.NewTest(t), spec, stageDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +203,7 @@ func TestStageImageRootfsRefusals(t *testing.T) {
 	for _, tc := range refusalCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			stubImageFetch(t, tc.config, layer)
-			if _, _, err := stageImageRootfs(t.Context(), imageSpec(), t.TempDir()); err == nil {
+			if _, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir()); err == nil {
 				t.Error("expected refusal, got nil")
 			}
 		})
@@ -208,10 +214,10 @@ func TestStageImageRootfsRefusals(t *testing.T) {
 // an empty image entrypoint instead of failing closed.
 func TestStageImageRootfsSpecCommandRescues(t *testing.T) {
 	config := imageConfigJSON(t, "", nil, nil, nil, "")
-	stubImageFetch(t, config, imageLayerTar(t))
+	stubImageFetch(t, config, imageLayerTarNamed(t, "custom"))
 	spec := imageSpec()
 	spec.Command = []string{"/custom"}
-	if _, _, err := stageImageRootfs(t.Context(), spec, t.TempDir()); err != nil {
+	if _, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), spec, t.TempDir()); err != nil {
 		t.Errorf("expected rescue, got %v", err)
 	}
 }
@@ -320,5 +326,384 @@ func TestStartProcessIgnoresNonDigestImage(t *testing.T) {
 	}
 	if !strings.Contains(spec.Image, ":") {
 		t.Error("test setup lost the label image")
+	}
+}
+
+// TestStartImageProcessUsesInjectedLauncher verifies the image start
+// honors the injected launcher: the success path runs without the real
+// sandbox library.
+func TestStartImageProcessUsesInjectedLauncher(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "/app")
+	stubImageFetch(t, configJSON, imageLayerTar(t))
+	old := newSandboxLauncher
+	fake := &proc.FakeLauncher{Status: proc.ExitStatus{Code: 0}}
+	var gotRoot string
+	var gotMem int64
+	newSandboxLauncher = func(root string, memMB int64) proc.Launcher {
+		gotRoot, gotMem = root, memMB
+		return fake
+	}
+	t.Cleanup(func() { newSandboxLauncher = old })
+	running := map[uuid.UUID]*WorkloadEntry{}
+	exitEvents := make(chan ExitEvent, 100)
+	spec := imageSpec()
+
+	startImageProcess(t.Context(), logs.NewTest(t), &mockJournal{}, uuid.Nil, spec, t.TempDir(), running, exitEvents, nil, nil, nil)
+
+	if fake.Calls() != 1 {
+		t.Fatalf("launcher calls = %d, want 1", fake.Calls())
+	}
+	if gotRoot == "" || gotMem != 128 {
+		t.Errorf("launcher built with root %q mem %d, want staged root and 128", gotRoot, gotMem)
+	}
+	entry, ok := running[spec.ID]
+	if !ok {
+		t.Fatal("no running entry after injected start")
+	}
+	if entry.Spec.ID != spec.ID {
+		t.Errorf("entry spec = %s, want %s", entry.Spec.ID, spec.ID)
+	}
+	if fake.Cfgs[0].BinPath != "/entry" || fake.Cfgs[0].Dir != "/app" {
+		t.Errorf("launched %+v, want /entry in /app", fake.Cfgs[0])
+	}
+}
+
+// TestStageImageRootfsRefusalsClassify verifies permanent refusals
+// classify as errors while fetch misses stay retryable.
+func TestStageImageRootfsRefusalsClassify(t *testing.T) {
+	layer := imageLayerTar(t)
+	for _, tc := range refusalCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			stubImageFetch(t, tc.config, layer)
+			_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+			if err == nil {
+				t.Fatal("expected refusal, got nil")
+			}
+			if !isImageRefusal(err) {
+				t.Errorf("refusal %v does not classify as a permanent error", err)
+			}
+		})
+	}
+}
+
+// TestStageImageRootfsFetchMissRetries verifies a fetch miss is not a
+// permanent refusal: it stays Debug-retryable for the next tick.
+func TestStageImageRootfsFetchMissRetries(t *testing.T) {
+	old := stageFetch
+	stageFetch = func(_ context.Context, _, _ string) error {
+		return os.ErrNotExist
+	}
+	t.Cleanup(func() { stageFetch = old })
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected fetch miss, got nil")
+	}
+	if isImageRefusal(err) {
+		t.Errorf("fetch miss %v classifies as permanent, want retryable", err)
+	}
+}
+
+// TestStageImageRootfsNonJSONManifestHint verifies a non-JSON manifest
+// blob names the likely cause: the digest names a file blob.
+func TestStageImageRootfsNonJSONManifestHint(t *testing.T) {
+	old := stageFetch
+	stageFetch = func(_ context.Context, _, dest string) error {
+		return os.WriteFile(dest, []byte("#!/bin/sh\necho hi\n"), 0o600)
+	}
+	t.Cleanup(func() { stageFetch = old })
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected manifest refusal, got nil")
+	}
+	if !isImageRefusal(err) {
+		t.Errorf("non-JSON manifest %v does not classify as permanent", err)
+	}
+	if !strings.Contains(err.Error(), "file digest?") {
+		t.Errorf("error %q missing the file-digest hint", err.Error())
+	}
+}
+
+// TestStageImageRootfsBundleInvalidRefuses verifies a permanent assembly
+// failure (a symlink entry) classifies as a refusal, never a retry.
+func TestStageImageRootfsBundleInvalidRefuses(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	hdr := &tar.Header{Name: "link", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	stubImageFetch(t, configJSON, buf.Bytes())
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected assembly refusal, got nil")
+	}
+	if !isImageRefusal(err) {
+		t.Errorf("assembly failure %v does not classify as permanent", err)
+	}
+}
+
+// TestStageImageRootfsLayerMissRetries verifies a layer fetch miss stays
+// retryable: IO failures never mark the permanent refusal.
+func TestStageImageRootfsLayerMissRetries(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	old := stageFetch
+	stageFetch = func(_ context.Context, digest, dest string) error {
+		if digest == testLayerDigest {
+			return os.ErrNotExist
+		}
+		var raw []byte
+		switch digest {
+		case testManifestDigest:
+			raw = imageManifestJSON(t, len(configJSON), 100)
+		case testConfigDigest:
+			raw = configJSON
+		default:
+			return os.ErrNotExist
+		}
+		return os.WriteFile(dest, raw, 0o600)
+	}
+	t.Cleanup(func() { stageFetch = old })
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected layer miss, got nil")
+	}
+	if isImageRefusal(err) {
+		t.Errorf("layer miss %v classifies as permanent, want retryable", err)
+	}
+}
+
+// TestStageImageRootfsFileArtifactRefuses verifies a manifest naming
+// file-artifact binary layers refuses with the file-digest hint: the
+// digest names a staged file blob, not an image.
+func TestStageImageRootfsFileArtifactRefuses(t *testing.T) {
+	layer := imageLayerTar(t)
+	manifest := blob.ImageManifest{
+		SchemaVersion: 2,
+		MediaType:     "application/vnd.oci.image.manifest.v1+json",
+		Config: blob.Descriptor{
+			MediaType: "application/vnd.oci.image.config.v1+json",
+			Digest:    testConfigDigest,
+			Size:      100,
+		},
+		Layers: []blob.Descriptor{
+			{
+				MediaType: "application/vnd.concord.file.v1+binary",
+				Digest:    testLayerDigest,
+				Size:      int64(len(layer)),
+			},
+		},
+	}
+	raw, err := json.Marshal(manifest) //nolint:errchkjson // fixed struct shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	lyingImageFetch(t, raw, configJSON, layer)
+	_, _, err = stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected file-artifact refusal, got nil")
+	}
+	if !isImageRefusal(err) {
+		t.Fatalf("file-artifact manifest %v does not classify as permanent", err)
+	}
+	if !strings.Contains(err.Error(), "file digest, not image manifest") {
+		t.Fatalf("error %q missing the file-digest hint", err.Error())
+	}
+}
+
+// TestStageImageRootfsMissingEntrypointRefuses verifies a merged
+// entrypoint absent from the assembled rootfs fails closed, naming the
+// resolved path.
+func TestStageImageRootfsMissingEntrypointRefuses(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/missing"}, nil, "")
+	stubImageFetch(t, configJSON, imageLayerTar(t))
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected missing entrypoint refusal, got nil")
+	}
+	if !isImageRefusal(err) {
+		t.Fatalf("missing entrypoint %v does not classify as permanent", err)
+	}
+	if !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("error %q missing the missing marker", err.Error())
+	}
+}
+
+// TestStageImageRootfsDirEntrypointRefuses verifies a merged entrypoint
+// resolving to a directory fails closed: only regular files exec.
+func TestStageImageRootfsDirEntrypointRefuses(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	hdr := &tar.Header{Name: "appdir/", Mode: 0o755, Typeflag: tar.TypeDir}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	configJSON := imageConfigJSON(t, "", nil, []string{"/appdir"}, nil, "")
+	stubImageFetch(t, configJSON, buf.Bytes())
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected directory entrypoint refusal, got nil")
+	}
+	if !isImageRefusal(err) {
+		t.Fatalf("directory entrypoint %v does not classify as permanent", err)
+	}
+}
+
+// TestStageImageRootfsMakesWorkDir verifies the resolved workdir exists
+// inside the rootfs even when no layer creates it.
+func TestStageImageRootfsMakesWorkDir(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "/app")
+	stubImageFetch(t, configJSON, imageLayerTar(t))
+	rootfs, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(rootfs, "app")) // assembled rootfs under t.TempDir
+	if err != nil {
+		t.Fatalf("workdir missing from rootfs: %v", err)
+	}
+	if !fi.IsDir() {
+		t.Fatal("workdir in rootfs is not a directory")
+	}
+}
+
+// TestNormalizeImageArchAliases verifies the alias table folds to Go
+// names case-insensitively.
+func TestNormalizeImageArchAliases(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"x86_64", "amd64"},
+		{"x86-64", "amd64"},
+		{"X86_64", "amd64"},
+		{"aarch64", "arm64"},
+		{"AARCH64", "arm64"},
+		{"i386", "386"},
+		{"i686", "386"},
+		{"armhf", "arm"},
+		{"armv7l", "arm"},
+		{"armv6l", "arm"},
+		{"amd64", "amd64"},
+		{"arm64", "arm64"},
+	}
+	for _, tc := range cases {
+		if got := normalizeImageArch(tc.in); got != tc.want {
+			t.Errorf("normalizeImageArch(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestStageImageRootfsRefusesExecProbe verifies HealthProbeExec for
+// image-digest specs fails closed at stage time: probes run on the
+// host, and an image payload has no host command to run.
+func TestStageImageRootfsRefusesExecProbe(t *testing.T) {
+	spec := imageSpec()
+	spec.HealthProbe = workload.HealthProbeExec
+	spec.HealthCommand = []string{"/bin/true"}
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), spec, t.TempDir())
+	if err == nil {
+		t.Fatal("expected exec probe refusal, got nil")
+	}
+	if !isImageRefusal(err) {
+		t.Fatalf("refusal = %v, want permanent image refusal", err)
+	}
+	if !strings.Contains(err.Error(), "exec probe") {
+		t.Fatalf("refusal = %q, want exec probe named", err.Error())
+	}
+}
+
+// lyingImageFetch stubs one fetch where the manifest declares sizes
+// that differ from the staged bytes.
+func lyingImageFetch(t *testing.T, manifest, config, layer []byte) {
+	t.Helper()
+	old := stageFetch
+	stageFetch = func(_ context.Context, digest, dest string) error {
+		var raw []byte
+		switch digest {
+		case testManifestDigest:
+			raw = manifest
+		case testConfigDigest:
+			raw = config
+		case testLayerDigest:
+			raw = layer
+		default:
+			return os.ErrNotExist
+		}
+		return os.WriteFile(dest, raw, 0o600)
+	}
+	t.Cleanup(func() { stageFetch = old })
+}
+
+// TestStageImageRootfsRefusesSizeLies verifies declared sizes that
+// differ from staged bytes fail closed: a lying layer, a zero-size
+// layer over real bytes, and a lying config.
+func TestStageImageRootfsRefusesSizeLies(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	cases := []struct {
+		name     string
+		manifest []byte
+	}{
+		{name: "layer lie", manifest: imageManifestJSON(t, len(configJSON), len(layer)+1)},
+		{name: "zero-size layer", manifest: imageManifestJSON(t, len(configJSON), 0)},
+		{name: "config lie", manifest: imageManifestJSON(t, len(configJSON)+1, len(layer))},
+		{name: "zero-size config", manifest: imageManifestJSON(t, 0, len(layer))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lyingImageFetch(t, tc.manifest, configJSON, layer)
+			_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), t.TempDir())
+			if err == nil {
+				t.Fatal("expected size lie refusal, got nil")
+			}
+			if !strings.Contains(err.Error(), "mismatch") {
+				t.Fatalf("refusal = %q, want size mismatch named", err.Error())
+			}
+		})
+	}
+}
+
+// TestCheckTempCappedSizeRefusesOverCap verifies the pre-read gate:
+// temps over the cap refuse before any read.
+func TestCheckTempCappedSizeRefusesOverCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blob")
+	if err := os.WriteFile(path, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTempCappedSize(path, "sha256:x", 4); err == nil {
+		t.Error("expected over-cap refusal, got nil")
+	}
+	if err := checkTempCappedSize(path, "sha256:x", 5); err != nil {
+		t.Errorf("at-cap temp refused: %v", err)
+	}
+}
+
+// TestProbeTargetRefusesImageExecProbe verifies image specs with exec
+// probes report unhealthy on the fast beat without running a host
+// command.
+func TestProbeTargetRefusesImageExecProbe(t *testing.T) {
+	old := checkHealth
+	checkHealth = func(context.Context, *logs.Logger, workload.Spec) bool {
+		t.Error("checkHealth ran for image exec probe")
+		return true
+	}
+	t.Cleanup(func() { checkHealth = old })
+	entry := &WorkloadEntry{Spec: workload.Spec{ID: uuid.New(), Image: testManifestDigest, HealthProbe: workload.HealthProbeExec}}
+	var result, abandoned bool
+	probeTarget(t.Context(), logs.NewTest(t), make(chan struct{}, 1), healthTarget{id: entry.Spec.ID, entry: entry}, &result, &abandoned)
+	if result {
+		t.Error("result = true, want unhealthy without running the probe")
+	}
+	if abandoned {
+		t.Error("abandoned = true, want a decided unhealthy verdict")
 	}
 }

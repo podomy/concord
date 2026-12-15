@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,7 +113,7 @@ func TestResolveImageWorkDir(t *testing.T) {
 		{name: "clean absolute", dir: "/app", want: "/app"},
 		{name: "empty", dir: "", want: "/"},
 		{name: "relative", dir: "app", want: "/"},
-		{name: "unclean", dir: "/app/../etc", want: "/"},
+		{name: "unclean cleaned", dir: "/app/../etc", want: "/etc"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,6 +214,7 @@ func TestSandboxLauncherSpecShape(t *testing.T) {
 	launcher := proc.SandboxLauncher{
 		Root:     "/rootfs",
 		MemoryMB: 256,
+		Network:  true,
 		NewSandbox: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
 			captured = spec
 			return fake, nil
@@ -234,8 +236,8 @@ func TestSandboxLauncherSpecShape(t *testing.T) {
 		t.Errorf("PID = %d, want 0 (pid stays behind the boundary)", handle.PID())
 	}
 	status := waitSandboxStatus(t, handle)
-	if status.Code != 3 || status.Err != nil {
-		t.Errorf("exited = %+v, want code 3 nil error", status)
+	if status.Code != 3 || status.Err == nil {
+		t.Errorf("exited = %+v, want code 3 with exit error", status)
 	}
 	if fake.destroyed != 1 {
 		t.Errorf("destroyed = %d, want 1 after reap", fake.destroyed)
@@ -337,12 +339,12 @@ func assembleHelloRootfs(t *testing.T, ctx context.Context) string {
 	layer := makeLayerTar(t, "hello", []byte(buildStaticHello(t, ctx)), 0o755)
 	digest := "sha256:" + strings.Repeat("d", 64)
 	layers := map[string][]byte{digest: layer}
-	open := func(d string) (io.ReadCloser, int64, error) {
+	open := func(d string) (io.ReadCloser, error) {
 		raw, ok := layers[d]
 		if !ok {
-			return nil, 0, fmt.Errorf("unknown layer %s", d)
+			return nil, fmt.Errorf("unknown layer %s", d)
 		}
-		return io.NopCloser(bytes.NewReader(raw)), int64(len(raw)), nil
+		return io.NopCloser(bytes.NewReader(raw)), nil
 	}
 	dest := filepath.Join(t.TempDir(), "rootfs")
 	rootfs, err := proc.AssembleRootfs(ctx, open,
@@ -381,5 +383,175 @@ func TestSandboxLiveTinyRootfs(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "hello-from-sandbox") {
 		t.Fatalf("sandbox output = %q, want hello-from-sandbox", out.String())
+	}
+}
+
+// TestSandboxLauncherMemorySaturates verifies an absurd MemoryMB
+// saturates at MaxUint64 instead of shifting into a small limit.
+// Hand-written specs bypass submit validation, so the launcher fails
+// safe on its own.
+func TestSandboxLauncherMemorySaturates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mb   int64
+		want uint64
+	}{
+		{name: "max int64 saturates", mb: math.MaxInt64, want: math.MaxUint64},
+		{name: "just over the shift saturates", mb: int64(math.MaxUint64>>20) + 1, want: math.MaxUint64},
+		{name: "exact shift fits", mb: int64(math.MaxUint64 >> 20), want: (math.MaxUint64 >> 20) << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured sandbox.Spec
+			launcher := proc.SandboxLauncher{
+				Root:     "/rootfs",
+				MemoryMB: tc.mb,
+				NewSandbox: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+					captured = spec
+					return &fakeSandbox{}, nil
+				},
+			}
+			cfg := proc.StartConfig{ID: uuid.New(), BinPath: "/entry", Dir: "/"}
+			handle, err := launcher.Start(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if captured.Limits.MemoryBytes != tc.want {
+				t.Errorf("MemoryBytes = %d, want %d", captured.Limits.MemoryBytes, tc.want)
+			}
+			waitSandboxStatus(t, handle)
+		})
+	}
+}
+
+// TestSandboxExitedStaysReady verifies the sandboxed channel closes
+// after the single send: a second receive stays unblocked.
+func TestSandboxExitedStaysReady(t *testing.T) {
+	fake := &fakeSandbox{status: sandbox.ExitStatus{Code: 1}}
+	launcher := proc.SandboxLauncher{
+		Root:       "/rootfs",
+		NewSandbox: func(sandbox.Spec) (sandbox.Sandbox, error) { return fake, nil },
+	}
+	handle, err := launcher.Start(t.Context(), proc.StartConfig{ID: uuid.New(), BinPath: "/entry", Dir: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := waitSandboxStatus(t, handle)
+	if status.Code != 1 {
+		t.Fatalf("code = %d, want 1", status.Code)
+	}
+	if status.Err == nil {
+		t.Fatal("missing exit error for non-zero sandbox code")
+	}
+	select {
+	case <-handle.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("second receive blocked on a closed channel")
+	}
+}
+
+// TestResolveImageCommandValidation verifies argv validation: empty
+// elements, empty argv zero, and relative entrypoints fail closed.
+func TestResolveImageCommandValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{name: "empty element", argv: []string{"/entry", ""}},
+		{name: "empty argv0", argv: []string{""}},
+		{name: "relative entrypoint", argv: []string{"entry"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := proc.ResolveImageCommand(nil, tc.argv, nil); err == nil {
+				t.Errorf("ResolveImageCommand(%q) = nil, want error", tc.argv)
+			}
+		})
+	}
+}
+
+// TestResolveImageCommandSpecRelativeFails verifies spec commands skip
+// no validation: a relative spec argv fails like an image one does.
+func TestResolveImageCommandSpecRelativeFails(t *testing.T) {
+	if _, err := proc.ResolveImageCommand([]string{"entry"}, []string{"/entry"}, nil); err == nil {
+		t.Error("expected error for relative spec argv, got nil")
+	}
+}
+
+// TestMergeImageEnvRejectsSpecLoader verifies spec-side LD_ entries
+// fail closed too: hand-written lines bypass submit validation.
+func TestMergeImageEnvRejectsSpecLoader(t *testing.T) {
+	if _, err := proc.MergeImageEnv([]string{"A=1"}, map[string]string{"LD_PRELOAD": "/evil.so"}); err == nil {
+		t.Error("expected LD_ rejection for spec env, got nil")
+	}
+}
+
+// TestResolveImageWorkDirTrailingSlash verifies clean-first: a
+// trailing slash maps to its directory instead of the root.
+func TestResolveImageWorkDirTrailingSlash(t *testing.T) {
+	if got := proc.ResolveImageWorkDir("/app/"); got != "/app" {
+		t.Errorf("ResolveImageWorkDir(%q) = %q, want /app", "/app/", got)
+	}
+}
+
+// TestMergeImageEnvRejectsControls verifies NUL and control bytes
+// fail closed on both sides: a NUL would truncate the entry at exec
+// and other controls smuggle terminal or log escapes.
+func TestMergeImageEnvRejectsControls(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		image []string
+		spec  map[string]string
+	}{
+		{name: "nul in image key", image: []string{"A\x00B=1"}},
+		{name: "newline in image value", image: []string{"A=1\n2"}},
+		{name: "del in image value", image: []string{"A=1\x7f"}},
+		{name: "nul in spec value", spec: map[string]string{"A": "1\x002"}},
+		{name: "escape in spec key", spec: map[string]string{"A\x1b": "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := proc.MergeImageEnv(tc.image, tc.spec); err == nil {
+				t.Errorf("MergeImageEnv(%q, %q) = nil, want control rejection", tc.image, tc.spec)
+			}
+		})
+	}
+}
+
+// TestMergeImageEnvRejectsShapes verifies spec env rules hold for
+// image entries too: shell-safe names and bounded values.
+func TestMergeImageEnvRejectsShapes(t *testing.T) {
+	longKey := strings.Repeat("K", 129)
+	longValue := strings.Repeat("v", 4097)
+	for _, tc := range []struct {
+		name  string
+		image []string
+		spec  map[string]string
+	}{
+		{name: "bad image key shape", image: []string{"9LIVES=x"}},
+		{name: "image key too long", image: []string{longKey + "=x"}},
+		{name: "image value too long", image: []string{"A=" + longValue}},
+		{name: "bad spec key shape", spec: map[string]string{"has-dash": "x"}},
+		{name: "spec value too long", spec: map[string]string{"A": longValue}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := proc.MergeImageEnv(tc.image, tc.spec); err == nil {
+				t.Errorf("MergeImageEnv(%q, %q) = nil, want shape rejection", tc.image, tc.spec)
+			}
+		})
+	}
+}
+
+// TestResolveImageCommandCaps verifies merged argv shares the spec
+// command budget: 64 args, each at most 8192 bytes.
+func TestResolveImageCommandCaps(t *testing.T) {
+	many := make([]string, 65)
+	many[0] = "/entry"
+	for i := 1; i < len(many); i++ {
+		many[i] = "a"
+	}
+	if _, err := proc.ResolveImageCommand(nil, many, nil); err == nil {
+		t.Error("expected error for 65 merged args, got nil")
+	}
+	big := []string{"/entry", strings.Repeat("x", 8193)}
+	if _, err := proc.ResolveImageCommand(nil, big, nil); err == nil {
+		t.Error("expected error for oversize merged arg, got nil")
 	}
 }

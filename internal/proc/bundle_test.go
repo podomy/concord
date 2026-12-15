@@ -13,8 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/podomy/concord/internal/blob"
 	"github.com/podomy/concord/internal/proc"
 )
 
@@ -128,13 +131,13 @@ func gzipBundleBytes(t *testing.T, data []byte) []byte {
 }
 
 // bundleOpen returns an open func serving blobs from memory.
-func bundleOpen(blobs map[string][]byte) func(string) (io.ReadCloser, int64, error) {
-	return func(digest string) (io.ReadCloser, int64, error) {
+func bundleOpen(blobs map[string][]byte) func(string) (io.ReadCloser, error) {
+	return func(digest string) (io.ReadCloser, error) {
 		data, ok := blobs[digest]
 		if !ok {
-			return nil, 0, errors.New("blob not found")
+			return nil, errors.New("blob not found")
 		}
-		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 }
 
@@ -396,7 +399,7 @@ func TestAssembleRootfsRejectsUnknownMedia(t *testing.T) {
 func TestAssembleRootfsEnforcesCap(t *testing.T) {
 	t.Parallel()
 	d1 := bundleDigest("a")
-	huge := buildBundleHugeTar(t, "big.bin", (32<<30)+1)
+	huge := buildBundleHugeTar(t, "big.bin", blob.MaxImageBytes+1)
 	open := bundleOpen(map[string][]byte{d1: huge})
 	layers := []proc.BundleLayer{
 		{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"},
@@ -408,6 +411,62 @@ func TestAssembleRootfsEnforcesCap(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cap") {
 		t.Fatalf("cap error %q missing cap marker", err.Error())
+	}
+}
+
+// TestAssembleRootfsValidationIsPermanent checks validation failures
+// mark ErrBundleInvalid: malformed media, types, modes, and caps never
+// succeed on retry.
+func TestAssembleRootfsValidationIsPermanent(t *testing.T) {
+	t.Parallel()
+	d1 := bundleDigest("a")
+	huge := buildBundleHugeTar(t, "big.bin", blob.MaxImageBytes+1)
+	cases := []struct {
+		name   string
+		layers []proc.BundleLayer
+		open   func(string) (io.ReadCloser, error)
+	}{
+		{name: "bad digest", layers: []proc.BundleLayer{{Digest: "not-a-digest", MediaType: "application/vnd.oci.image.layer.v1.tar"}}, open: bundleOpen(map[string][]byte{})},
+		{name: "unknown media", layers: []proc.BundleLayer{{Digest: d1, MediaType: "application/json"}}, open: bundleOpen(map[string][]byte{d1: []byte("x")})},
+		{name: "zstd media", layers: []proc.BundleLayer{{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar+zstd"}}, open: bundleOpen(map[string][]byte{d1: []byte("x")})},
+		{name: "symlink", layers: []proc.BundleLayer{{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"}}, open: bundleOpen(map[string][]byte{d1: buildBundleTar(t, []bundleFixture{{name: "link", flag: tar.TypeSymlink, link: "/etc/passwd"}})})},
+		{name: "setuid", layers: []proc.BundleLayer{{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"}}, open: bundleOpen(map[string][]byte{d1: buildBundleTar(t, []bundleFixture{{name: "runbin", mode: 0o4755, data: []byte("x")}})})},
+		{name: "absolute", layers: []proc.BundleLayer{{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"}}, open: bundleOpen(map[string][]byte{d1: buildBundleTar(t, []bundleFixture{{name: "/evil.txt", data: []byte("x")}})})},
+		{name: "cap", layers: []proc.BundleLayer{{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"}}, open: bundleOpen(map[string][]byte{d1: huge})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dest := filepath.Join(t.TempDir(), "rootfs")
+			_, err := proc.AssembleRootfs(context.Background(), tc.open, tc.layers, dest)
+			if err == nil {
+				t.Fatal("expected validation error, got nil")
+			}
+			if !errors.Is(err, proc.ErrBundleInvalid) {
+				t.Fatalf("error %q does not mark ErrBundleInvalid", err)
+			}
+		})
+	}
+}
+
+// TestAssembleRootfsIOStaysRetryable checks fetch failures do not mark
+// ErrBundleInvalid: a missing blob may arrive on retry.
+func TestAssembleRootfsIOStaysRetryable(t *testing.T) {
+	t.Parallel()
+	d1 := bundleDigest("a")
+	open := func(string) (io.ReadCloser, error) {
+		return nil, errors.New("disk gone")
+	}
+	layers := []proc.BundleLayer{
+		{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"},
+	}
+	dest := filepath.Join(t.TempDir(), "rootfs")
+	_, err := proc.AssembleRootfs(context.Background(), open, layers, dest)
+	if err == nil {
+		t.Fatal("expected fetch error, got nil")
+	}
+	if errors.Is(err, proc.ErrBundleInvalid) {
+		t.Fatalf("IO error %q marks ErrBundleInvalid, want retryable", err)
 	}
 }
 
@@ -460,5 +519,131 @@ func TestAssembleRootfsCtxCancel(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context") {
 		t.Fatalf("cancel error %q missing context marker", err.Error())
+	}
+}
+
+// trickleReader serves small chunks with a short sleep, so a large
+// file copy stays in flight long enough to cancel mid-file. Reads
+// always return promptly: cancellation is observed by the copy loop's
+// own ctx check between iterations.
+type trickleReader struct {
+	data  []byte
+	reads atomic.Int64
+}
+
+func (r *trickleReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), 1024, len(r.data))
+	time.Sleep(time.Millisecond)
+	n = copy(p, r.data[:n])
+	r.data = r.data[n:]
+	r.reads.Add(1)
+	return n, nil
+}
+
+func (r *trickleReader) Close() error { return nil }
+
+// stallReader serves its data then blocks until done closes, modeling a
+// layer stream stalled mid-file at a chunk boundary. Cancellation passes
+// through as the canceled cause. It holds the done channel instead of the
+// context so the context never lives in a struct.
+type stallReader struct {
+	done <-chan struct{}
+	data []byte
+}
+
+func (r *stallReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		<-r.done
+		return 0, context.Canceled
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestAssembleRootfsCancelStalledChunk checks a cancel while the copy
+// waits at a chunk boundary fails with the copy context cause: the
+// blocking Read honors the pre-check shape without a read goroutine.
+func TestAssembleRootfsCancelStalledChunk(t *testing.T) {
+	t.Parallel()
+	d1 := bundleDigest("e")
+	data := bytes.Repeat([]byte("y"), 1<<16)
+	full := buildBundleTar(t, []bundleFixture{{name: "big.bin", data: data}})
+	served := append([]byte(nil), full[:2048]...)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	open := func(string) (io.ReadCloser, error) { //nolint:unparam // open signature must match AssembleRootfs, test path never errors
+		return io.NopCloser(&stallReader{done: ctx.Done(), data: served}), nil
+	}
+	layers := []proc.BundleLayer{
+		{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"},
+	}
+	dest := filepath.Join(t.TempDir(), "rootfs")
+	done := make(chan error, 1)
+	go func() {
+		_, err := proc.AssembleRootfs(ctx, open, layers, dest)
+		done <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected stalled-chunk cancel error, got nil")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel error %q is not context.Canceled", err)
+		}
+		if !strings.Contains(err.Error(), "context") {
+			t.Fatalf("cancel error %q missing context marker", err.Error())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("stalled chunk cancel did not stop the copy")
+	}
+}
+
+// TestAssembleRootfsCancelsMidFile checks a cancel mid-file stops the
+// copy instead of wedging the tick on a stalled layer stream.
+func TestAssembleRootfsCancelsMidFile(t *testing.T) {
+	t.Parallel()
+	d1 := bundleDigest("b")
+	data := bytes.Repeat([]byte("x"), 1<<20)
+	full := buildBundleTar(t, []bundleFixture{{name: "big.bin", data: data}})
+	rdr := &trickleReader{data: append([]byte(nil), full...)}
+	open := func(string) (io.ReadCloser, error) { //nolint:unparam // open signature must match AssembleRootfs, test path never errors
+		return rdr, nil
+	}
+	layers := []proc.BundleLayer{
+		{Digest: d1, MediaType: "application/vnd.oci.image.layer.v1.tar"},
+	}
+	dest := filepath.Join(t.TempDir(), "rootfs")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := proc.AssembleRootfs(ctx, open, layers, dest)
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for rdr.reads.Load() < 5 {
+		if time.Now().After(deadline) {
+			t.Fatal("copy never got in flight")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected mid-file cancel error, got nil")
+		}
+		if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context") {
+			t.Fatalf("cancel error %q missing context marker", err.Error())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mid-file cancel did not stop the copy")
 	}
 }

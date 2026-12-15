@@ -20,6 +20,11 @@ import (
 // ChunkSize is the fixed split size for blob chunks.
 const ChunkSize = 256 * 1024
 
+// MaxImageBytes caps summed image manifest bytes at 32GB. See docs/blob
+// Caps: the same budget bounds the registry wire fetch, the bundle
+// rootfs extract, and manifest total validation.
+const MaxImageBytes = 32 << 30
+
 // DefaultDirName is the directory name used for blob storage under
 // the user config concord dir. Callers pass the full dir to Open.
 const DefaultDirName = "blobs"
@@ -177,8 +182,8 @@ func (s *Store) SweepTmp() error {
 	return st.finish(err)
 }
 
-// isHexChar reports whether c is lowercase hex.
-func isHexChar(c byte) bool {
+// IsHexChar reports whether c is lowercase hex.
+func IsHexChar(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 }
 
@@ -188,17 +193,17 @@ func checkHexPart(hx, what string) error {
 		return fmt.Errorf("blob: bad %s length in %q", what, hx)
 	}
 	for i := range len(hx) {
-		if !isHexChar(hx[i]) {
+		if !IsHexChar(hx[i]) {
 			return fmt.Errorf("blob: bad %s char in %q", what, hx)
 		}
 	}
 	return nil
 }
 
-// verifyDigest checks sha256:hex form and returns the hex part. Matching
+// VerifyDigest checks sha256:hex form and returns the hex part. Matching
 // stays strict lowercase; callers normalize user-supplied digests at the
 // edge (registry parseDigest, peersync normalizeBlobDigest) before reaching here.
-func verifyDigest(digest string) (string, error) {
+func VerifyDigest(digest string) (string, error) {
 	if !strings.HasPrefix(digest, digestPrefix) {
 		return "", fmt.Errorf("blob: bad digest prefix in %q", digest)
 	}
@@ -223,7 +228,7 @@ func (s *Store) chunkPath(hx string) (string, error) {
 // manifestPath maps a root digest to its manifest file.
 // The file name contains a colon and requires a Linux filesystem.
 func (s *Store) manifestPath(digest string) (string, error) {
-	_, err := verifyDigest(digest)
+	_, err := VerifyDigest(digest)
 	if err != nil {
 		return "", fmt.Errorf("blob: bad manifest digest %q: %w", digest, err)
 	}
@@ -438,7 +443,7 @@ func (s *Store) writeFileAtomic(path string, data []byte) error {
 func manifestRoot(digests []string) (string, error) {
 	hexes := make([]string, 0, len(digests))
 	for _, d := range digests {
-		hx, err := verifyDigest(d)
+		hx, err := VerifyDigest(d)
 		if err != nil {
 			return "", fmt.Errorf("blob: bad chunk digest %q: %w", d, err)
 		}
@@ -561,7 +566,7 @@ func decodeManifest(digest string, buf []byte) (Manifest, error) {
 // The file is read with a 1MB cap to bound memory on corrupt files.
 func (s *Store) loadManifest(digest string) (Manifest, error) {
 	var m Manifest
-	_, err := verifyDigest(digest)
+	_, err := VerifyDigest(digest)
 	if err != nil {
 		return m, fmt.Errorf("blob: bad manifest digest %q: %w", digest, err)
 	}
@@ -626,7 +631,7 @@ func (s *Store) storeBlobChunks(ctx context.Context, chunks [][]byte, m Manifest
 		if err != nil {
 			return fmt.Errorf("blob: put blob context: %w", err)
 		}
-		hx, err := verifyDigest(m.Chunks[i])
+		hx, err := VerifyDigest(m.Chunks[i])
 		if err != nil {
 			return fmt.Errorf("blob: bad chunk digest %q: %w", m.Chunks[i], err)
 		}
@@ -684,7 +689,7 @@ func (s *Store) PutBlob(ctx context.Context, data []byte) (string, error) {
 
 // hasOneChunk reports whether one chunk file exists.
 func (s *Store) hasOneChunk(digest string) bool {
-	hx, err := verifyDigest(digest)
+	hx, err := VerifyDigest(digest)
 	if err != nil {
 		return false
 	}
@@ -802,7 +807,7 @@ func (r *blobReader) chunkFile(d, p string, last bool) error {
 // stat, so a file swapped between stat and read is still rejected.
 func (r *blobReader) loadNext() error {
 	d := r.chunks[r.idx]
-	hx, err := verifyDigest(d)
+	hx, err := VerifyDigest(d)
 	if err != nil {
 		return fmt.Errorf("blob: bad chunk digest %q: %w", d, err)
 	}
@@ -878,7 +883,7 @@ func (s *Store) OpenBlob(digest string) (io.ReadCloser, int64, error) {
 
 // checkRawInput validates digest, context, and size for PutRaw.
 func checkRawInput(ctx context.Context, digest string, data []byte) (string, error) {
-	hx, err := verifyDigest(digest)
+	hx, err := VerifyDigest(digest)
 	if err != nil {
 		return "", fmt.Errorf("blob: bad raw digest %q: %w", digest, err)
 	}
@@ -945,7 +950,7 @@ func (s *Store) PutRaw(ctx context.Context, digest string, data []byte) error {
 // existence check only. GetRaw always re-hashes the bytes, so a
 // corrupt same size file passes HasRaw but fails GetRaw.
 func (s *Store) HasRaw(digest string) bool {
-	hx, err := verifyDigest(digest)
+	hx, err := VerifyDigest(digest)
 	if err != nil {
 		return false
 	}
@@ -963,7 +968,7 @@ func (s *Store) HasRaw(digest string) bool {
 // bytes with GetRaw after the size gate so a malicious 32MB chunk
 // is rejected without a full load.
 func (s *Store) GetRawSize(digest string) (int64, bool) {
-	hx, err := verifyDigest(digest)
+	hx, err := VerifyDigest(digest)
 	if err != nil {
 		return 0, false
 	}
@@ -985,7 +990,7 @@ func rawLimit(maxSize int64) int64 {
 
 // rawPath checks digest and maps it to a chunk file.
 func (s *Store) rawPath(digest string) (string, error) {
-	hx, err := verifyDigest(digest)
+	hx, err := VerifyDigest(digest)
 	if err != nil {
 		return "", fmt.Errorf("blob: bad raw digest %q: %w", digest, err)
 	}
@@ -1056,7 +1061,7 @@ func (s *Store) GetRawCapped(digest string, ceiling int64) ([]byte, error) {
 // Tags accumulate without bound and are never garbage collected;
 // pruning stays operator owned.
 func (s *Store) PutTag(repo, tag, digest string) error {
-	_, err := verifyDigest(digest)
+	_, err := VerifyDigest(digest)
 	if err != nil {
 		return fmt.Errorf("blob: bad tag digest %q: %w", digest, err)
 	}
@@ -1085,7 +1090,7 @@ func readTagDigest(p string) (string, bool) {
 		return "", false
 	}
 	d := strings.TrimSpace(string(buf))
-	_, err = verifyDigest(d)
+	_, err = VerifyDigest(d)
 	if err != nil {
 		return "", false
 	}

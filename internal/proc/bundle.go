@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/podomy/concord/internal/blob"
 )
 
 // BundleLayer describes one OCI layer to assemble into a rootfs.
@@ -28,10 +30,15 @@ type BundleLayer struct {
 	Size      int64
 }
 
+// ErrBundleInvalid marks permanent assembly failures: malformed layer
+// metadata and tar content no retry will fix. Callers map it to a
+// refusal instead of a retry. IO failures stay unwrapped and retryable.
+var ErrBundleInvalid = errors.New("bundle invalid")
+
 // maxRootfsBytes caps total extracted file bytes across all layers.
-// It matches the 32GB streaming wire fetch and blob cap in docs/blob,
-// so a malicious layer cannot fill the disk beyond the blob budget.
-const maxRootfsBytes int64 = 32 << 30
+// It aliases blob.MaxImageBytes, the 32GB budget in docs/blob, so a
+// malicious layer cannot fill the disk beyond the blob budget.
+const maxRootfsBytes int64 = blob.MaxImageBytes
 
 // bundleGzipMagic0 and bundleGzipMagic1 are the two gzip magic bytes.
 // Decoding is chosen by peeking for these bytes, never by MediaType.
@@ -54,14 +61,14 @@ const bundleWhiteoutPrefix = ".wh."
 // Layers apply in order so later layers overwrite earlier files. Whiteouts
 // remove prior entries. Symlinks, hardlinks, devices, and setuid bits are
 // refused fail closed. Total extracted bytes are capped at maxRootfsBytes.
-func AssembleRootfs(ctx context.Context, open func(digest string) (io.ReadCloser, int64, error), layers []BundleLayer, dest string) (string, error) {
+func AssembleRootfs(ctx context.Context, open func(digest string) (io.ReadCloser, error), layers []BundleLayer, dest string) (string, error) {
 	return assembleRootfsWithCap(ctx, open, layers, dest, maxRootfsBytes)
 }
 
 // assembleRootfsWithCap is the inner assembly flow with an explicit byte
 // cap. Production passes maxRootfsBytes. The cap parameter exists so the
 // cap path can be exercised with crafted streams without moving 32GB.
-func assembleRootfsWithCap(ctx context.Context, open func(digest string) (io.ReadCloser, int64, error), layers []BundleLayer, dest string, capBytes int64) (string, error) {
+func assembleRootfsWithCap(ctx context.Context, open func(digest string) (io.ReadCloser, error), layers []BundleLayer, dest string, capBytes int64) (string, error) {
 	err := validateBundleLayers(layers)
 	if err != nil {
 		return "", err
@@ -70,6 +77,17 @@ func assembleRootfsWithCap(ctx context.Context, open func(digest string) (io.Rea
 	if err != nil {
 		return "", err
 	}
+	// A failed extract or publish must not leave staging or retired
+	// trees behind: the caller retries a whole stage, and stale dirs
+	// would pile up one pair per failed attempt.
+	staged := false
+	defer func() {
+		if staged {
+			return
+		}
+		_ = os.RemoveAll(staging) //nolint:errcheck // best-effort cleanup of the failed stage
+		_ = os.RemoveAll(old)     //nolint:errcheck // best-effort cleanup of the retired tree
+	}()
 	err = extractBundleLayers(ctx, open, layers, staging, capBytes)
 	if err != nil {
 		return "", err
@@ -78,6 +96,7 @@ func assembleRootfsWithCap(ctx context.Context, open func(digest string) (io.Rea
 	if err != nil {
 		return "", err
 	}
+	staged = true
 	return dest, nil
 }
 
@@ -85,7 +104,7 @@ func assembleRootfsWithCap(ctx context.Context, open func(digest string) (io.Rea
 // digest and media type up front, so no fetch runs on a bad list.
 func validateBundleLayers(layers []BundleLayer) error {
 	if len(layers) == 0 {
-		return errors.New("bundle requires at least one layer") //nolint:wrapcheck // plain sentinel, no wrap target
+		return fmt.Errorf("bundle requires at least one layer: %w", ErrBundleInvalid)
 	}
 	for _, l := range layers {
 		err := validateBundleDigest(l.Digest)
@@ -100,27 +119,15 @@ func validateBundleLayers(layers []BundleLayer) error {
 	return nil
 }
 
-// validateBundleDigest checks sha256 lowercase hex form before any open,
-// so malformed digests never reach the blob store.
+// validateBundleDigest checks sha256 form before any open, so malformed
+// digests never reach the blob store. It delegates to blob.VerifyDigest
+// and wraps failures with the bundle prefix.
 func validateBundleDigest(digest string) error {
-	hexPart, ok := strings.CutPrefix(digest, "sha256:")
-	if !ok {
-		return fmt.Errorf("bundle bad digest prefix in %q", digest)
-	}
-	if len(hexPart) != 64 {
-		return fmt.Errorf("bundle bad digest length in %q", digest)
-	}
-	for i := range len(hexPart) {
-		if !isBundleHexChar(hexPart[i]) {
-			return fmt.Errorf("bundle bad digest char in %q", digest)
-		}
+	_, err := blob.VerifyDigest(digest)
+	if err != nil {
+		return fmt.Errorf("bundle bad digest %q: %w: %w", digest, err, ErrBundleInvalid)
 	}
 	return nil
-}
-
-// isBundleHexChar reports whether c is lowercase hex.
-func isBundleHexChar(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 }
 
 // checkBundleMediaType rejects unknown media types up front and fails
@@ -128,10 +135,10 @@ func isBundleHexChar(c byte) bool {
 // errors name the digest so the failing layer is identified.
 func checkBundleMediaType(mediaType, digest string) error {
 	if !isBundleMediaAllowed(mediaType) {
-		return fmt.Errorf("bundle unknown media type %q for layer %s", mediaType, digest)
+		return fmt.Errorf("bundle unknown media type %q for layer %s: %w", mediaType, digest, ErrBundleInvalid)
 	}
 	if isBundleZstdMedia(mediaType) {
-		return fmt.Errorf("bundle zstd layer not supported for layer %s with media type %q", digest, mediaType)
+		return fmt.Errorf("bundle zstd layer not supported for layer %s with media type %q: %w", digest, mediaType, ErrBundleInvalid)
 	}
 	return nil
 }
@@ -146,40 +153,25 @@ func isBundleMediaAllowed(mt string) bool {
 	return isBundleDockerMedia(mt)
 }
 
-// isBundleOciMedia reports whether mt is in the OCI layer family.
+// isBundleOciMedia reports whether mt is in the OCI layer family: tar,
+// tar+gzip, or tar+zstd with the plus separator. Decoding is chosen by
+// magic bytes, never by this gate.
 func isBundleOciMedia(mt string) bool {
-	suffix, ok := strings.CutPrefix(mt, "application/vnd.oci.image.layer.")
-	if !ok {
-		return false
-	}
-	if strings.HasSuffix(suffix, ".tar+gzip") {
-		return true
-	}
-	if strings.HasSuffix(suffix, ".tar+zstd") {
-		return true
-	}
-	if strings.HasSuffix(suffix, ".tar.gzip") {
-		return true
-	}
-	if strings.HasSuffix(suffix, ".tar.zstd") {
-		return true
-	}
-	return strings.HasSuffix(suffix, ".tar")
+	return mt == "application/vnd.oci.image.layer.v1.tar" ||
+		mt == "application/vnd.oci.image.layer.v1.tar+gzip" ||
+		mt == "application/vnd.oci.image.layer.v1.tar+zstd"
 }
 
-// isBundleDockerMedia reports whether mt is in the docker layer family.
+// isBundleDockerMedia reports whether mt is in the docker layer family:
+// tar, tar+gzip, tar.gzip, tar+zstd, or tar.zstd. Both separators are
+// accepted because the manifest allowlist uses dot and the wire uses
+// plus; anything else is rejected.
 func isBundleDockerMedia(mt string) bool {
-	suffix, ok := strings.CutPrefix(mt, "application/vnd.docker.image.rootfs.diff.")
-	if !ok {
-		return false
-	}
-	if suffix == "tar" {
-		return true
-	}
-	if strings.HasPrefix(suffix, "tar.") {
-		return true
-	}
-	return strings.HasPrefix(suffix, "tar+")
+	return mt == "application/vnd.docker.image.rootfs.diff.tar" ||
+		mt == "application/vnd.docker.image.rootfs.diff.tar+gzip" ||
+		mt == "application/vnd.docker.image.rootfs.diff.tar.gzip" ||
+		mt == "application/vnd.docker.image.rootfs.diff.tar+zstd" ||
+		mt == "application/vnd.docker.image.rootfs.diff.tar.zstd"
 }
 
 // isBundleZstdMedia reports whether mt names zstd compression.
@@ -228,7 +220,7 @@ func publishBundleStaging(staging, dest, old string) error {
 
 // extractBundleLayers extracts each layer in order into staging, sharing
 // one running byte total across layers.
-func extractBundleLayers(ctx context.Context, open func(digest string) (io.ReadCloser, int64, error), layers []BundleLayer, staging string, capBytes int64) error {
+func extractBundleLayers(ctx context.Context, open func(digest string) (io.ReadCloser, error), layers []BundleLayer, staging string, capBytes int64) error {
 	var total int64
 	for _, l := range layers {
 		err := ctx.Err()
@@ -244,10 +236,10 @@ func extractBundleLayers(ctx context.Context, open func(digest string) (io.ReadC
 }
 
 // extractOneBundleLayer opens one layer stream and pumps its tar entries
-// into staging. The Size fields on the open result and the manifest are
-// advisory only and never used for allocation.
-func extractOneBundleLayer(ctx context.Context, open func(digest string) (io.ReadCloser, int64, error), layer BundleLayer, staging string, total *int64, capBytes int64) error {
-	rc, _, err := open(layer.Digest)
+// into staging. The manifest Size field is advisory only and never used
+// for allocation.
+func extractOneBundleLayer(ctx context.Context, open func(digest string) (io.ReadCloser, error), layer BundleLayer, staging string, total *int64, capBytes int64) error {
+	rc, err := open(layer.Digest)
 	if err != nil {
 		return fmt.Errorf("bundle open layer %s: %w", layer.Digest, err)
 	}
@@ -274,8 +266,9 @@ func extractOneBundleLayer(ctx context.Context, open func(digest string) (io.Rea
 
 // wrapBundleStream peeks the first two bytes and returns a gzip reader
 // when they match the gzip magic, else the buffered plain stream. The
-// caller closes both the returned gzip reader when non-nil and the
-// original ReadCloser.
+// gzip reader does not close the underlying stream, so the caller closes
+// the gzip reader when non-nil plus the original ReadCloser in both
+// plain and gzip paths.
 func wrapBundleStream(rc io.ReadCloser) (io.Reader, *gzip.Reader, error) {
 	br := bufio.NewReader(rc)
 	head, err := br.Peek(2)
@@ -307,16 +300,16 @@ func pumpBundleEntries(ctx context.Context, tr *tar.Reader, staging string, tota
 			}
 			return fmt.Errorf("bundle next entry: %w", err)
 		}
-		err = handleBundleHeader(tr, hdr, staging, total, capBytes)
+		err = handleBundleHeader(ctx, tr, hdr, staging, total, capBytes)
 		if err != nil {
 			return err
 		}
 	}
 }
 
-// handleBundleHeader screens one tar header and dispatches to whiteout,
-// opaque, directory, or file handling.
-func handleBundleHeader(tr *tar.Reader, hdr *tar.Header, staging string, total *int64, capBytes int64) error {
+// handleBundleHeader screens one tar header and dispatches to handleBundleRoot,
+// whiteout, opaque, directory, or file handling.
+func handleBundleHeader(ctx context.Context, tr *tar.Reader, hdr *tar.Header, staging string, total *int64, capBytes int64) error {
 	err := checkBundleType(hdr)
 	if err != nil {
 		return err
@@ -325,15 +318,15 @@ func handleBundleHeader(tr *tar.Reader, hdr *tar.Header, staging string, total *
 	if err != nil {
 		return err
 	}
-	target, rel, err := resolveBundleTarget(hdr.Name, staging)
+	target, clean, err := resolveBundleTarget(hdr.Name, staging)
 	if err != nil {
 		return err
 	}
-	if rel == "." {
+	if clean == "." {
 		return handleBundleRoot(hdr)
 	}
-	base := path.Base(rel)
-	dirSlash := path.Dir(rel)
+	base := path.Base(clean)
+	dirSlash := path.Dir(clean)
 	if base == bundleOpaqueName {
 		return applyBundleOpaque(staging, dirSlash)
 	}
@@ -347,7 +340,7 @@ func handleBundleHeader(tr *tar.Reader, hdr *tar.Header, staging string, total *
 	if hdr.FileInfo().IsDir() {
 		return ensureBundleDir(target, staging, hdr)
 	}
-	return writeBundleFile(tr, target, staging, hdr, total, capBytes)
+	return writeBundleFile(ctx, tr, target, staging, hdr, total, capBytes)
 }
 
 // handleBundleRoot handles a tar entry for the root itself. A directory
@@ -359,7 +352,7 @@ func handleBundleRoot(hdr *tar.Header) error {
 	if hdr.FileInfo().IsDir() {
 		return nil
 	}
-	return fmt.Errorf("bundle root entry is not a directory: %q", hdr.Name)
+	return fmt.Errorf("bundle root entry is not a directory: %q: %w", hdr.Name, ErrBundleInvalid)
 }
 
 // checkBundleType refuses symlinks, hardlinks, devices, fifos, and any
@@ -370,15 +363,15 @@ func checkBundleType(hdr *tar.Header) error {
 	case tar.TypeReg, tar.TypeDir, 0:
 		return nil
 	case tar.TypeSymlink:
-		return fmt.Errorf("bundle symlink refused: %q", hdr.Name)
+		return fmt.Errorf("bundle symlink refused: %q: %w", hdr.Name, ErrBundleInvalid)
 	case tar.TypeLink:
-		return fmt.Errorf("bundle hardlink refused: %q", hdr.Name)
+		return fmt.Errorf("bundle hardlink refused: %q: %w", hdr.Name, ErrBundleInvalid)
 	case tar.TypeChar, tar.TypeBlock:
-		return fmt.Errorf("bundle device refused: %q", hdr.Name)
+		return fmt.Errorf("bundle device refused: %q: %w", hdr.Name, ErrBundleInvalid)
 	case tar.TypeFifo:
-		return fmt.Errorf("bundle fifo refused: %q", hdr.Name)
+		return fmt.Errorf("bundle fifo refused: %q: %w", hdr.Name, ErrBundleInvalid)
 	default:
-		return fmt.Errorf("bundle unsupported entry type for %q", hdr.Name)
+		return fmt.Errorf("bundle unsupported entry type for %q: %w", hdr.Name, ErrBundleInvalid)
 	}
 }
 
@@ -386,10 +379,10 @@ func checkBundleType(hdr *tar.Header) error {
 func checkBundleMode(hdr *tar.Header) error {
 	mode := hdr.FileInfo().Mode()
 	if mode&(os.ModeSetuid|os.ModeSetgid) != 0 {
-		return fmt.Errorf("bundle setuid/setgid refused: %q", hdr.Name)
+		return fmt.Errorf("bundle setuid/setgid refused: %q: %w", hdr.Name, ErrBundleInvalid)
 	}
 	if mode&(os.ModeDevice|os.ModeCharDevice|os.ModeSocket|os.ModeNamedPipe|os.ModeSymlink) != 0 {
-		return fmt.Errorf("bundle special mode refused: %q", hdr.Name)
+		return fmt.Errorf("bundle special mode refused: %q: %w", hdr.Name, ErrBundleInvalid)
 	}
 	return nil
 }
@@ -397,26 +390,26 @@ func checkBundleMode(hdr *tar.Header) error {
 // resolveBundleTarget validates a tar name and maps it under staging.
 // Names must be relative, clean, free of .. elements, and must not
 // escape staging after joining.
-func resolveBundleTarget(name, staging string) (string, string, error) {
+func resolveBundleTarget(name, staging string) (target, clean string, err error) {
 	if name == "" {
-		return "", "", errors.New("bundle empty entry name") //nolint:wrapcheck // plain sentinel, no wrap target
+		return "", "", fmt.Errorf("bundle empty entry name: %w", ErrBundleInvalid)
 	}
 	if path.IsAbs(name) {
-		return "", "", fmt.Errorf("bundle absolute path refused: %q", name)
+		return "", "", fmt.Errorf("bundle absolute path refused: %q: %w", name, ErrBundleInvalid)
 	}
-	clean := path.Clean(name)
+	clean = path.Clean(name)
 	if path.IsAbs(clean) {
-		return "", "", fmt.Errorf("bundle absolute path refused: %q", name)
+		return "", "", fmt.Errorf("bundle absolute path refused: %q: %w", name, ErrBundleInvalid)
 	}
 	if clean == "." {
 		return staging, ".", nil
 	}
 	if slices.Contains(strings.Split(clean, "/"), "..") {
-		return "", "", fmt.Errorf("bundle parent escape refused: %q", name)
+		return "", "", fmt.Errorf("bundle parent escape refused: %q: %w", name, ErrBundleInvalid)
 	}
-	target := filepath.Join(staging, filepath.FromSlash(clean))
+	target = filepath.Join(staging, filepath.FromSlash(clean))
 	if target != staging && !strings.HasPrefix(target, staging+string(filepath.Separator)) {
-		return "", "", fmt.Errorf("bundle escape refused: %q", name)
+		return "", "", fmt.Errorf("bundle escape refused: %q: %w", name, ErrBundleInvalid)
 	}
 	return target, clean, nil
 }
@@ -425,10 +418,10 @@ func resolveBundleTarget(name, staging string) (string, string, error) {
 // whiteout file itself is never created.
 func applyBundleWhiteout(staging, dirSlash, whiteName, display string) error {
 	if whiteName == "" || whiteName == "." || whiteName == ".." {
-		return fmt.Errorf("bundle bad whiteout name: %q", display)
+		return fmt.Errorf("bundle bad whiteout name: %q: %w", display, ErrBundleInvalid)
 	}
 	if strings.Contains(whiteName, "/") {
-		return fmt.Errorf("bundle bad whiteout name: %q", display)
+		return fmt.Errorf("bundle bad whiteout name: %q: %w", display, ErrBundleInvalid)
 	}
 	victimSlash := whiteName
 	if dirSlash != "." {
@@ -436,7 +429,7 @@ func applyBundleWhiteout(staging, dirSlash, whiteName, display string) error {
 	}
 	victim := filepath.Join(staging, filepath.FromSlash(victimSlash))
 	if victim != staging && !strings.HasPrefix(victim, staging+string(filepath.Separator)) {
-		return fmt.Errorf("bundle whiteout escape refused: %q", display)
+		return fmt.Errorf("bundle whiteout escape refused: %q: %w", display, ErrBundleInvalid)
 	}
 	err := rejectBundleSymlinkPrefix(filepath.Dir(victim), staging)
 	if err != nil {
@@ -457,7 +450,7 @@ func applyBundleOpaque(staging, dirSlash string) error {
 		dirTarget = filepath.Join(staging, filepath.FromSlash(dirSlash))
 	}
 	if dirTarget != staging && !strings.HasPrefix(dirTarget, staging+string(filepath.Separator)) {
-		return fmt.Errorf("bundle opaque escape refused: %q", dirSlash)
+		return fmt.Errorf("bundle opaque escape refused: %q: %w", dirSlash, ErrBundleInvalid)
 	}
 	err := rejectBundleSymlinkPrefix(filepath.Dir(dirTarget), staging)
 	if err != nil {
@@ -489,10 +482,10 @@ func checkBundleOpaqueDir(dirTarget, dirSlash string) error {
 		return fmt.Errorf("bundle stat opaque dir: %w", err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("bundle opaque dir is a symlink, refusing: %q", dirSlash)
+		return fmt.Errorf("bundle opaque dir is a symlink, refusing: %q: %w", dirSlash, ErrBundleInvalid)
 	}
 	if !fi.IsDir() {
-		return fmt.Errorf("bundle opaque target not a directory: %q", dirSlash)
+		return fmt.Errorf("bundle opaque target not a directory: %q: %w", dirSlash, ErrBundleInvalid)
 	}
 	return nil
 }
@@ -559,17 +552,17 @@ func checkBundleDirTarget(target, display string) error {
 		return fmt.Errorf("bundle stat dir target %q: %w", display, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("bundle dir target is a symlink, refusing: %q", display)
+		return fmt.Errorf("bundle dir target is a symlink, refusing: %q: %w", display, ErrBundleInvalid)
 	}
 	if !fi.IsDir() {
-		return fmt.Errorf("bundle dir target not a directory: %q", display)
+		return fmt.Errorf("bundle dir target not a directory: %q: %w", display, ErrBundleInvalid)
 	}
 	return nil
 }
 
 // writeBundleFile extracts one regular file with bounded streaming,
 // fsync, and header mode applied after the write.
-func writeBundleFile(tr *tar.Reader, target, staging string, hdr *tar.Header, total *int64, capBytes int64) error {
+func writeBundleFile(ctx context.Context, tr *tar.Reader, target, staging string, hdr *tar.Header, total *int64, capBytes int64) error {
 	err := checkBundleFileSize(total, hdr.Size, capBytes, hdr.Name)
 	if err != nil {
 		return err
@@ -586,7 +579,7 @@ func writeBundleFile(tr *tar.Reader, target, staging string, hdr *tar.Header, to
 	if perm == 0 {
 		perm = 0o644
 	}
-	err = createBundleFile(tr, target, hdr, perm, total, capBytes)
+	err = createBundleFile(ctx, tr, target, hdr, perm, total, capBytes)
 	if err != nil {
 		return err
 	}
@@ -598,13 +591,13 @@ func writeBundleFile(tr *tar.Reader, target, staging string, hdr *tar.Header, to
 // size fails without reading huge data.
 func checkBundleFileSize(total *int64, size, capBytes int64, display string) error {
 	if size < 0 {
-		return fmt.Errorf("bundle negative file size for %q", display)
+		return fmt.Errorf("bundle negative file size for %q: %w", display, ErrBundleInvalid)
 	}
 	if size > capBytes {
-		return fmt.Errorf("bundle file size %d exceeds cap %d for %q", size, capBytes, display)
+		return fmt.Errorf("bundle file size %d exceeds cap %d for %q: %w", size, capBytes, display, ErrBundleInvalid)
 	}
 	if *total > capBytes-size {
-		return fmt.Errorf("bundle total bytes exceed cap %d for %q", capBytes, display)
+		return fmt.Errorf("bundle total bytes exceed cap %d for %q: %w", capBytes, display, ErrBundleInvalid)
 	}
 	return nil
 }
@@ -639,29 +632,29 @@ func checkBundleFileTarget(target, display string) error {
 		return fmt.Errorf("bundle stat file target %q: %w", display, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("bundle file target is a symlink, refusing: %q", display)
+		return fmt.Errorf("bundle file target is a symlink, refusing: %q: %w", display, ErrBundleInvalid)
 	}
 	if fi.IsDir() {
-		return fmt.Errorf("bundle file target is a directory: %q", display)
+		return fmt.Errorf("bundle file target is a directory: %q: %w", display, ErrBundleInvalid)
 	}
 	return nil
 }
 
 // createBundleFile streams one file entry to disk, fsyncs it, and applies
 // the header permission bits.
-func createBundleFile(tr *tar.Reader, target string, hdr *tar.Header, perm os.FileMode, total *int64, capBytes int64) error {
+func createBundleFile(ctx context.Context, tr *tar.Reader, target string, hdr *tar.Header, perm os.FileMode, total *int64, capBytes int64) error {
 	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // target is validated under staging
 	if err != nil {
 		return fmt.Errorf("bundle create file %q: %w", hdr.Name, err)
 	}
-	written, err := copyBundleContent(f, tr, total, capBytes)
+	written, err := copyBundleContent(ctx, f, tr, total, capBytes)
 	if err != nil {
 		_ = f.Close() //nolint:errcheck // close error folded into copy error
 		return err
 	}
 	if written != hdr.Size {
 		_ = f.Close() //nolint:errcheck // close before reporting short file
-		return fmt.Errorf("bundle short file %q: got %d want %d", hdr.Name, written, hdr.Size)
+		return fmt.Errorf("bundle short file %q: got %d want %d: %w", hdr.Name, written, hdr.Size, ErrBundleInvalid)
 	}
 	err = f.Sync()
 	if err != nil {
@@ -679,29 +672,62 @@ func createBundleFile(tr *tar.Reader, target string, hdr *tar.Header, perm os.Fi
 	return nil
 }
 
+// accountCopyBytes enforces the running total cap and writes one chunk.
+func accountCopyBytes(dst *os.File, buf []byte, total *int64, capBytes, written int64) (int64, error) {
+	if *total > capBytes-int64(len(buf)) {
+		return written, fmt.Errorf("bundle total bytes exceed cap %d: %w", capBytes, ErrBundleInvalid)
+	}
+	err := writeBundleFull(dst, buf)
+	if err != nil {
+		return written, err
+	}
+	*total += int64(len(buf))
+	return written + int64(len(buf)), nil
+}
+
+// copyRead performs one blocking Read after a ctx pre-check.
+// Cancellation is honored between entries and chunks, which is
+// sufficient since no entry exceeds the total cap and callers check
+// ctx. EOF passes through for the caller, context cancels map to the
+// copy context cause, and other failures wrap as copy failures.
+func copyRead(ctx context.Context, src io.Reader, buf []byte) (int, error) {
+	err := ctx.Err()
+	if err != nil {
+		return 0, fmt.Errorf("bundle copy file context: %w", err)
+	}
+	n, rerr := src.Read(buf)
+	if rerr == nil {
+		return n, nil
+	}
+	if errors.Is(rerr, io.EOF) {
+		return n, io.EOF
+	}
+	if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+		return n, fmt.Errorf("bundle copy file context: %w", rerr)
+	}
+	return n, fmt.Errorf("bundle copy file: %w", rerr)
+}
+
 // copyBundleContent copies file bytes with a running total cap. The buffer
-// stays small so memory never grows with layer size.
-func copyBundleContent(dst *os.File, src io.Reader, total *int64, capBytes int64) (int64, error) {
+// stays small so memory never grows with layer size. The ctx pre-check in
+// copyRead stops the copy between chunks instead of wedging the tick.
+func copyBundleContent(ctx context.Context, dst *os.File, src io.Reader, total *int64, capBytes int64) (int64, error) {
 	buf := make([]byte, 32*1024)
 	var written int64
 	for {
-		n, rerr := src.Read(buf)
+		n, rerr := copyRead(ctx, src, buf)
 		if n > 0 {
-			if *total > capBytes-int64(n) {
-				return written, fmt.Errorf("bundle total bytes exceed cap %d", capBytes)
-			}
-			err := writeBundleFull(dst, buf[:n])
+			var err error
+			written, err = accountCopyBytes(dst, buf[:n], total, capBytes, written)
 			if err != nil {
 				return written, err
 			}
-			*total += int64(n)
-			written += int64(n)
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
 				return written, nil
 			}
-			return written, fmt.Errorf("bundle copy file: %w", rerr)
+			return written, rerr
 		}
 	}
 }
@@ -747,7 +773,7 @@ func checkBundlePathComponent(d, stop string) (bool, error) {
 		return false, fmt.Errorf("bundle path stat %q: %w", d, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("bundle path escapes through symlink: %q", d)
+		return false, fmt.Errorf("bundle path escapes through symlink: %q: %w", d, ErrBundleInvalid)
 	}
 	return d == stop || d == filepath.Dir(d), nil
 }

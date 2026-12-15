@@ -74,7 +74,7 @@ func mustMarshalManifest(t *testing.T, m ImageManifest) []byte {
 // checkValidateOK fails when raw does not validate.
 func checkValidateOK(t *testing.T, raw []byte) ImageManifest {
 	t.Helper()
-	m, err := ValidateImageManifest(raw, 32<<30)
+	m, err := ValidateImageManifest(raw, MaxImageBytes)
 	if err != nil {
 		t.Fatalf("ValidateImageManifest: %v", err)
 	}
@@ -84,7 +84,7 @@ func checkValidateOK(t *testing.T, raw []byte) ImageManifest {
 // checkValidateFails fails when raw validates.
 func checkValidateFails(t *testing.T, raw []byte) {
 	t.Helper()
-	_, err := ValidateImageManifest(raw, 32<<30)
+	_, err := ValidateImageManifest(raw, MaxImageBytes)
 	if err == nil {
 		t.Fatalf("expected validation error for %s", string(raw))
 	}
@@ -97,9 +97,13 @@ func TestIsImageManifestJSON(t *testing.T) {
 		raw  string
 		want bool
 	}{
-		{"schema only", `{"schemaVersion":2}`, true},
-		{"manifest media only", `{"mediaType":"application/vnd.oci.image.manifest.v1+json"}`, true},
+		{"schema only", `{"schemaVersion":2}`, false},
+		{"manifest media only", `{"mediaType":"application/vnd.oci.image.manifest.v1+json"}`, false},
 		{"both", `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`, true},
+		{"docker manifest", `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`, true},
+		{"index media", `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json"}`, false},
+		{"config media with version", `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.config.v1+json"}`, false},
+		{"wrong version with manifest media", `{"schemaVersion":1,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`, false},
 		{"chunked shape", `{"version":1,"chunkSize":262144,"totalSize":10,"chunks":[],"root":"sha256:abc"}`, false},
 		{"plain object", `{"hello":"world"}`, false},
 		{"config media", `{"mediaType":"application/vnd.oci.image.config.v1+json"}`, false},
@@ -138,6 +142,24 @@ func TestValidateImageManifestBadVersion(t *testing.T) {
 func TestValidateImageManifestBadMedia(t *testing.T) {
 	m := validOCIManifest(t)
 	m.MediaType = "application/vnd.oci.image.index.v1+json"
+	checkValidateFails(t, mustMarshalManifest(t, m))
+}
+
+// TestValidateImageManifestEmptyMediaFails rejects a missing manifest
+// media type. The SDK fileart client always sets the OCI manifest type,
+// so an empty type is a foreign shape, never a default.
+func TestValidateImageManifestEmptyMediaFails(t *testing.T) {
+	m := validOCIManifest(t)
+	m.MediaType = ""
+	checkValidateFails(t, mustMarshalManifest(t, m))
+}
+
+// TestValidateImageManifestConfigInLayersFails rejects a config digest
+// reused as a layer.
+func TestValidateImageManifestConfigInLayersFails(t *testing.T) {
+	cfg, _ := fixedDigests(t)
+	m := validOCIManifest(t)
+	m.Layers[0].Digest = cfg
 	checkValidateFails(t, mustMarshalManifest(t, m))
 }
 

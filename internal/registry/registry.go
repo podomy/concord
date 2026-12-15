@@ -72,6 +72,14 @@ const maxConcurrentUploads = 4
 // uploadSlots is the package-level semaphore for blob uploads.
 var uploadSlots = make(chan struct{}, maxConcurrentUploads)
 
+// maxConcurrentManifestPuts bounds simultaneous manifest PUTs. The
+// body is capped at 10MB, so the bound only caps JSON parse and store
+// churn, keeping small PUTs from sharing the bulk-upload slots.
+const maxConcurrentManifestPuts = 8
+
+// manifestSlots is the package-level semaphore for manifest PUTs.
+var manifestSlots = make(chan struct{}, maxConcurrentManifestPuts)
+
 // Registry serves the OCI distribution subset over plain HTTP.
 type Registry struct {
 	srv      *http.Server
@@ -685,6 +693,25 @@ func tryAcquireUploadSlot(w http.ResponseWriter) bool {
 // releaseUploadSlot frees one upload slot.
 func releaseUploadSlot() {
 	<-uploadSlots
+}
+
+// tryAcquireManifestSlot takes one manifest PUT slot without blocking.
+// Manifest bodies are capped at 10MB, so the slot only bounds parse
+// and store churn apart from bulk-upload slots. Excess PUTs fail fast
+// with 503.
+func tryAcquireManifestSlot(w http.ResponseWriter) bool {
+	select {
+	case manifestSlots <- struct{}{}:
+		return true
+	default:
+		writeError(w, http.StatusServiceUnavailable, "MANIFEST_INVALID", "too many manifests")
+		return false
+	}
+}
+
+// releaseManifestSlot frees one manifest PUT slot.
+func releaseManifestSlot() {
+	<-manifestSlots
 }
 
 // checkUploadDisk fails 413 early when free space cannot hold the
@@ -1303,32 +1330,140 @@ func (r *Registry) writeManifestPutHeaders(w http.ResponseWriter, repo, tag, dig
 	w.WriteHeader(http.StatusCreated)
 }
 
-// hasManifestBlob reports whether a digest exists as raw or chunked.
-// Raw covers small and large monolithic blobs, chunked covers split blobs.
-func (r *Registry) hasManifestBlob(digest string) bool {
-	if r.store.HasRaw(digest) {
-		return true
+// actualBlobSize returns the stored size for a digest in either form:
+// the raw size for monolithic blobs, the manifest total for chunked
+// ones. It reports false when the blob is absent in both forms. The
+// chunked branch requires HasBlob, not just GetBlobSize, so a manifest
+// with missing chunks is absent, not zero.
+func (r *Registry) actualBlobSize(digest string) (int64, bool) {
+	if size, ok := r.store.GetRawSize(digest); ok {
+		return size, true
 	}
-	return r.store.HasBlob(digest)
+	if !r.store.HasBlob(digest) {
+		return 0, false
+	}
+	size, ok := r.store.GetBlobSize(digest)
+	if !ok {
+		return 0, false
+	}
+	return size, true
 }
 
-// hasImageBlobs reports whether every config and layer blob exists.
-func (r *Registry) hasImageBlobs(m blob.ImageManifest) bool {
-	if !r.hasManifestBlob(m.Config.Digest) {
-		return false
+// verifyManifestSizes checks every descriptor's declared size against
+// its stored size and recomputes the total from actuals against the
+// image cap. Declared sizes are advisory, so a lie fails closed here
+// instead of downstream; a zero declaration over a non-empty blob is a
+// lie like any mismatch. The offending digest is logged so a lying
+// push is attributable.
+func (r *Registry) verifyManifestSizes(m blob.ImageManifest) error {
+	total := int64(0)
+	descriptors := make([]blob.Descriptor, 0, len(m.Layers)+1)
+	descriptors = append(descriptors, m.Config)
+	descriptors = append(descriptors, m.Layers...)
+	for _, d := range descriptors {
+		actual, ok := r.actualBlobSize(d.Digest)
+		if !ok {
+			return fmt.Errorf("unknown blob %s", d.Digest)
+		}
+		if actual != d.Size {
+			r.logger.Warn("registry manifest size mismatch", logs.String("digest", d.Digest), logs.Int("declared", int(d.Size)), logs.Int("actual", int(actual)))
+			return fmt.Errorf("size mismatch for %s: declared %d, stored %d", d.Digest, d.Size, actual)
+		}
+		if total > blob.MaxImageBytes-actual {
+			return fmt.Errorf("manifest total too large %d over cap %d", total+actual, blob.MaxImageBytes)
+		}
+		total += actual
 	}
-	for _, l := range m.Layers {
-		if !r.hasManifestBlob(l.Digest) {
-			return false
+	return nil
+}
+
+// verifyManifestContent hash-verifies the small config blob and every
+// layer without loading layers fully. Raw layers stream-verify in
+// 256KB pieces; chunked blobs stream through the verified reader to
+// discard so each chunk hash is checked. Failures log the digest and
+// fail closed.
+func (r *Registry) verifyManifestContent(m blob.ImageManifest) error {
+	if r.store.HasRaw(m.Config.Digest) {
+		_, err := r.store.GetRawCapped(m.Config.Digest, maxManifestBytes+1)
+		if err != nil {
+			r.logger.Warn("registry corrupt image config", logs.String("digest", m.Config.Digest), logs.Error(err))
+			return fmt.Errorf("corrupt image config %s: %w", m.Config.Digest, err)
+		}
+	} else {
+		err := r.streamChunkedBlob(m.Config.Digest)
+		if err != nil {
+			r.logger.Warn("registry unknown image config", logs.String("digest", m.Config.Digest), logs.Error(err))
+			return fmt.Errorf("unknown image config %s: %w", m.Config.Digest, err)
 		}
 	}
-	return true
+	for _, l := range m.Layers {
+		err := r.verifyLayerContent(l.Digest)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// checkImageManifest validates an image manifest and its blob references.
-// Over-cap totals fail 413, other problems fail 400 with MANIFEST_INVALID.
+// verifyLayerContent hash-verifies one layer digest in either form:
+// raw files stream in 256KB pieces, chunked blobs stream to discard
+// so every chunk hash is checked. Memory stays flat either way.
+func (r *Registry) verifyLayerContent(digest string) error {
+	if r.store.HasRaw(digest) {
+		err := r.verifyRawLayerContent(digest)
+		if err != nil {
+			r.logger.Warn("registry corrupt image layer", logs.String("digest", digest), logs.Error(err))
+			return fmt.Errorf("corrupt image layer %s: %w", digest, err)
+		}
+		return nil
+	}
+	err := r.streamChunkedBlob(digest)
+	if err != nil {
+		r.logger.Warn("registry unknown image layer", logs.String("digest", digest), logs.Error(err))
+		return fmt.Errorf("unknown image layer %s: %w", digest, err)
+	}
+	return nil
+}
+
+// verifyRawLayerContent stream-verifies one raw layer file in 256KB
+// pieces against its digest, keeping memory flat.
+func (r *Registry) verifyRawLayerContent(digest string) error {
+	dest, ok := rawBlobPath(r.storeDirFor(), digest)
+	if !ok {
+		return fmt.Errorf("unknown image layer %s", digest)
+	}
+	err := verifyRawFile(dest, digest)
+	if err != nil {
+		return fmt.Errorf("verify raw layer %s: %w", digest, err)
+	}
+	return nil
+}
+
+// streamChunkedBlob opens one chunked blob and copies it to discard,
+// forcing the verified reader to hash every chunk. Memory stays flat;
+// no bytes are retained.
+func (r *Registry) streamChunkedBlob(digest string) error {
+	rc, _, err := r.store.OpenBlob(digest)
+	if err != nil {
+		return fmt.Errorf("open chunked blob %s: %w", digest, err)
+	}
+	_, err = io.Copy(io.Discard, rc)
+	if err != nil {
+		_ = rc.Close() //nolint:errcheck // close after failed stream
+		return fmt.Errorf("stream chunked blob %s: %w", digest, err)
+	}
+	err = rc.Close()
+	if err != nil {
+		return fmt.Errorf("close chunked blob %s: %w", digest, err)
+	}
+	return nil
+}
+
+// checkImageManifest validates an image manifest, its blob sizes, and
+// the content behind its references. Over-cap totals fail 413, other
+// problems fail 400 with MANIFEST_INVALID.
 func (r *Registry) checkImageManifest(w http.ResponseWriter, raw []byte) bool {
-	m, err := blob.ValidateImageManifest(raw, 32<<30)
+	m, err := blob.ValidateImageManifest(raw, blob.MaxImageBytes)
 	if err != nil {
 		if strings.Contains(err.Error(), "too large") {
 			writeError(w, http.StatusRequestEntityTooLarge, "MANIFEST_INVALID", "manifest too large")
@@ -1337,7 +1472,17 @@ func (r *Registry) checkImageManifest(w http.ResponseWriter, raw []byte) bool {
 		writeError(w, http.StatusBadRequest, "MANIFEST_INVALID", "invalid image manifest")
 		return false
 	}
-	if !r.hasImageBlobs(m) {
+	err = r.verifyManifestSizes(m)
+	if err != nil {
+		if strings.Contains(err.Error(), "too large") {
+			writeError(w, http.StatusRequestEntityTooLarge, "MANIFEST_INVALID", "manifest too large")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "MANIFEST_INVALID", "unknown blob")
+		return false
+	}
+	err = r.verifyManifestContent(m)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "MANIFEST_INVALID", "unknown blob")
 		return false
 	}
@@ -1345,13 +1490,14 @@ func (r *Registry) checkImageManifest(w http.ResponseWriter, raw []byte) bool {
 }
 
 // serveManifestPut stores a manifest under a tag or verifies a digest PUT.
-// It shares the blob upload concurrency bound and disk precheck: excess
+// It uses its own small manifest slot bound and disk precheck: excess
 // PUTs fail fast 503 and a full disk fails 413 before any body is read.
+// Blob uploads keep their own slots untouched.
 func (r *Registry) serveManifestPut(w http.ResponseWriter, req *http.Request, repo, tag, digest string, isDigest bool) {
-	if !tryAcquireUploadSlot(w) {
+	if !tryAcquireManifestSlot(w) {
 		return
 	}
-	defer releaseUploadSlot()
+	defer releaseManifestSlot()
 	if !checkManifestPutDisk(w, r, req) {
 		return
 	}
