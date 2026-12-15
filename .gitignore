@@ -15,8 +15,8 @@ coverage.out
 # Temp files folder
 .temp
 
-# Binary
-concord
+# Binary (repo-root build output only; must not match cmd/concord/)
+/concord
 
 # History folder
 .history/

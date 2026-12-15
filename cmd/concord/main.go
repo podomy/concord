@@ -11,6 +11,14 @@ import (
 	"strings"
 	"syscall"
 
+	// Blank import: the sandbox package init owns the re-exec takeover
+	// for sandboxed children on Linux and macOS, so it must stay linked
+	// into this binary even where no direct reference names it. The
+	// re-exec child runs every package init in a bare marker-only
+	// environment before the takeover, so consumer inits must stay free
+	// of host-state side effects.
+	_ "github.com/greatliontech/sandbox"
+
 	"github.com/podomy/concord/internal/cli"
 	"github.com/podomy/concord/internal/logs"
 	concordruntime "github.com/podomy/concord/internal/runtime"
