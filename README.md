@@ -12,7 +12,7 @@ Proven by a 33-scenario kill, partition, and reunion suite, green end to end.
 
 ## How it runs
 
-Concord runs workloads as host processes from staged binaries, with no container runtime. Specs carry content digests only; file bytes and image layers sync peer to peer as chunks through the blob store, and pulls stream to disk with flat memory. See `docs/overview`, `docs/devices`, `docs/blob`, and `docs/files`.
+Concord runs workloads as host processes from staged binaries, with no container runtime. Specs whose Image is a manifest digest run instead as sandboxed OCI images at MinTier Strong with host networking; see `docs/files`. Specs carry content digests only; file bytes and image layers sync peer to peer as chunks through the blob store, and pulls stream to disk with flat memory. See `docs/overview`, `docs/devices`, `docs/blob`, and `docs/files`.
 
 To run your binaries, make sure each host has everything those binaries need. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
 

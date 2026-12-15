@@ -719,6 +719,13 @@ func stageWorkloadBinary(ctx context.Context, logger *logs.Logger, spec workload
 // the next tick retries from a clean map.
 func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, binPath string, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View, sampler *node.Sampler) {
 	cfg := buildStartConfig(spec, binPath, sampler)
+	launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
+}
+
+// launchWithConfig starts one staged config, tracks the entry, and
+// records the running event. Image and binary starts share this tail
+// so tracking, monitoring, and instance events stay identical.
+func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, cfg proc.StartConfig, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View) {
 	logger.Info("start workload process", logs.String("workload_id", spec.ID.String()), logs.Strings("args", cfg.Args), logs.Int("mem_mb", int(spec.Resources.MemoryMB)))
 	handle, err := launcher.Start(ctx, cfg)
 	if err != nil {
@@ -742,12 +749,14 @@ func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher pr
 	recordInstanceEvent(ctx, logger, j, views, spec, nodeID, workload.StateRunning, handle.PID())
 }
 
-// startProcess stages the spec files, resolves the binary, and starts it
-// on the host. Files stage before the process exists: the process can
-// never observe a half-written set, and a missing blob (sync has not
-// arrived) fails the start so the next tick retries. A required blob
-// that never arrives blocks this workload forever by design; it must
-// not start without its files.
+// startProcess stages the spec and starts it on the host. Image specs
+// (Image as a manifest digest) assemble a rootfs and start sandboxed;
+// every other spec stages files and starts the binary bare. Files
+// stage before the process exists: the process can never observe a
+// half-written set, and a missing blob (sync has not arrived) fails
+// the start so the next tick retries. A required blob that never
+// arrives blocks this workload forever by design; it must not start
+// without its files.
 func startProcess(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -764,6 +773,11 @@ func startProcess(
 	stageDir, err := stageDirPath(spec.ID)
 	if err != nil {
 		logger.Error("stage dir for workload", logs.Error(err), logs.String("id", spec.ID.String()))
+		return
+	}
+
+	if proc.IsImageDigest(spec.Image) {
+		startImageProcess(ctx, logger, j, nodeID, spec, stageDir, running, exitEvents, peerService, views, sampler)
 		return
 	}
 

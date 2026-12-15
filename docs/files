@@ -130,6 +130,42 @@ verification on receipt, not from the channel. Confidentiality is an
 assumption, not a mechanism: it rests on physical and network trust in
 the fleet LAN, so the posture is fleet-only by design.
 
+Image workloads
+
+A workload whose Image is a manifest digest (sha256: plus 64 lowercase
+hex) runs as a sandboxed OCI image instead of a staged host binary.
+Every other Image value keeps the binary path byte-identical: files
+stage, the binary runs bare on the host.
+
+The depot converts each registry image to tarball parts once:
+manifest, config, and layer tarballs pushed as content-addressed blobs
+over the same compat wire as files. The spec carries only the manifest
+digest. The assigned node pulls the manifest, validates it, pulls the
+config and each layer, assembles the rootfs under the stage directory,
+then runs the entrypoint inside the sandbox. Layer bytes already on
+the node dedup by digest like any other blob.
+
+Entrypoint and env merge rules: the spec command wins whole when set,
+else the image entrypoint plus command run (at least one is required).
+Image env loads first, spec env overlays per key with the spec winning;
+image entries with LD_ keys are refused like spec LD_ entries at
+submit. The working directory is the image working dir when clean and
+absolute, else the root.
+
+Isolation: the sandbox runs at MinTier Strong, the kernel namespace
+row (user, mount, PID, IPC, and UTS namespaces, pivoted read-only root,
+seccomp). The OS-under-Root row refuses non-static entrypoints, so
+dynamic ROS binaries need the Strong row; a host that cannot reach it
+fails the start loudly and the reconciler retries next tick, with no
+silent fallback to a weaker row. The network stays shared with the
+host: ROS DDS discovery must keep working, and denying it would break
+the mesh the fleet runs on. Strong needs userns mounts on the kernel;
+a kernel with them disabled cannot run image workloads by design.
+
+Memory: spec Resources.MemoryMB maps to the sandbox memory cap, with
+0 meaning unlimited passed through. The reconciler still reports the
+request through CONCORD_MEM_LIMIT_MB.
+
 The closed storage list
 
 There are exactly four durable things: the journal (small state,
@@ -143,8 +179,9 @@ Where it lives
 Artifact client (sdk/fileart, shared by SDK, CLI, and daemon),
 spec pointers (Files in internal/workload/workload.go, mirrored
 in sdk/types.go), submit validation (internal/ipc/handlers.go),
-materialization (startProcess with proc.StageFiles in
-internal/reconciler/reconciler.go, nudges syncer Ensure on miss, retries
+materialization (startProcess with proc.StageFiles for binaries,
+stageImageRootfs plus proc.SandboxLauncher for image workloads, in
+internal/reconciler/reconciler.go and internal/reconciler/image.go, nudges syncer Ensure on miss, retries
 next tick), flags (--file in
 internal/cli/workload.go), store (internal/registry binds 0.0.0.0:registry.Port
 for peer sync; clients use 127.0.0.1:registry.Port loopback), chunk sync (internal/peersync, started in
