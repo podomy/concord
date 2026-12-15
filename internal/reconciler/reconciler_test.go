@@ -9,6 +9,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -308,7 +310,10 @@ func TestRecordInstanceEventAppliesViews(t *testing.T) {
 func TestBuildStartConfigUsesSpecCommand(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), Command: []string{"/bin/sh", "-c", "x"}}
 
-	cfg := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
+	cfg, err := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.Args) != 2 || cfg.Args[0] != "-c" || cfg.Args[1] != "x" {
 		t.Fatalf("args = %v, want command tail", cfg.Args)
 	}
@@ -326,7 +331,10 @@ func TestBuildStartConfigUsesSpecCommand(t *testing.T) {
 func TestBuildStartConfigWithoutSampler(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), Resources: workload.Resources{MemoryMB: 128}}
 
-	cfg := buildStartConfig(spec, "/stage/app/bin", nil)
+	cfg, err := buildStartConfig(spec, "/stage/app/bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.Args) != 0 {
 		t.Fatalf("args = %v, want empty", cfg.Args)
 	}
@@ -352,7 +360,10 @@ func TestBuildStartConfigWithoutSampler(t *testing.T) {
 func TestBuildStartConfigEmptyCommandRunsBinaryBare(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New()}
 
-	cfg := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
+	cfg, err := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.Args) != 0 {
 		t.Fatalf("args = %v, want empty", cfg.Args)
 	}
@@ -712,5 +723,106 @@ func TestReconcileDriftOverridesPolicy(t *testing.T) {
 
 	if launcher.Calls() == 0 {
 		t.Fatal("expected new process despite Never policy")
+	}
+}
+
+// A hand-written LD_ env entry fails closed at start-config time:
+// submit validation never saw the journal line.
+func TestBuildStartConfigRejectsLoaderEnv(t *testing.T) {
+	spec := workload.Spec{ID: uuid.New(), Env: map[string]string{"LD_PRELOAD": "/evil.so"}}
+
+	if _, err := buildStartConfig(spec, "/stage/app/bin", nil); err == nil {
+		t.Fatal("expected LD_ rejection, got nil")
+	}
+}
+
+// Hand-written journal lines bypass submit validation, so control bytes
+// in binary spec env fail closed here like the image path: a NUL would
+// truncate the entry at exec and other controls smuggle escapes.
+func TestBuildStartConfigRejectsControlBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "nul in key", env: map[string]string{"A\x00B": "x"}},
+		{name: "escape in key", env: map[string]string{"A\x1b": "x"}},
+		{name: "nul in value", env: map[string]string{"A": "x\x00y"}},
+		{name: "del in value", env: map[string]string{"A": "x\x7f"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := workload.Spec{ID: uuid.New(), Env: tc.env}
+			_, err := buildStartConfig(spec, "/stage/app/bin", nil)
+			if err == nil {
+				t.Fatalf("env %q accepted, want control rejection", tc.env)
+			}
+			if !strings.Contains(err.Error(), "control bytes") {
+				t.Fatalf("error %q missing the control marker", err.Error())
+			}
+		})
+	}
+}
+
+// A stale CONCORD_MEM_LIMIT_MB in the spec env is stripped before the
+// scheduled limit is appended, so the payload never sees two values.
+func TestBuildStartConfigDedupsMemLimit(t *testing.T) {
+	spec := workload.Spec{
+		ID:        uuid.New(),
+		Env:       map[string]string{"CONCORD_MEM_LIMIT_MB": "1", "MODE": "fast"},
+		Resources: workload.Resources{MemoryMB: 128},
+	}
+
+	cfg, err := buildStartConfig(spec, "/stage/app/bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, kv := range cfg.Env {
+		if kv == "CONCORD_MEM_LIMIT_MB=128" {
+			count++
+		}
+		if kv == "CONCORD_MEM_LIMIT_MB=1" {
+			t.Fatalf("stale limit survives in %q", cfg.Env)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("scheduled limit appears %d times in %q, want 1", count, cfg.Env)
+	}
+}
+
+// Spec env keys sort for determinism: map order never leaks into the
+// launched config.
+func TestBuildStartConfigSortsEnv(t *testing.T) {
+	spec := workload.Spec{ID: uuid.New(), Env: map[string]string{
+		"ZED": "1", "ALPHA": "2", "MID": "3",
+	}}
+
+	cfg, err := buildStartConfig(spec, "/stage/app/bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ALPHA=2", "MID=3", "ZED=1"}
+	if !slices.Equal(cfg.Env, want) {
+		t.Fatalf("env = %q, want sorted %q", cfg.Env, want)
+	}
+}
+
+// File edits on an image-digest workload do not drift: the rootfs
+// comes from the manifest, so staged files are ignored at start and
+// must not restart the process here either.
+func TestSpecDriftedIgnoresFilesOnImageDigest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	old := workload.Spec{ID: uuid.New(), Image: digest}
+	next := old
+	next.Files = []workload.FileRef{{
+		Path:   "/app/bin",
+		Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Mode:   0o755,
+	}}
+	if specDrifted(old, next) {
+		t.Fatal("file edit on an image-digest spec must not drift")
+	}
+	next.Image = digest[:len(digest)-1] + "b"
+	if !specDrifted(old, next) {
+		t.Fatal("image digest change must still drift")
 	}
 }

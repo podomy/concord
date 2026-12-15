@@ -17,8 +17,9 @@ import (
 	"testing"
 )
 
-// Manifest PUT shares the blob upload semaphore: a saturated bound fails
-// fast 503, and a drained bound still answers 201.
+// Manifest PUT has its own small semaphore: a saturated manifest bound
+// fails fast 503, and a drained bound still answers 201. Blob uploads
+// keep their own slots untouched.
 func TestRobustManifestPutSaturated503(t *testing.T) {
 	t.Parallel()
 
@@ -26,18 +27,18 @@ func TestRobustManifestPutSaturated503(t *testing.T) {
 	target := "/v2/testrepo/robust-bound/manifests/latest"
 	manifest := []byte(`{"hello":"robust-bound"}`)
 
-	for range maxConcurrentUploads {
-		uploadSlots <- struct{}{}
+	for range maxConcurrentManifestPuts {
+		manifestSlots <- struct{}{}
 	}
 	rec := serve(t, reg, http.MethodPut, target, manifest)
 	if rec.Code != http.StatusServiceUnavailable {
-		for range maxConcurrentUploads {
-			<-uploadSlots
+		for range maxConcurrentManifestPuts {
+			<-manifestSlots
 		}
 		t.Fatalf("status = %d, want 503, body = %s", rec.Code, rec.Body.String())
 	}
-	for range maxConcurrentUploads {
-		<-uploadSlots
+	for range maxConcurrentManifestPuts {
+		<-manifestSlots
 	}
 	rec = serve(t, reg, http.MethodPut, target, manifest)
 	requireCode(t, rec, http.StatusCreated)
@@ -46,7 +47,7 @@ func TestRobustManifestPutSaturated503(t *testing.T) {
 // A manifest PUT declaring over the manifest cap fails 413 before the
 // body is read, matching readManifestBody for served bodies.
 func TestRobustManifestPutOversizeDeclared413(t *testing.T) {
-	// No t.Parallel: serveManifestPut takes an upload slot, which the
+	// No t.Parallel: serveManifestPut takes a manifest slot, which the
 	// saturated-bound test holds while it runs.
 	reg := newTestRegistry(t)
 	big := make([]byte, maxManifestBytes+1)
@@ -57,7 +58,7 @@ func TestRobustManifestPutOversizeDeclared413(t *testing.T) {
 // An unknown-length manifest PUT passes the small disk guard and stores,
 // keeping 201 for chunked or proxied bodies.
 func TestRobustManifestPutUnknownLength201(t *testing.T) {
-	// No t.Parallel: serveManifestPut takes an upload slot, which the
+	// No t.Parallel: serveManifestPut takes a manifest slot, which the
 	// saturated-bound test holds while it runs.
 	reg := newTestRegistry(t)
 	manifest := []byte(`{"hello":"robust-chunked"}`)

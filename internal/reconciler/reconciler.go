@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -495,6 +496,7 @@ func reconcileRemovedSpec(
 ) {
 	if entry == nil {
 		delete(running, spec.ID)
+		removeStageDir(logger, spec)
 		return
 	}
 	if !entry.Stopping && entry.ExitStatus == nil {
@@ -502,7 +504,24 @@ func reconcileRemovedSpec(
 	}
 	if entry.ExitStatus != nil {
 		delete(running, spec.ID)
+		removeStageDir(logger, spec)
 		peerService.SetWorkloadCount(countLiveEntries(running))
+	}
+}
+
+// removeStageDir removes the per-spec stage directory after a removed
+// spec drops its entry, so binary trees and assembled image rootfs dirs
+// (same stage scheme) do not accumulate. Failures stay debug-quiet:
+// the next removed tick retries the removal.
+func removeStageDir(logger *logs.Logger, spec workload.Spec) {
+	dir, err := stageDirPath(spec.ID)
+	if err != nil {
+		logger.Debug("stage dir path for removed workload", logs.String("id", spec.ID.String()), logs.Error(err))
+		return
+	}
+	err = os.RemoveAll(dir)
+	if err != nil {
+		logger.Debug("stage dir remove for removed workload", logs.String("id", spec.ID.String()), logs.Error(err))
 	}
 }
 
@@ -597,10 +616,17 @@ func specDrifted(old, next workload.Spec) bool {
 }
 
 // specDriftedPlacement covers the placement-shaped fields: image, ports,
-// files, and resources.
+// files, and resources. Files are skipped on image-digest workloads:
+// the rootfs comes from the manifest, so staged files are ignored at
+// start and must not restart the process here either. Ports are also
+// skipped on image-digest workloads: the payload binds its own ports
+// on the shared host network, so HostPort and ContainerPort stay 0/0.
 func specDriftedPlacement(old, next workload.Spec) bool {
 	if old.Image != next.Image {
 		return true
+	}
+	if proc.IsImageDigest(old.Image) {
+		return old.Resources != next.Resources
 	}
 	if old.HostPort != next.HostPort || old.ContainerPort != next.ContainerPort {
 		return true
@@ -718,7 +744,11 @@ func stageWorkloadBinary(ctx context.Context, logger *logs.Logger, spec workload
 // records the running event. Start failures leave no entry behind, so
 // the next tick retries from a clean map.
 func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, binPath string, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View, sampler *node.Sampler) {
-	cfg := buildStartConfig(spec, binPath, sampler)
+	cfg, err := buildStartConfig(spec, binPath, sampler)
+	if err != nil {
+		logger.Error("start config refused", logs.Error(err), logs.String("workload_id", spec.ID.String()))
+		return
+	}
 	launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
 }
 
@@ -780,6 +810,9 @@ func startProcess(
 		startImageProcess(ctx, logger, j, nodeID, spec, stageDir, running, exitEvents, peerService, views, sampler)
 		return
 	}
+	if strings.HasPrefix(strings.ToLower(spec.Image), "sha256:") {
+		logger.Error("malformed image digest, running binary path", logs.String("id", spec.ID.String()), logs.String("image", spec.Image))
+	}
 
 	binPath, ok := stageWorkloadBinary(ctx, logger, spec, stageDir)
 	if !ok {
@@ -790,6 +823,9 @@ func startProcess(
 }
 
 // monitorProcessExit waits on Handle.Exited() and forwards the exit status to exitEvents.
+// A closed channel (producers close after the single send) delivers its
+// zero value at once, so a monitor starting after the exit still drains
+// without blocking.
 func monitorProcessExit(
 	ctx context.Context,
 	id uuid.UUID,
@@ -870,7 +906,10 @@ func armSigkill(logger *logs.Logger, id uuid.UUID, handle proc.Handle, done <-ch
 		// when handleExitEvent records the exit, and a dropped monitor
 		// send (full queue at shutdown) leaves done open while the
 		// outcome already sits in the buffered Exited channel. Killing
-		// without this check could SIGKILL a recycled PID.
+		// without this check could SIGKILL a recycled PID. The check is
+		// close-safe: handle channels close after the single send, so a
+		// closed channel returns its zero value at once and correctly
+		// suppresses the kill.
 		select {
 		case <-handle.Exited():
 			return
@@ -898,6 +937,9 @@ func shouldRestartWorkload(policy workload.RestartPolicy, status proc.ExitStatus
 }
 
 // logProcessExit logs process exit status at appropriate log levels.
+// Both launchers set Err non-nil exactly for non-zero exits (the
+// sandbox path carries an exit error like os/exec does), so
+// Err-branching treats both paths alike.
 func logProcessExit(logger *logs.Logger, id uuid.UUID, status proc.ExitStatus) {
 	if status.Err != nil {
 		logger.Error("process exit error", logs.String("id", id.String()), logs.Int("code", status.Code), logs.Error(status.Err))
@@ -938,7 +980,7 @@ func handleExitEvent(
 		}
 	}
 
-	if status.Code != 0 && entry.Spec.HostPort != 0 && clock.Now().Sub(entry.startedAt) < time.Second {
+	if status.Code != 0 && entry.Spec.HostPort != 0 && !proc.IsImageDigest(entry.Spec.Image) && clock.Now().Sub(entry.startedAt) < time.Second {
 		logger.Warn("process exited fast, possible port conflict",
 			logs.String("id", id.String()),
 			logs.Int("code", status.Code),
@@ -963,28 +1005,69 @@ func countLiveEntries(running map[uuid.UUID]*WorkloadEntry) int {
 	return count
 }
 
+// appendMemLimit strips any existing CONCORD_MEM_LIMIT_MB entries and
+// appends the scheduled limit when positive. Stripping first keeps a
+// hand-written spec env from stacking two limits, which would leave the
+// payload reading a stale value.
+func appendMemLimit(env []string, memMB int64) []string {
+	const prefix = "CONCORD_MEM_LIMIT_MB="
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if memMB > 0 {
+		out = append(out, prefix+strconv.FormatInt(memMB, 10))
+	}
+	return out
+}
+
+// hasControlBytes reports NUL and C0 control bytes plus DEL in s. A
+// NUL would truncate the entry at exec; other controls smuggle terminal
+// or log escapes through the boundary. It mirrors the image path rule
+// so binary and image starts validate one control set.
+func hasControlBytes(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // buildStartConfig renders the launcher start config from the spec and
 // the staged binary path. A spec command runs minus its head: argv[0] is
 // always the staged binary path, so Command[1:] become the process
-// arguments. An empty spec command runs the binary bare. Host-process
-// output flows into the sampler's per-workload log rings; a nil sampler
-// leaves writers unset and output discards as before.
-func buildStartConfig(spec workload.Spec, binPath string, sampler *node.Sampler) proc.StartConfig {
+// arguments. An empty spec command runs the binary bare. Spec env keys
+// sort for determinism and LD_ keys fail closed here too: hand-written
+// journal lines bypass submit validation. Host-process output flows
+// into the sampler's per-workload log rings; a nil sampler leaves
+// writers unset and output discards as before.
+func buildStartConfig(spec workload.Spec, binPath string, sampler *node.Sampler) (proc.StartConfig, error) {
 	args := spec.Command
 	if len(args) > 0 {
 		args = args[1:]
 	}
 
 	env := make([]string, 0, len(spec.Env)+1)
-	for k, v := range spec.Env {
-		env = append(env, k+"="+v)
+	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+		if hasControlBytes(k) {
+			return proc.StartConfig{}, fmt.Errorf("env key carries control bytes: %q", k)
+		}
+		if strings.HasPrefix(k, "LD_") {
+			return proc.StartConfig{}, fmt.Errorf("env key overrides the loader, rejected: %q", k)
+		}
+		if hasControlBytes(spec.Env[k]) {
+			return proc.StartConfig{}, fmt.Errorf("env value for %q carries control bytes", k)
+		}
+		env = append(env, k+"="+spec.Env[k])
 	}
 	// CONCORD_MEM_LIMIT_MB carries the scheduled memory request into
 	// the process so memory-aware binaries can consume up to their cap.
 	// Additive only: binaries that ignore unknown env are unaffected.
-	if spec.Resources.MemoryMB > 0 {
-		env = append(env, "CONCORD_MEM_LIMIT_MB="+strconv.FormatInt(spec.Resources.MemoryMB, 10))
-	}
+	env = appendMemLimit(env, spec.Resources.MemoryMB)
 
 	cfg := proc.StartConfig{
 		ID:      spec.ID,
@@ -998,7 +1081,7 @@ func buildStartConfig(spec workload.Spec, binPath string, sampler *node.Sampler)
 		cfg.Stderr = sampler.LogWriter(spec.ID, node.LogStderr)
 	}
 
-	return cfg
+	return cfg, nil
 }
 
 // recordInstanceEvent writes a workload instance state event to the journal

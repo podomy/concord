@@ -42,6 +42,7 @@ func (f *FakeLauncher) Start(_ context.Context, cfg StartConfig) (Handle, error)
 	f.started++
 	exited := make(chan ExitStatus, 1)
 	exited <- f.Status
+	close(exited)
 	return &fakeHandle{pid: pid, exited: exited}, nil
 }
 
@@ -54,6 +55,7 @@ func (f *FakeLauncher) Calls() int {
 
 // fakeHandle is the FakeLauncher process handle: fixed pid, preloaded exit.
 type fakeHandle struct {
+	mu      sync.Mutex
 	pid     int
 	exited  chan ExitStatus
 	signals []os.Signal
@@ -69,11 +71,14 @@ func (h *fakeHandle) Signal(sig os.Signal) error {
 	if sig == nil {
 		return fmt.Errorf("signal pid %d: nil signal", h.pid)
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.signals = append(h.signals, sig)
 	return nil
 }
 
-// Exited reports the scripted outcome.
+// Exited reports the scripted outcome on the first receive, then stays
+// ready on the closed channel.
 func (h *fakeHandle) Exited() <-chan ExitStatus {
 	return h.exited
 }

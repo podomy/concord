@@ -139,10 +139,14 @@ func validateHealth(action HealthAction, probe HealthProbe, command []string) er
 // validateQuotas bounds the numeric and label fields that size scheduler
 // weight, journal bytes, and shutdown waits. Zero memory and CPU keep
 // their unlimited and kernel-default meanings; only negatives, absurd
-// shares, giant labels, and duration-overflowing timeouts fail.
+// shares, memory over 1TB, giant labels, and duration-overflowing
+// timeouts fail.
 func validateQuotas(res Resources, image string, stopTimeout int) error {
 	if res.MemoryMB < 0 {
 		return fmt.Errorf("memory limit cannot be negative: %d", res.MemoryMB)
+	}
+	if res.MemoryMB > 1<<20 {
+		return fmt.Errorf("memory limit %d exceeds maximum %d MB", res.MemoryMB, 1<<20)
 	}
 	if res.CPUShares > 1<<20 {
 		return fmt.Errorf("cpu shares %d exceed maximum %d", res.CPUShares, uint64(1<<20))
@@ -193,14 +197,18 @@ func isHealthPathRune(r rune) bool {
 	return strings.ContainsRune("/-_.~", r)
 }
 
-// validateCommand caps argv count and size. The entrypoint itself is
-// unrestricted by design (any host binary may run), but unbounded argv
-// journals forever and execs fail obscurely on empty elements.
+// validateCommand caps argv count and size and rejects empty elements.
+// The entrypoint itself is unrestricted by design (any host binary may
+// run), but unbounded argv journals forever and empty elements exec
+// obscurely on both the host and image paths.
 func validateCommand(argv []string) error {
 	if len(argv) > 64 {
 		return fmt.Errorf("command exceeds 64 args: %d", len(argv))
 	}
-	for _, arg := range argv {
+	for i, arg := range argv {
+		if arg == "" {
+			return fmt.Errorf("command arg %d is empty", i)
+		}
 		if len(arg) > 8192 {
 			return fmt.Errorf("command arg exceeds 8192 bytes: %d", len(arg))
 		}
@@ -224,9 +232,12 @@ func validateEnv(env map[string]string) error {
 	return nil
 }
 
-// validateEnvEntry checks one variable: a shell-safe name, no loader
-// override, and a bounded value.
+// validateEnvEntry checks one variable: a shell-safe control-free name,
+// no loader override, and a bounded control-free value.
 func validateEnvEntry(k, v string) error {
+	if hasEnvControl(k) {
+		return fmt.Errorf("env key carries control bytes: %q", k)
+	}
 	if len(k) == 0 || len(k) > 128 {
 		return fmt.Errorf("env key length out of range 1-128: %q", k)
 	}
@@ -236,10 +247,25 @@ func validateEnvEntry(k, v string) error {
 	if strings.HasPrefix(k, "LD_") {
 		return fmt.Errorf("env key overrides the loader, rejected: %q", k)
 	}
+	if hasEnvControl(v) {
+		return fmt.Errorf("env value for %q carries control bytes", k)
+	}
 	if len(v) > 4096 {
 		return fmt.Errorf("env value for %q exceeds 4096 bytes: %d", k, len(v))
 	}
 	return nil
+}
+
+// hasEnvControl reports NUL and C0 control bytes plus DEL in s. A NUL
+// would truncate the entry at exec; other controls smuggle terminal or
+// log escapes through the boundary.
+func hasEnvControl(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // isEnvKey reports whether k is a shell-safe variable name: ASCII

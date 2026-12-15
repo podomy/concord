@@ -167,6 +167,16 @@ type healthTarget struct {
 func probeTarget(ctx context.Context, logger *logs.Logger, sem chan struct{}, t healthTarget, result, abandoned *bool) {
 	sem <- struct{}{}
 	defer func() { <-sem }()
+	// Exec probes run on the host, and an image payload has no host
+	// command to run. Stage refuses this combination, so reaching here
+	// means a mid-flight spec change: fail closed as unhealthy without
+	// running a host command.
+	if proc.IsImageDigest(t.entry.Spec.Image) && t.entry.Spec.HealthProbe == workload.HealthProbeExec {
+		logger.Warn("image workload with exec probe, treating as unhealthy",
+			logs.String("id", t.id.String()))
+		*result = false
+		return
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, fastProbeTimeout)
 	defer cancel()
 	resCh := make(chan bool, 1)
@@ -243,14 +253,23 @@ func samplePressure(logger *logs.Logger, sampler *node.Sampler, running map[uuid
 }
 
 // sampleWorkloadEntry reads one process's CPU and memory counters into the
-// sampler. A process that vanished mid-beat keeps its previous sample;
-// a dead pid only costs a debug line, never the beat.
+// sampler. Sandboxed image runs report PID 0 (no host pid) and skip:
+// there is no /proc entry to sample. A process that vanished mid-beat
+// keeps its previous sample; a dead pid only costs a debug line, never
+// the beat.
+// TODO: wire sandbox Stats() for image workloads so PID 0 runs report
+// memory and CPU from the sandbox instead of skipping.
 func sampleWorkloadEntry(logger *logs.Logger, sampler *node.Sampler, entry *WorkloadEntry) {
 	if entry.Handle == nil {
 		logger.Debug("sample workload without process", logs.String("id", entry.Spec.ID.String()))
 		return
 	}
-	cpuTotal, memBytes, err := node.ReadProcStat(entry.PID())
+	pid := entry.PID()
+	if pid <= 0 {
+		logger.Debug("sample workload without host pid, skipping", logs.String("id", entry.Spec.ID.String()))
+		return
+	}
+	cpuTotal, memBytes, err := node.ReadProcStat(pid)
 	if err != nil {
 		logger.Debug("sample workload stats", logs.String("id", entry.Spec.ID.String()), logs.Error(err))
 		return
