@@ -806,6 +806,36 @@ func TestBuildStartConfigSortsEnv(t *testing.T) {
 	}
 }
 
+// Hand-written journal lines bypass submit validation, so binary spec
+// env meets the full submit shape at start-config time: key shape and
+// the 1-128 length bound plus the 4096 value bound, like the image
+// path. Every failure names the offending key.
+func TestBuildStartConfigRejectsEnvShapes(t *testing.T) {
+	longKey := strings.Repeat("K", 129)
+	longValue := strings.Repeat("v", 4097)
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "bad shape", env: map[string]string{"9LIVES": "x"}, want: "9LIVES"},
+		{name: "empty key", env: map[string]string{"": "x"}, want: "length"},
+		{name: "long key", env: map[string]string{longKey: "x"}, want: longKey},
+		{name: "long value", env: map[string]string{"OK_KEY": longValue}, want: "OK_KEY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := workload.Spec{ID: uuid.New(), Env: tc.env}
+			_, err := buildStartConfig(spec, "/stage/app/bin", nil)
+			if err == nil {
+				t.Fatalf("env %q accepted, want shape rejection", tc.env)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not name %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 // File edits on an image-digest workload do not drift: the rootfs
 // comes from the manifest, so staged files are ignored at start and
 // must not restart the process here either.

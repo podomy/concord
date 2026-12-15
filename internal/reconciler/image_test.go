@@ -557,6 +557,72 @@ func TestStageImageRootfsDirEntrypointRefuses(t *testing.T) {
 	}
 }
 
+// TestCheckImageEntrypointRejectsTraversal verifies dot-dot entries fail
+// closed with the escape marker: /../etc/passwd and /app/../../etc/passwd
+// refuse before any stat, so the missing-file path never sees them.
+func TestCheckImageEntrypointRejectsTraversal(t *testing.T) {
+	rootfs := t.TempDir()
+	for _, entry := range []string{"/../etc/passwd", "/app/../../etc/passwd"} {
+		err := checkImageEntrypointExists(rootfs, []string{entry})
+		if err == nil {
+			t.Fatalf("entrypoint %q accepted, want rootfs escape refusal", entry)
+		}
+		if !strings.Contains(err.Error(), "escapes") {
+			t.Fatalf("error %q missing the escape marker", err.Error())
+		}
+	}
+}
+
+// TestCheckImageEntrypointRejectsLiveEscape verifies the traversal refusal
+// precedes the stat: ../victim names an existing executable outside the
+// rootfs and still fails closed instead of Lstat-ing it.
+func TestCheckImageEntrypointRejectsLiveEscape(t *testing.T) {
+	parent := t.TempDir()
+	victim := filepath.Join(parent, "victim")
+	err := os.WriteFile(victim, []byte("#!/bin/sh\n"), 0o755) //nolint:gosec // executable escape target outside the rootfs
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootfs := filepath.Join(parent, "rootfs")
+	err = os.Mkdir(rootfs, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkImageEntrypointExists(rootfs, []string{"/../victim"})
+	if err == nil {
+		t.Fatal("escape to a live file accepted, want refusal")
+	}
+	if !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("error %q missing the escape marker", err.Error())
+	}
+}
+
+// TestCheckImageEntrypointRefusesNonExecutable verifies a regular but
+// non-executable payload file fails closed, while an executable one
+// passes the choke point.
+func TestCheckImageEntrypointRefusesNonExecutable(t *testing.T) {
+	rootfs := t.TempDir()
+	err := os.WriteFile(filepath.Join(rootfs, "plain"), []byte("x"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(rootfs, "run"), []byte("x"), 0o755) //nolint:gosec // executable entrypoint fixture
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkImageEntrypointExists(rootfs, []string{"/plain"})
+	if err == nil {
+		t.Fatal("non-executable entrypoint accepted, want refusal")
+	}
+	if !strings.Contains(err.Error(), "not executable") {
+		t.Fatalf("error %q missing the executable marker", err.Error())
+	}
+	err = checkImageEntrypointExists(rootfs, []string{"/run"})
+	if err != nil {
+		t.Fatalf("executable entrypoint refused: %v", err)
+	}
+}
+
 // TestStageImageRootfsMakesWorkDir verifies the resolved workdir exists
 // inside the rootfs even when no layer creates it.
 func TestStageImageRootfsMakesWorkDir(t *testing.T) {

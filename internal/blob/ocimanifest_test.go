@@ -197,6 +197,21 @@ func TestValidateImageManifestBadLayerMedia(t *testing.T) {
 	checkValidateFails(t, mustMarshalManifest(t, m))
 }
 
+// TestValidateImageManifestDockerPlusVariants accepts the plus-form
+// docker layer media types alongside the dotted forms.
+func TestValidateImageManifestDockerPlusVariants(t *testing.T) {
+	for _, mt := range []string{
+		"application/vnd.docker.image.rootfs.diff.tar+gzip",
+		"application/vnd.docker.image.rootfs.diff.tar+zstd",
+		"application/vnd.docker.image.rootfs.diff.tar.gzip",
+		"application/vnd.docker.image.rootfs.diff.tar.zstd",
+	} {
+		m := validOCIManifest(t)
+		m.Layers[0].MediaType = mt
+		checkValidateOK(t, mustMarshalManifest(t, m))
+	}
+}
+
 // TestValidateImageManifestDuplicateLayers rejects repeated digests.
 func TestValidateImageManifestDuplicateLayers(t *testing.T) {
 	cfg, l1 := fixedDigests(t)

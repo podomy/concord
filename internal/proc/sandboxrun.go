@@ -213,10 +213,11 @@ func ResolveImageWorkDir(dir string) string {
 	return clean
 }
 
-// memBytes converts MB to bytes, saturating at MaxUint64 on overflow.
+// MemBytes converts MB to bytes, saturating at MaxUint64 on overflow.
 // Submit validation caps MemoryMB at 1TB, but hand-written specs bypass
 // submit, so the launcher never shifts an absurd value into a small one.
-func memBytes(mb int64) uint64 {
+// Exported so the reconciler sampler shares the one saturation rule.
+func MemBytes(mb int64) uint64 {
 	if mb <= 0 {
 		return 0
 	}
@@ -271,7 +272,7 @@ func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, er
 		Stderr:  cfg.Stderr,
 	}
 	if l.MemoryMB > 0 {
-		spec.Limits.MemoryBytes = memBytes(l.MemoryMB)
+		spec.Limits.MemoryBytes = MemBytes(l.MemoryMB)
 	}
 	sb, err := newFn(spec)
 	if err != nil {

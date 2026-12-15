@@ -5,6 +5,7 @@ package reconciler
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -168,5 +169,25 @@ func TestRunFastTickDropsStaleWorkloadSamples(t *testing.T) {
 	}
 	if _, ok := sampler.Workloads()[live]; !ok {
 		t.Fatal("live workload sample dropped")
+	}
+}
+
+// A huge hand-written MemoryMB saturates instead of wrapping: a raw
+// shift turns (1<<44)+1 MB into a 1MB limit, which would pin MemPercent
+// at 100 for any real process. The saturated limit keeps it near 0.
+func TestSampleWorkloadEntrySaturatesHugeLimit(t *testing.T) {
+	sampler := node.NewSampler()
+	spec := workload.Spec{ID: uuid.New(), Resources: workload.Resources{MemoryMB: (1 << 44) + 1}}
+	entry := &WorkloadEntry{
+		Handle: &mockHandle{exited: make(chan proc.ExitStatus, 1), pid: os.Getpid()},
+		Spec:   spec,
+	}
+	sampleWorkloadEntry(logs.NewTest(t), sampler, entry)
+	got, ok := sampler.Workloads()[spec.ID]
+	if !ok {
+		t.Fatal("no sample recorded for the workload")
+	}
+	if got.MemPercent != 0 {
+		t.Fatalf("MemPercent = %d, want 0 under the saturated limit", got.MemPercent)
 	}
 }

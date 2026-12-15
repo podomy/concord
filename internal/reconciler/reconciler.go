@@ -380,6 +380,7 @@ func reapDisplaced(
 			continue
 		}
 		if entry.ExitStatus != nil {
+			removeStageDir(logger, entry.Spec)
 			delete(running, id)
 			peerService.SetWorkloadCount(countLiveEntries(running))
 		}
@@ -1024,6 +1025,52 @@ func appendMemLimit(env []string, memMB int64) []string {
 	return out
 }
 
+// checkBinaryEnvEntry enforces the submit env rules on one binary spec
+// env entry: a control-free key of shape and length, no loader override,
+// and a bounded control-free value. It mirrors workload.validateEnvEntry,
+// which stays unexported on the submit side; hand-written journal lines
+// bypass submit, so the reconciler rechecks here. Failures name the key.
+func checkBinaryEnvEntry(k, v string) error {
+	if hasControlBytes(k) {
+		return fmt.Errorf("env key carries control bytes: %q", k)
+	}
+	if len(k) == 0 || len(k) > 128 {
+		return fmt.Errorf("env key length out of range 1-128: %q", k)
+	}
+	if !isBinaryEnvKey(k) {
+		return fmt.Errorf("env key must match [A-Za-z_][A-Za-z0-9_]*: %q", k)
+	}
+	if strings.HasPrefix(k, "LD_") {
+		return fmt.Errorf("env key overrides the loader, rejected: %q", k)
+	}
+	if hasControlBytes(v) {
+		return fmt.Errorf("env value for %q carries control bytes", k)
+	}
+	if len(v) > 4096 {
+		return fmt.Errorf("env value for %q exceeds 4096 bytes: %d", k, len(v))
+	}
+	return nil
+}
+
+// isBinaryEnvKey mirrors workload.isEnvKey: ASCII letters, digits (not
+// first), and underscores only. Mirrored here because workload keeps
+// validation submit-side while the binary start path must recheck
+// hand-written specs at launch.
+func isBinaryEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := range len(k) {
+		c := k[i]
+		letter := c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if letter || i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // hasControlBytes reports NUL and C0 control bytes plus DEL in s. A
 // NUL would truncate the entry at exec; other controls smuggle terminal
 // or log escapes through the boundary. It mirrors the image path rule
@@ -1053,14 +1100,9 @@ func buildStartConfig(spec workload.Spec, binPath string, sampler *node.Sampler)
 
 	env := make([]string, 0, len(spec.Env)+1)
 	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
-		if hasControlBytes(k) {
-			return proc.StartConfig{}, fmt.Errorf("env key carries control bytes: %q", k)
-		}
-		if strings.HasPrefix(k, "LD_") {
-			return proc.StartConfig{}, fmt.Errorf("env key overrides the loader, rejected: %q", k)
-		}
-		if hasControlBytes(spec.Env[k]) {
-			return proc.StartConfig{}, fmt.Errorf("env value for %q carries control bytes", k)
+		err := checkBinaryEnvEntry(k, spec.Env[k])
+		if err != nil {
+			return proc.StartConfig{}, err
 		}
 		env = append(env, k+"="+spec.Env[k])
 	}
