@@ -488,10 +488,8 @@ func AuthorizeJoin(doc *GovernanceDoc, domainID uint32, tag string, authenticate
 		return fmt.Errorf("security: join domain %d refuses unauthenticated peer: %w", domainID, ErrSignatureUnverified)
 	}
 
-	err := VerifyGovernanceSignature()
-	if err != nil {
-		return fmt.Errorf("security: join domain %d: %w", domainID, err)
-	}
-
-	return nil
+	// VerifyGovernanceSignature always fails at Phase 1 by design, so
+	// this returns unconditionally; Phase 4 restores the nil check when
+	// verified documents can pass.
+	return fmt.Errorf("security: join domain %d: %w", domainID, VerifyGovernanceSignature())
 }
