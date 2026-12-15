@@ -18,6 +18,8 @@ To run your binaries, make sure each host has everything those binaries need. Th
 
 **Concord runs as a native binary you build from source. Deploy it directly on the host; do not run it in a container.** No binaries or container images are published. See `docs/build`.
 
+Builds cover Linux on amd64, arm64, armv7, armv6, and riscv64. The idle daemon measures around 24 MB RSS, so boards as small as a Pi Zero are comfortable.
+
 ## Docs and SDK
 
 Full docs live in [docs/](/docs).

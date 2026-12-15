@@ -49,6 +49,10 @@ jobs:
             arm_version: "7"
             output: concord-linux-armv7
           - os: linux
+            arch: arm
+            arm_version: "6"
+            output: concord-linux-armv6
+          - os: linux
             arch: riscv64
             output: concord-linux-riscv64
     steps:
