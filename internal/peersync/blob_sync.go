@@ -155,7 +155,7 @@ const blobCursorDepartedTicks = 12
 // listing beyond the cap is truncated and the excess is skipped with a
 // debug log, so a malicious or corrupt peer cannot grow memory or fetch
 // work without bound. Blob bytes are never deleted here; chunk and raw
-// garbage collection stays operator owned, matching docs/files.
+// garbage collection stays operator owned, matching docs/files.md.
 const blobMaxTagsPerRepo = 1024
 
 // New creates a blob syncer. Cursors start memory only; call
@@ -438,7 +438,7 @@ func cleanDigests(digests []string) ([]string, error) {
 // reconciler asks again. PruneWanted drops tombstoned or gone specs
 // each tick when a live view is set. Blob bytes are never deleted
 // here; chunk and raw garbage collection stays operator owned,
-// matching docs/files.
+// matching docs/files.md.
 func (b *BlobSyncer) rememberWanted(digests []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

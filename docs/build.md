@@ -1,4 +1,4 @@
-Build
+# Build
 
 Concord is built from source with Go. No binaries are shipped.
 
@@ -13,4 +13,4 @@ For another target:
   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o concord ./cmd/concord
 
 Place the resulting binary on PATH, for example /usr/local/bin/concord,
-then continue with the systemd setup in docs/deployment.
+then continue with the systemd setup in docs/deployment.md.

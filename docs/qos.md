@@ -1,4 +1,4 @@
-QoS: Who Gets the Node
+# QoS: Who Gets the Node
 
 QoS ranks workloads for two decisions: who places first, and who gives
 way when nothing fits. Three classes, no more:

@@ -1,4 +1,4 @@
-Noise Transport
+# Noise Transport
 
 Node-to-node journal sync over Noise_IK_25519_ChaChaPoly_SHA256 on :8443.
 Every connection is mutually authenticated, encrypted, and checked against

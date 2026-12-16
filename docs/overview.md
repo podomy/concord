@@ -1,4 +1,4 @@
-Overview
+# Overview
 
 Concord is a coordination layer for distributed systems with unreliable, intermittent, or partitioned connections.
 
@@ -25,7 +25,7 @@ Three Primitives
 
 Next Steps
 
-* Architecture - /docs/architecture -> How Concord works under the hood.
-* CLI Reference - /docs/cli -> Command line commands and usage.
+* Architecture - /docs/architecture.md -> How Concord works under the hood.
+* CLI Reference - /docs/cli.md -> Command line commands and usage.
 * SDK - https://github.com/podomy/concord-sdk -> Programmatic workload management.
-* Deployment - /docs/deployment -> Running nodes and clustering.
+* Deployment - /docs/deployment.md -> Running nodes and clustering.

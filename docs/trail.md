@@ -1,4 +1,4 @@
-Position Trail
+# Position Trail
 
 The trail answers one question: where did this node go. Recent history
 is local memory, full history is a local file, neither is converged

@@ -419,7 +419,7 @@ func handleWorkloadRun(ctx context.Context, stdout io.Writer, rf *runFlags, imag
 	// digests only, and a failed push fails the run instead of
 	// submitting a workload that can never start. Blobs pushed before
 	// a submit that then fails stay in the store as orphans; blob
-	// cleanup is operator-owned, see docs/files.
+	// cleanup is operator-owned, see docs/files.md.
 	if len(rf.fileFlags) > 0 {
 		artifacts := fileart.NewClient("127.0.0.1:" + strconv.Itoa(registry.Port))
 		for _, flag := range rf.fileFlags {

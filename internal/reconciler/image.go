@@ -29,7 +29,7 @@ import (
 
 // imageTotalCapBytes caps the summed manifest config plus layer sizes
 // at validation. It aliases blob.MaxImageBytes, the 32GB budget in
-// docs/blob, so a malicious manifest cannot pass a total the store
+// docs/blob.md, so a malicious manifest cannot pass a total the store
 // could never hold.
 const imageTotalCapBytes = blob.MaxImageBytes
 
@@ -317,7 +317,7 @@ func finishImageStage(ctx context.Context, logger *logs.Logger, spec workload.Sp
 
 // refuseImageExecProbe fails closed on exec probes for image workloads.
 // Probes run on the host against workload ports and commands, and an
-// image payload has no host command to run. See docs/files.
+// image payload has no host command to run. See docs/files.md.
 func refuseImageExecProbe(spec workload.Spec) error {
 	if !proc.IsImageDigest(spec.Image) {
 		return nil

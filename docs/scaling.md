@@ -1,4 +1,4 @@
-Scaling: How Far One Segment Goes
+# Scaling: How Far One Segment Goes
 
 The question this answers: at what fleet size does a single memberlist
 segment break, and do we need multi-segment hierarchy?
@@ -120,7 +120,7 @@ first-class (per-partition leaders, reunion convergence). Geography
 segments for free what hierarchy would segment in protocol. Plan
 density like radio capacity: keep mutually reachable clusters in the
 tens, let distance do the rest. The full procedure, antenna catalog,
-link budgets, and worked cell sizings live in docs/radio.
+link budgets, and worked cell sizings live in docs/radio.md.
 
 If density still grows inside one connected segment, adapt cadence to
 observed N (the pull tick can scale the way push/pull already does),

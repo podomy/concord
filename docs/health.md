@@ -1,11 +1,11 @@
-Health Checks
+# Health Checks
 
 Every 500ms the fast beat asks each local workload one question: are
 you alive? The answer comes from exactly one of three probes, chosen
 per workload. Healthy answers write nothing anywhere; sickness edges
 write one journal event (signal action) or restart the process
 (restart action). Raw observations stay in memory; only the edge
-converges. The beat mechanics live in docs/metrics.
+converges. The beat mechanics live in docs/metrics.md.
 
 The three probes
 

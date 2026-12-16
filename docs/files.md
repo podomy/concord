@@ -1,4 +1,4 @@
-Files: Getting Data Into Workloads
+# Files: Getting Data Into Workloads
 
 A workload that needs a config file, a calibration table, or a model
 has one path: the bytes become an artifact in the local blob store,
@@ -106,14 +106,14 @@ pointers, never bytes.
 
 From raw HTTP: push per the artifact calls above, then submit
 the spec JSON with a files array (path, digest, mode). The
-endpoint shapes live in docs/ipc.
+endpoint shapes live in docs/ipc.md.
 
 Size, secrets, garbage: documented, not solved
 
 - Size. No cap. The journal is protected structurally (digests
   only), so store growth is disk planning. The distribution
   doctrine still applies to large models: stage at the depot, pre-warm
-  while charging, stagger rollouts (docs/deployment).
+  while charging, stagger rollouts (docs/deployment.md).
 - Secrets. Blobs replicate in plaintext to every node. The mesh
   is trusted, so fleet credentials ride fine as-is. Anything with a
   narrower audience than the fleet (customer data, per-tenant keys)
@@ -223,4 +223,4 @@ internal/cli/workload.go), store (internal/registry binds 0.0.0.0:registry.Port
 for peer sync; clients use 127.0.0.1:registry.Port loopback), chunk sync (internal/peersync, started in
 internal/runtime/runtime.go before the reconciler, wired via
 SetBlobEnsurer). Store shape, wire verbs, caps, and sync details live in
-docs/blob.
+docs/blob.md.

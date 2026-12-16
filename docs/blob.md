@@ -1,8 +1,8 @@
-Blob Store and Sync
+# Blob Store and Sync
 
 The blob store holds file bytes and image layers. Specs carry digests only,
-so the journal stays pointers-only at any size. See docs/files for use from
-CLI, SDK, and reconciler, and docs/architecture for registry placement in
+so the journal stays pointers-only at any size. See docs/files.md for use from
+CLI, SDK, and reconciler, and docs/architecture.md for registry placement in
 data flow.
 
 Store shape
@@ -67,7 +67,7 @@ Treat bulk bytes as freight, not signal. Stage large models at the depot
 anchor over wire before the mission, pre-warm nodes while charging so
 rollouts cost nothing, stagger version rollouts across groups sharing one
 cell, and measure a full-size push over the real link before changing
-protocol (see docs/deployment).
+protocol (see docs/deployment.md).
 
 Closed durables and bind
 
