@@ -1,4 +1,4 @@
-Deployment Guide
+# Deployment Guide
 
 Concord runs on Linux edge nodes, servers, and embedded controllers.
 
@@ -14,7 +14,7 @@ Prerequisites
 
 Installation
 
-Build from source; no binaries are shipped. See docs/build.
+Build from source; no binaries are shipped. See docs/build.md.
 
 ---
 
@@ -105,7 +105,7 @@ leaves the MQTT source off. DDS needs no broker: it scopes to
 localhost, plus anchor unicast when anchors exist, and shares the
 domain with hints, overridable per process with CONCORD_DOMAIN_ID
 (0 through 101, unset keeps the compiled default). See
-Discovery in docs/architecture for the doctrine.
+Discovery in docs/architecture.md for the doctrine.
 
 When a node starts:
 1. It initializes its Noise identity from ~/.config/concord/noise/ and ~/.config/concord/certs/.
@@ -127,7 +127,7 @@ operating mode (each keeps placing and executing, journals converge on
 reunion). Do not park hundreds of nodes in one broadcast domain and
 expect the protocol to absorb it; that capacity planning belongs to
 the site, same as WiFi AP placement. One flat segment holds to about
-200 nodes; the numbers and the reasoning live in docs/scaling.
+200 nodes; the numbers and the reasoning live in docs/scaling.md.
 
 Model and image distribution
 
@@ -175,7 +175,7 @@ The daemon persists the fix here for the next boot, gossips it to the
 fleet, and records it to trail and track log in one operation. Anchor
 lists still reload from this file every discovery round. How moves
 become trail points, and how the ring differs from the track file,
-lives in docs/trail.
+lives in docs/trail.md.
 
 Provision addresses in the config file, where surveyed positions
 belong; mark the node itself an anchor from the command line:

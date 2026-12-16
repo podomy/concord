@@ -1,4 +1,4 @@
-Radio Planning for Concord Fleets
+# Radio Planning for Concord Fleets
 
 Concord assumes the network fails routinely and converges anyway. This
 document is about making it fail rarely: how far stock radios reach,
@@ -7,8 +7,8 @@ raw node count, stays inside the protocol's comfort zone. Link numbers
 are 2.4 GHz; shift by about -7 dB for 5 GHz planning, and read band
 selection below before spending anything.
 
-Companion documents: docs/scaling (protocol ceilings),
-docs/deployment (Plan density), docs/architecture (anchors).
+Companion documents: docs/scaling.md (protocol ceilings),
+docs/deployment.md (Plan density), docs/architecture.md (anchors).
 
 Band selection first, because it shapes everything below. No single
 band wins outdoors; range and capacity pull opposite ways:
@@ -180,7 +180,7 @@ has to stop pretending WLAN does 50 km.
 * The 5s pull bursts are the heaviest periodic traffic: N-1 short
   sessions per node per tick. Size cells so a tick's burst fits the
   airtime with margin; the handshake budget table is in
-  docs/scaling.
+  docs/scaling.md.
 * mDNS browses every 5s on every node for first-contact discovery.
   That steady-state multicast is part of the airtime budget; the 5s
   pull bursts above stay the heaviest periodic traffic. Dataplane

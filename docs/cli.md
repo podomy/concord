@@ -1,4 +1,4 @@
-CLI Reference
+# CLI Reference
 
 Concord uses a noun-first command structure: concord noun action [flags].
 
@@ -26,7 +26,7 @@ Serve as a Rendezvous Anchor
 The flag persists anchor into the node config and the node gossips
 the role from its next start. Anchor addresses for off-LAN joins live
 in the config file only, never on the command line. Provisioning is
-detailed under Rendezvous Anchors in docs/deployment.
+detailed under Rendezvous Anchors in docs/deployment.md.
 
 Provision the MQTT Broker
   # Persist the broker URL for dataplane discovery, then start
@@ -34,7 +34,7 @@ Provision the MQTT Broker
 
 The flag persists mqtt_broker into the node config; empty (the
 default) leaves the MQTT discovery source and MQTT hints off. See
-Multi-Node Cluster Discovery in docs/deployment.
+Multi-Node Cluster Discovery in docs/deployment.md.
 
 ---
 
@@ -61,7 +61,7 @@ Files push to the registry before submit: the spec carries digests
 only, and a failed push fails the run instead of submitting a workload
 that can never start. Blobs pushed before a submit that then fails
 stay in the store as orphans; blob garbage collection is
-operator-owned, see docs/files. Local paths containing a colon are
+operator-owned, see docs/files.md. Local paths containing a colon are
 unsupported: the flag splits on the first colon, and a trailing
 colon segment must parse as an octal mode up to 0777.
 
@@ -133,7 +133,7 @@ beats (first sample reports 0), memory as used over total, disk as used
 blocks over total on the concord data disk. A percent says how full the
 resource is, never how much room it has; the scheduler reads fullness
 from the trio and headroom from the node's totals together. Full
-definitions live in docs/metrics.
+definitions live in docs/metrics.md.
 
 ---
 
@@ -166,7 +166,7 @@ Output:
 PRESSURE is the highest of the node's gossiped CPU, memory, and disk
 utilization: the number the scheduler places by. Each percent is 0-100
 utilization of that resource, how full it is rather than how much room
-remains. Full definitions live in docs/metrics.
+remains. Full definitions live in docs/metrics.md.
 
 Workload Logs
   # Last 1000 lines at most; rings are memory-only and start empty at
@@ -188,7 +188,7 @@ Rotate the Noise Key
 
 Deletes the static key and bumps the generation counter. Local file ops
 only, no daemon involved: restart the daemon to apply. The full
-procedure and the pin rules live in docs/noise.
+procedure and the pin rules live in docs/noise.md.
 
 Node Trail
   concord node trail
@@ -196,7 +196,7 @@ Node Trail
 Prints this node's recorded positions oldest-first, one timestamped
 coordinate per line. Positions record on 10m moves. The ring holds the
 roam since boot (720 points); full history lives in track.jsonl.
-Full behavior lives in docs/trail:
+Full behavior lives in docs/trail.md:
 
   2026-10-09T10:00:00Z 47.600000 8.900000
   2026-10-09T10:05:00Z 47.610000 8.910000

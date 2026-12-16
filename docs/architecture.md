@@ -1,4 +1,4 @@
-Architecture & Data Flow
+# Architecture & Data Flow
 
 Concord is a decentralized coordination engine. State is driven by an append-only event log, projected into local views, reconciled against host processes, and synchronized across nodes over an encrypted mesh.
 
@@ -114,7 +114,7 @@ artifacts use concord-files on the wire and index sync state under
 concord-blobs; serving answers by digest no matter the repo. Clients
 use 127.0.0.1 loopback; the registry binds 0.0.0.0 so peers sync on
 the same port. Store shape, wire verbs, caps, and sync details live in
-docs/blob.
+docs/blob.md.
 
 ---
 
@@ -175,7 +175,7 @@ plane already reaches:
   anchor is enough functionally; two or three cover anchor downtime,
   since a dead anchor blocks new joins but never hurts the existing
   mesh. Provisioning is detailed under Rendezvous Anchors
-  in docs/deployment.
+  in docs/deployment.md.
 * Dataplane announcements where the bus already reaches. Nodes assert
   their memberlist endpoint on /concord/discovery and join what they
   hear, over DDS, over MQTT, or both at once. DDS needs no
@@ -263,7 +263,7 @@ super-nodes, no representatives, no cross-segment sync protocol.
 Keep one flat segment up to about 200 nodes. Past that, still do not
 add hierarchy on speculation: the revisit trigger is sustained fleets
 past ~200 with pull-tick saturation in metrics (see
-docs/scaling). The practical ceiling is low hundreds, so 200 keeps
+docs/scaling.md). The practical ceiling is low hundreds, so 200 keeps
 margin while the system keeps one topology, one merge path, and one
 failure model.
 
@@ -283,7 +283,7 @@ nothing.
 
 Scheduling
 
-In each connected segment, the alive node with the lowest UUID string is the leader. It assigns unassigned workloads highest class first to the alive peer with the lowest pressure that fits the workload's memory request, breaking ties by fewest active workloads. A request nothing fits waits unassigned for the next tick instead of landing where it cannot run, unless a higher class displaces a lower one (see docs/qos). When segments reunite, journals sync and state converges. Orphaned workloads are reassigned as described below. Pressure sampling and placement order are detailed in docs/metrics.
+In each connected segment, the alive node with the lowest UUID string is the leader. It assigns unassigned workloads highest class first to the alive peer with the lowest pressure that fits the workload's memory request, breaking ties by fewest active workloads. A request nothing fits waits unassigned for the next tick instead of landing where it cannot run, unless a higher class displaces a lower one (see docs/qos.md). When segments reunite, journals sync and state converges. Orphaned workloads are reassigned as described below. Pressure sampling and placement order are detailed in docs/metrics.md.
 
 The scheduler reads pressure only from gossip, never from the local
 sampler, and that indirection is intentional. The leader sees exactly

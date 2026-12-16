@@ -56,18 +56,18 @@ v1.1.1 (2026-10-16)
 Containers now start end to end. A nodev bundle directory used to
 kill every container in init, and fixing that promoted three latent
 start bugs in init order; all four are fixed and recorded. The full
-story lives in docs/nodev.
+story lives in docs/nodev.md.
 
 Container start
 
 - Diagnose the /dev/null denial: bundles on a nodev mount fail
   every device open with a line identical to a rule bug. New
-  docs/nodev with the four-gate model, the errno discriminator,
+  docs/nodev.md with the four-gate model, the errno discriminator,
   the elimination runbook, and placement rules.
 - Commandless submits run the image default: empty spec command falls
   back to image entrypoint plus cmd instead of panicking init on an
   empty argv. Both empty is a logged build error. Contract in
-  docs/cli.
+  docs/cli.md.
 - Failed starts retry: pull removes the stale rootfs instead of
   wedging on already exists, and a failed start destroys its created
   container so the next tick recreates.

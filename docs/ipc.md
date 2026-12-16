@@ -1,4 +1,4 @@
-IPC Reference
+# IPC Reference
 
 The daemon serves plain HTTP over a Unix domain socket. Anything that
 speaks HTTP can drive Concord directly: curl --unix-socket, Python,
@@ -117,7 +117,7 @@ follows the scheduler, not this call.
 Orphans: pushing file blobs before submit and then failing submit
 leaves the pushed blobs in the store with no referencing spec. Blob
 garbage collection is operator-owned, same as track rotation and
-journal archival; see docs/files.
+journal archival; see docs/files.md.
 
 Errors are {"error":"message"} with a non-2xx status. SDK mapping:
 400 and 422 validation failures arrive as sdk.ErrValidation with the
@@ -202,7 +202,7 @@ missing:
   {"trail": [{"at": "2026-10-09T10:00:00Z", "lat": 47.6, "lon": 8.9}]}
 
 Empty trail is {"trail": []}, not an error. Full mission history is
-the local track.jsonl, not this endpoint; see docs/trail.
+the local track.jsonl, not this endpoint; see docs/trail.md.
 
 PUT /v1/nodes/self/position: apply a position fix
 
@@ -214,10 +214,10 @@ trail and track log in one operation:
 
 200 echoes the fix. 400 on bad JSON or out-of-planet coordinates
 (previous fix kept, nothing applied); 503 without sampler or peer
-service. Exact 0,0 is allowed and means unknown. See docs/trail.
+service. Exact 0,0 is allowed and means unknown. See docs/trail.md.
 
 GET /metrics: Prometheus exposition
 
 Point readings from memory for scrapers: node trio, position gauges,
 per-workload series. Content-Type: text/plain; version=0.0.4.
-503 when the sampler is missing. Details in docs/metrics.
+503 when the sampler is missing. Details in docs/metrics.md.

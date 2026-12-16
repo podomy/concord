@@ -1,4 +1,4 @@
-Journal Sync, Cursors, and the Serving Index
+# Journal Sync, Cursors, and the Serving Index
 
 Every node holds the full journal, but no node is told when a peer appends.
 So each node polls every alive peer every 5 seconds and pulls whatever

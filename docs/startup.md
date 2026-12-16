@@ -1,4 +1,4 @@
-Startup Order
+# Startup Order
 
 Some workloads only make sense after others are up: a planner that
 consumes perception should not start until perception runs.
@@ -36,7 +36,7 @@ No cascades. If a dependency dies later, dependents keep running.
 The gate orders starts; it does not supervise lifetimes. A sick
 dependency reports through health edges, and placement may move things,
 but nothing is stopped on another's behalf except by preemption (see
-docs/qos).
+docs/qos.md).
 
 Where it lives
 

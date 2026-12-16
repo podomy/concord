@@ -1,4 +1,4 @@
-Metrics and Pressure
+# Metrics and Pressure
 
 Counts lie about load: two heavy workloads look lighter than five idle
 ones. So the scheduler places by pressure, sampled on the fast beat,
@@ -121,7 +121,7 @@ the same exposition so scrapers keep trails: where a node went is a
 track file first, a scraper query over concord_node_latitude and
 concord_node_longitude second (lossy between scrapes), never a journal
 replay. Full trail behavior, including the ring/file split and the
-gossip/trail split, lives in docs/trail.
+gossip/trail split, lives in docs/trail.md.
 
 What stays out
 

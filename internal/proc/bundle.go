@@ -36,7 +36,7 @@ type BundleLayer struct {
 var ErrBundleInvalid = errors.New("bundle invalid")
 
 // maxRootfsBytes caps total extracted file bytes across all layers.
-// It aliases blob.MaxImageBytes, the 32GB budget in docs/blob, so a
+// It aliases blob.MaxImageBytes, the 32GB budget in docs/blob.md, so a
 // malicious layer cannot fill the disk beyond the blob budget.
 const maxRootfsBytes int64 = blob.MaxImageBytes
 

@@ -20,7 +20,7 @@ import (
 // ChunkSize is the fixed split size for blob chunks.
 const ChunkSize = 256 * 1024
 
-// MaxImageBytes caps summed image manifest bytes at 32GB. See docs/blob
+// MaxImageBytes caps summed image manifest bytes at 32GB. See docs/blob.md
 // Caps: the same budget bounds the registry wire fetch, the bundle
 // rootfs extract, and manifest total validation. Typed int64 (not
 // untyped) so 32-bit targets compile: the value overflows int on
