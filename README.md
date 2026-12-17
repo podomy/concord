@@ -4,9 +4,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-BUSL--1.1-blue" alt="License: BUSL-1.1"></a>
 </p>
 
-Fleets that lose their network keep running.
+Kubernetes and Nomad, but much lighter, resilient, and without a separate control plane.
 
-Concord is the AP coordination runtime for robots that operate where links die. Each node runs from its own journal with zero peers reachable; when segments reunite, state merges by rule instead of by master.
+Concord is a distributed workload orchestrator. Every host runs the same native daemon: no dedicated control-plane servers, no API server or scheduler cluster, and no quorum store to provision and keep reachable. A transient leader inside each connected segment coordinates placement, but no host has a special server role. The workload is the only object kind, so there is no registry of specialized kinds to learn and operate.
+
+Each node runs from its own append-only journal. If the network splits, each side keeps submitting, scheduling, and running work from local state, even with zero peers reachable. When segments reunite, journals sync and merge by deterministic rules instead of by a master, stopped workloads stay stopped, and orphaned workloads are reassigned. Concord trades strongest consistency for continued operation under partition: it stays available where a quorum-based control plane cannot place new work.
+
+Use it where a control plane is overhead, unreachable, or the wrong failure to depend on: small Linux clusters and edge hosts, intermittently connected or air-gapped sites, remote industrial installations, and fleets of robots and vehicles. Those are examples, not the definition: any fleet that must keep working through kills, partitions, and reunions, on hardware too small for a control plane, is in scope.
 
 Proven by a 33-scenario kill, partition, and reunion suite, green end to end.
 
