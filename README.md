@@ -6,9 +6,9 @@
 
 <p align="center"><strong>Kubernetes and Nomad, but much lighter, resilient, and without a separate control plane.</strong></p>
 
-Concord is a **distributed workload orchestrator** built around one idea: **no control plane**.
-
 ## How it differs
+
+Concord is a **distributed workload orchestrator** built around one idea: **no control plane**.
 
 - **No control plane to run.** Every host runs the same native daemon. There are no dedicated control-plane servers, no API server or scheduler cluster, and no quorum store to provision and keep reachable. A transient leader inside each connected segment coordinates placement, but no host has a special server role.
 - **Keeps working when split.** Each node runs from its own append-only journal. If the network splits, each side keeps submitting, scheduling, and running work from local state, even with zero peers reachable.
