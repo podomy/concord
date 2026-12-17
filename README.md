@@ -4,15 +4,30 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-BUSL--1.1-blue" alt="License: BUSL-1.1"></a>
 </p>
 
-Kubernetes and Nomad, but much lighter, resilient, and without a separate control plane.
+<p align="center"><strong>Kubernetes and Nomad, but much lighter, resilient, and without a separate control plane.</strong></p>
 
-Concord is a distributed workload orchestrator. Every host runs the same native daemon: no dedicated control-plane servers, no API server or scheduler cluster, and no quorum store to provision and keep reachable. A transient leader inside each connected segment coordinates placement, but no host has a special server role. The workload is the only object kind, so there is no registry of specialized kinds to learn and operate.
+Concord is a **distributed workload orchestrator** built around one idea: **no control plane**.
 
-Each node runs from its own append-only journal. If the network splits, each side keeps submitting, scheduling, and running work from local state, even with zero peers reachable. When segments reunite, journals sync and merge by deterministic rules instead of by a master, stopped workloads stay stopped, and orphaned workloads are reassigned. Concord trades strongest consistency for continued operation under partition: it stays available where a quorum-based control plane cannot place new work.
+## How it differs
 
-Use it where a control plane is overhead, unreachable, or the wrong failure to depend on: small Linux clusters and edge hosts, intermittently connected or air-gapped sites, remote industrial installations, and fleets of robots and vehicles. Those are examples, not the definition: any fleet that must keep working through kills, partitions, and reunions, on hardware too small for a control plane, is in scope.
+- **No control plane to run.** Every host runs the same native daemon. There are no dedicated control-plane servers, no API server or scheduler cluster, and no quorum store to provision and keep reachable. A transient leader inside each connected segment coordinates placement, but no host has a special server role.
+- **Keeps working when split.** Each node runs from its own append-only journal. If the network splits, each side keeps submitting, scheduling, and running work from local state, even with zero peers reachable.
+- **Merges on reunion.** When segments reconnect, journals sync and merge by deterministic rules instead of by a master. Stopped workloads stay stopped, and orphaned workloads are reassigned.
+- **One daemon, one workload object.** There is no registry of specialized object kinds to learn and operate, only the workload.
 
-Proven by a 33-scenario kill, partition, and reunion suite, green end to end.
+That is a deliberate trade: **availability under partition over strongest consistency**. A quorum-based control plane cannot place new work without its quorum. Concord stays available on each side of a split, and converges when the split heals.
+
+## When to use it
+
+Use Concord where a control plane is overhead, unreachable, or the wrong failure to depend on:
+
+- **Small clusters and edge hosts** that cannot carry a control plane at all.
+- **Disconnected and air-gapped sites**: remote industrial installations, sites with intermittent links, and anywhere the network cannot be assumed.
+- **Robot and vehicle fleets** whose links come and go as they move.
+
+Those are examples, not the definition. Any fleet that must keep working through kills, partitions, and reunions, on hardware too small for a control plane, is in scope.
+
+**Proven by a 33-scenario kill, partition, and reunion suite, green end to end.**
 
 ## How it runs
 
@@ -22,7 +37,7 @@ To run your binaries, make sure each host has everything those binaries need. Th
 
 **Concord runs as a native binary you build from source. Deploy it directly on the host; do not run it in a container.** No binaries or container images are published. See `docs/build.md`.
 
-Concord is compile-tested on Linux for amd64, arm64, armv7, armv6, and riscv64. The idle daemon measures around 24 MB RSS, so boards as small as a Pi Zero are comfortable.
+Concord is compile-tested on Linux for amd64, arm64, armv7, armv6, and riscv64. The idle daemon measures **around 24 MB RSS**, so boards as small as a **Pi Zero** are comfortable.
 
 ## Docs and SDK
 
