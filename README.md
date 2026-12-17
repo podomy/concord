@@ -57,6 +57,6 @@ Concord takes no pull requests or GitHub Issues. Propose first, patch second, bo
 
 ## License
 
-Commercial licenses are available. See [podomy.com/licensing](https://podomy.com/licensing/) for pricing, or contact [contact@podomy.com](mailto:contact@podomy.com).
+Commercial licenses are available. See [podomy.com/projects](https://podomy.com/projects/) for pricing, or contact [contact@podomy.com](mailto:contact@podomy.com).
 
-Business Source License 1.1, with Change License GNU Affero General Public License v3.0 or later. See [LICENSE](/LICENSE). Prior releases remain AGPLv3-or-later, see [LICENSE.AGPL](/LICENSE.AGPL). Production use requires a commercial license. See [podomy.com/licensing](https://podomy.com/licensing/) or contact [contact@podomy.com](mailto:contact@podomy.com).
+Business Source License 1.1, with Change License GNU Affero General Public License v3.0 or later. See [LICENSE](/LICENSE). Prior releases remain AGPLv3-or-later, see [LICENSE.AGPL](/LICENSE.AGPL). Production use requires a commercial license. See [podomy.com/projects](https://podomy.com/projects/) or contact [contact@podomy.com](mailto:contact@podomy.com).
