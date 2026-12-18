@@ -171,17 +171,18 @@ absolute, else the root.
 Isolation: payloads run in the internal sandbox's Strong-equivalent
 row (user, mount, PID, IPC, and UTS namespaces, pivoted read-only
 root, capabilities dropped, seccomp). There is only this row, so
-dynamic ROS binaries and static ones alike need a host that can
-provide it; a host that cannot fails the start loudly and the
-reconciler retries next tick, with no silent fallback to a weaker
-isolation. The network stays shared with the host: ROS DDS discovery
-must keep working, and denying it would break the mesh the fleet
-runs on. The row needs userns mounts on the kernel; a kernel with
-them disabled cannot run image workloads by design.
+dynamic and static binaries alike need a host that can provide it;
+a host that cannot fails the start loudly and the reconciler retries
+next tick, with no silent fallback to a weaker isolation. The
+network stays shared with the host: discovery workloads (multicast,
+DDS) must keep working, and denying it would break the mesh the
+fleet runs on. The row needs userns mounts on the kernel; a kernel
+with them disabled cannot run image workloads by design.
 
 Network posture: SandboxLauncher.Network true shares the host network
-with the sandbox. True preserves current ROS behavior: DDS discovery
-keeps working and the loopback registry stays reachable for pulls.
+with the sandbox. True preserves current behavior: discovery
+(multicast, DDS) keeps working and the loopback registry stays
+reachable for pulls.
 The tradeoff is posture, not function: a compromised image workload
 sees host interfaces and traffic like any other host process, so treat
 image payloads with the same trust as the binaries they replace.
