@@ -177,8 +177,7 @@ func probeDimension(ctx context.Context, withNet bool) ([]string, error) {
 	if err == nil {
 		return nil, nil
 	}
-	var hostErr *HostError
-	if errors.As(err, &hostErr) {
+	if hostErr, ok := errors.AsType[*HostError](err); ok {
 		return hostErr.Lacking, nil
 	}
 	return nil, err
@@ -228,8 +227,7 @@ func probeCloneOnce(ctx context.Context, withNet bool) (error, bool) {
 	if err == nil {
 		return nil, true
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return fmt.Errorf("sandbox: probe child exited with %d (init contract breach): %w", exitErr.ExitCode(), err), false
 	}
 	name := "namespaces"
@@ -670,8 +668,7 @@ func (s *impl) reap(cmd *exec.Cmd) (ExitStatus, error) {
 	if err == nil {
 		return ExitStatus{Code: 0}, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		ws, ok := exitErr.Sys().(syscall.WaitStatus)
 		if ok && ws.Signaled() {
 			return ExitStatus{Code: 128 + int(ws.Signal()), Signaled: true, Signal: ws.Signal()}, nil

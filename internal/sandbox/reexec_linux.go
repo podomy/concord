@@ -96,8 +96,7 @@ func runInit() {
 	err = composeInit(cfg)
 	if err != nil {
 		class := statusFailedText
-		var refusal *composeRefusalError
-		if errors.As(err, &refusal) {
+		if refusal, ok := errors.AsType[*composeRefusalError](err); ok && refusal != nil {
 			class = statusRefusedText
 		}
 		reportInitFailure(statusFD, statusOK, class, err)
