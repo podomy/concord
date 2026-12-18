@@ -21,9 +21,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/greatliontech/sandbox"
 
 	"github.com/podomy/concord/internal/proc"
+	"github.com/podomy/concord/internal/sandbox"
 )
 
 // TestIsImageDigest accepts strict sha256 digests and rejects labels.
@@ -124,13 +124,6 @@ func TestResolveImageWorkDir(t *testing.T) {
 	}
 }
 
-// TestSandboxMinTierIsStrong pins the tier contract.
-func TestSandboxMinTierIsStrong(t *testing.T) {
-	if proc.SandboxMinTier != sandbox.Strong {
-		t.Errorf("SandboxMinTier = %s, want %s", proc.SandboxMinTier, sandbox.Strong)
-	}
-}
-
 // fakeSandbox is a scripted sandbox.Sandbox for launcher tests.
 type fakeSandbox struct {
 	startErr  error
@@ -162,10 +155,6 @@ func (f *fakeSandbox) Stats() (sandbox.Stats, error) {
 	return sandbox.Stats{}, nil
 }
 
-func (f *fakeSandbox) Tier() sandbox.Isolation {
-	return sandbox.Strong
-}
-
 // checkSandboxSpecShape asserts the adapter translation.
 func checkSandboxSpecShape(t *testing.T, captured sandbox.Spec) {
 	t.Helper()
@@ -187,11 +176,11 @@ func checkSandboxSpecShape(t *testing.T, captured sandbox.Spec) {
 	if !captured.Network {
 		t.Error("Network = false, want shared host network")
 	}
-	if captured.MinTier != sandbox.Strong {
-		t.Errorf("MinTier = %s, want strong", captured.MinTier)
+	if captured.MemoryBytes != 256<<20 {
+		t.Errorf("MemoryBytes = %d, want %d", captured.MemoryBytes, 256<<20)
 	}
-	if captured.Limits.MemoryBytes != 256<<20 {
-		t.Errorf("MemoryBytes = %d, want %d", captured.Limits.MemoryBytes, 256<<20)
+	if captured.PidsMax != 0 {
+		t.Errorf("PidsMax = %d, want 0", captured.PidsMax)
 	}
 }
 
@@ -324,12 +313,9 @@ func requireStrongSandboxHost(t *testing.T, ctx context.Context) {
 	if runtime.GOOS != "linux" {
 		t.Skip("sandbox Strong row is linux-only")
 	}
-	reached, _, err := sandbox.Reach(ctx, sandbox.Spec{Exec: "/bin/true", Network: true})
+	err := sandbox.Probe(ctx, true)
 	if err != nil {
 		t.Skipf("sandbox probe failed, skipping live run: %v", err)
-	}
-	if reached < sandbox.Strong {
-		t.Skipf("host reaches the %s row, Strong required for live run", reached)
 	}
 }
 
@@ -368,8 +354,8 @@ func TestSandboxLiveTinyRootfs(t *testing.T) {
 	var out bytes.Buffer
 	handle, err := launcher.Start(ctx, proc.StartConfig{ID: uuid.New(), BinPath: "/hello", Dir: "/", Stdout: &out})
 	if err != nil {
-		if tierErr, ok := errors.AsType[*sandbox.TierError](err); ok {
-			t.Skipf("host refused Strong at start, skipping live run: %v", tierErr)
+		if hostErr, ok := errors.AsType[*sandbox.HostError](err); ok {
+			t.Skipf("host refused isolation at start, skipping live run: %v", hostErr)
 		}
 		t.Fatalf("sandbox start: %v", err)
 	}
@@ -414,8 +400,8 @@ func TestSandboxLauncherMemorySaturates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if captured.Limits.MemoryBytes != tc.want {
-				t.Errorf("MemoryBytes = %d, want %d", captured.Limits.MemoryBytes, tc.want)
+			if captured.MemoryBytes != tc.want {
+				t.Errorf("MemoryBytes = %d, want %d", captured.MemoryBytes, tc.want)
 			}
 			waitSandboxStatus(t, handle)
 		})

@@ -39,9 +39,9 @@ Those are examples, not the definition. Any fleet that must keep working through
 
 **It runs as a native binary you build from source. Deploy it directly on the host; do not run it in a container.** No binaries or container images are published. See `docs/build.md`.
 
-Workloads run as host processes from staged binaries, with no container runtime. Specs whose Image is a manifest digest run instead as sandboxed OCI images at MinTier Strong with host networking; see `docs/files.md`. Specs carry content digests only; file bytes and image layers sync peer to peer as chunks through the blob store, and pulls stream to disk with flat memory. See `docs/overview.md`, `docs/devices.md`, `docs/blob.md`, and `docs/files.md`.
+Workloads run as host processes from staged binaries, with no container runtime. Specs whose Image is a manifest digest run instead as sandboxed OCI images in the Strong sandbox row with host networking; see `docs/files.md`. Specs carry content digests only; file bytes and image layers sync peer to peer as chunks through the blob store, and pulls stream to disk with flat memory. See `docs/overview.md`, `docs/devices.md`, `docs/blob.md`, and `docs/files.md`.
 
-To run your binaries, make sure each host has everything those binaries need. There is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
+To run your binaries, make sure each host has everything those binaries need. For those staged-binary workloads there is no image isolation: same UID as the daemon, host ports, no cgroup device rules.
 
 Compile-tested on Linux for amd64, arm64, armv7, armv6, and riscv64. The idle daemon measures **around 24 MB RSS**, so boards as small as a **Pi Zero** are comfortable.
 
