@@ -21,9 +21,10 @@ import (
 )
 
 // The internal sandbox implements one Strong-equivalent row only:
-// dynamic ROS binaries need namespaces, pivot_root and seccomp, so a
-// host that cannot provide them fails the start loudly and the
-// reconciler retries next tick. No silent fallback.
+// dynamic and script binaries alike need namespaces, pivot_root and
+// seccomp under a rootfs, so a host that cannot provide them fails
+// the start loudly and the reconciler retries next tick. No silent
+// fallback.
 
 // IsImageDigest reports whether image names an image workload: a
 // sha256: digest in strict lowercase hex form, matching the blob
@@ -241,10 +242,11 @@ type SandboxLauncher struct {
 	// in this iteration.
 	MaxProcs int
 	// Network shares the host network with the sandbox. True preserves
-	// current ROS behavior: DDS discovery keeps working and the
-	// loopback registry stays reachable for pulls. False isolates the
-	// network namespace instead; loopback pulls then fail. Set
-	// explicitly: the zero value is isolated.
+	// current behavior for discovery-based workloads: multicast and
+	// loopback discovery keep working and the loopback registry stays
+	// reachable for pulls. False isolates the network namespace
+	// instead; loopback pulls then fail. Set explicitly: the zero
+	// value is isolated.
 	Network bool
 	// NewSandbox builds the sandbox. Nil means sandbox.New; tests
 	// substitute a fake.
@@ -271,7 +273,7 @@ func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, er
 		Env:         cfg.Env,
 		WorkDir:     cfg.Dir,
 		Root:        l.Root,
-		Network:     l.Network, // shared with the host when true: ROS DDS and loopback pulls keep working
+		Network:     l.Network, // shared with the host when true: discovery traffic and loopback pulls keep working
 		MemoryBytes: MemBytes(l.MemoryMB),
 		PidsMax:     l.MaxProcs,
 		Stdout:      cfg.Stdout,

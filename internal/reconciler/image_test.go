@@ -9,17 +9,21 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/blob"
 	"github.com/podomy/concord/internal/logs"
+	"github.com/podomy/concord/internal/node"
 	"github.com/podomy/concord/internal/proc"
+	"github.com/podomy/concord/internal/sandbox"
 	"github.com/podomy/concord/internal/workload"
 )
 
@@ -367,6 +371,112 @@ func TestStartImageProcessUsesInjectedLauncher(t *testing.T) {
 	if fake.Cfgs[0].BinPath != "/entry" || fake.Cfgs[0].Dir != "/app" {
 		t.Errorf("launched %+v, want /entry in /app", fake.Cfgs[0])
 	}
+}
+
+// buildImageHello compiles a static hello payload that prints its
+// IMAGE_ENV value, for the real-image deploy test.
+func buildImageHello(t *testing.T, ctx context.Context) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "hello.go")
+	source := "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tfmt.Printf(\"hello-from-sandbox env=%s\\n\", os.Getenv(\"IMAGE_ENV\"))\n}\n"
+	err := os.WriteFile(src, []byte(source), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "hello")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, src) //nolint:gosec // test compiles a static fixture under t.TempDir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build hello payload: %v: %s", err, output)
+	}
+	content, err := os.ReadFile(out) //nolint:gosec // compiled fixture under t.TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	return content
+}
+
+// imageLayerTarBytes packs one file with exact content into a layer.
+func imageLayerTarBytes(t *testing.T, name string, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	hdr := &tar.Header{Name: name, Mode: 0o755, Size: int64(len(content)), Typeflag: tar.TypeReg}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// TestStartImageProcessDeploysRealImage runs the full image deploy
+// path with the real sandbox launcher: manifest and config fetch,
+// layer assembly into a rootfs, sandbox launch, payload output
+// through the sampler, and a clean exit event. It skips on hosts
+// that cannot provide the isolation.
+func TestStartImageProcessDeploysRealImage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	if runtime.GOOS != "linux" {
+		t.Skip("sandbox is linux-only")
+	}
+	err := sandbox.Probe(ctx, true)
+	if err != nil {
+		t.Skipf("host cannot provide sandbox isolation, skipping live image deploy: %v", err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	payload := buildImageHello(t, ctx)
+	layer := imageLayerTarBytes(t, "hello", payload)
+	configJSON := imageConfigJSON(t, "", []string{"IMAGE_ENV=present"}, []string{"/hello"}, nil, "/")
+	stubImageFetch(t, configJSON, layer)
+
+	spec := imageSpec()
+	spec.Resources.MemoryMB = 1024
+	sampler := node.NewSampler()
+	running := map[uuid.UUID]*WorkloadEntry{}
+	exitEvents := make(chan ExitEvent, 100)
+
+	startImageProcess(ctx, logs.NewTest(t), &mockJournal{}, uuid.Nil, spec, t.TempDir(), running, exitEvents, nil, nil, sampler)
+
+	entry, ok := running[spec.ID]
+	if !ok {
+		t.Fatal("no running entry after real image start")
+	}
+	if entry.PID() != 0 {
+		t.Errorf("sandboxed entry PID = %d, want 0", entry.PID())
+	}
+	select {
+	case ev := <-exitEvents:
+		if ev.WorkloadID != spec.ID {
+			t.Fatalf("exit event for %s, want %s", ev.WorkloadID, spec.ID)
+		}
+		if ev.ExitStatus.Err != nil || ev.ExitStatus.Code != 0 {
+			t.Fatalf("exit status = %+v, want clean 0", ev.ExitStatus)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("no exit event from deployed image payload")
+	}
+	assertPayloadOutput(t, sampler, spec.ID)
+}
+
+// assertPayloadOutput verifies the deployed payload's stdout reached
+// the sampler log rings.
+func assertPayloadOutput(t *testing.T, sampler *node.Sampler, id uuid.UUID) {
+	t.Helper()
+	for _, line := range sampler.LogLines(id) {
+		if strings.Contains(line.Text, "hello-from-sandbox env=present") {
+			return
+		}
+	}
+	t.Fatalf("payload output not in sampler lines: %+v", sampler.LogLines(id))
 }
 
 // TestStageImageRootfsRefusalsClassify verifies permanent refusals
