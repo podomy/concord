@@ -15,16 +15,15 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/greatliontech/sandbox"
 
 	"github.com/podomy/concord/internal/blob"
+	"github.com/podomy/concord/internal/sandbox"
 )
 
-// SandboxMinTier is the weakest isolation an image workload accepts.
-// Dynamic ROS binaries need the Strong row: the OS-under-Root row
-// refuses non-static entrypoints, so anything weaker fails the start
-// loudly and the reconciler retries next tick. No silent fallback.
-const SandboxMinTier = sandbox.Strong
+// The internal sandbox implements one Strong-equivalent row only:
+// dynamic ROS binaries need namespaces, pivot_root and seccomp, so a
+// host that cannot provide them fails the start loudly and the
+// reconciler retries next tick. No silent fallback.
 
 // IsImageDigest reports whether image names an image workload: a
 // sha256: digest in strict lowercase hex form, matching the blob
@@ -228,14 +227,19 @@ func MemBytes(mb int64) uint64 {
 }
 
 // SandboxLauncher runs each StartConfig sandboxed under Root with
-// MinTier Strong. Root bounds the sandboxed world for workloads
-// sharing one rootfs; a launcher may be reused across starts because
-// Start holds no mutable state.
+// the Strong-equivalent internal sandbox. Root bounds the sandboxed
+// world for workloads sharing one rootfs; a launcher may be reused
+// across starts because Start holds no mutable state.
 type SandboxLauncher struct {
 	// Root bounds the sandboxed world. Required, must exist.
 	Root string
 	// MemoryMB caps sandboxed memory. Zero means unlimited.
 	MemoryMB int64
+	// MaxProcs caps payload tasks on the cgroup path. Zero means
+	// unlimited; requesting it where only rlimits enforcement is
+	// available fails the start. Production wiring leaves it zero
+	// in this iteration.
+	MaxProcs int
 	// Network shares the host network with the sandbox. True preserves
 	// current ROS behavior: DDS discovery keeps working and the
 	// loopback registry stays reachable for pulls. False isolates the
@@ -248,7 +252,8 @@ type SandboxLauncher struct {
 }
 
 // Start runs one process sandboxed under Root and reports its handle.
-// A weaker host fails here with the tier refusal, never silently.
+// A host that cannot provide the isolation fails here loudly, never
+// silently.
 func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 	if l.Root == "" {
 		return nil, fmt.Errorf("sandbox start %s: empty root", cfg.ID)
@@ -261,18 +266,16 @@ func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, er
 		newFn = sandbox.New
 	}
 	spec := sandbox.Spec{
-		Exec:    cfg.BinPath,
-		Args:    cfg.Args,
-		Env:     cfg.Env,
-		WorkDir: cfg.Dir,
-		Root:    l.Root,
-		Network: l.Network,      // shared with the host when true: ROS DDS and loopback pulls keep working
-		MinTier: SandboxMinTier, // Strong: dynamic binaries need the Strong row
-		Stdout:  cfg.Stdout,
-		Stderr:  cfg.Stderr,
-	}
-	if l.MemoryMB > 0 {
-		spec.Limits.MemoryBytes = MemBytes(l.MemoryMB)
+		Exec:        cfg.BinPath,
+		Args:        cfg.Args,
+		Env:         cfg.Env,
+		WorkDir:     cfg.Dir,
+		Root:        l.Root,
+		Network:     l.Network, // shared with the host when true: ROS DDS and loopback pulls keep working
+		MemoryBytes: MemBytes(l.MemoryMB),
+		PidsMax:     l.MaxProcs,
+		Stdout:      cfg.Stdout,
+		Stderr:      cfg.Stderr,
 	}
 	sb, err := newFn(spec)
 	if err != nil {
