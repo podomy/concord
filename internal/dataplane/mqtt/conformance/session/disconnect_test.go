@@ -350,7 +350,7 @@ func scriptWrongDirection(bc *brokerConn) error {
 		}
 	}
 
-	if err := bc.writePacket(publishPacket(mqtt.Version5, "conf/rt/a", 0, 0, false, []byte("alive"))); err != nil {
+	if err := bc.writePacket(publishPacket("conf/rt/a", 0, 0, []byte("alive"))); err != nil {
 		return err
 	}
 

@@ -19,9 +19,10 @@ import (
 // checked (lengths, UTF-8 strings, varint bounds); malformed sections
 // and identifiers outside the PUBLISH set remain protocol errors.
 // The singleton rules of section 2.2.2 are strict on top of that:
-// every PUBLISH property except User Property may appear only once,
-// a Subscription Identifier of zero is forbidden, and a Payload
-// Format Indicator must be 0 or 1. Topic Alias is the exception
+// every PUBLISH property except User Property and Subscription
+// Identifier may appear only once, a Subscription Identifier of
+// zero is forbidden, and a Payload Format Indicator must be 0 or 1.
+// Topic Alias is the exception
 // pinned here: concord advertises no Topic Alias Maximum in CONNECT
 // (its property section is empty), so it holds no alias mapping and
 // an aliased publish drops.
@@ -167,6 +168,14 @@ func foreignProps() map[string][]byte {
 		"correlation data binary":           {propIDCorrelationData, 0x00, 0x03, 0xDE, 0xAD, 0x00},
 		"subscription identifier":           concatProps([]byte{propIDSubscriptionID}, varintBytes(42)),
 		"subscription identifier multibyte": concatProps([]byte{propIDSubscriptionID}, varintBytes(300)),
+		// Paho client_test5.py test_subscribe_identifiers: overlapping
+		// subscriptions make the server repeat the Subscription
+		// Identifier property (2 and 3); MQTT-5 section 2.2.2 allows
+		// it multiple times alongside User Property.
+		"subscription identifiers multiple": concatProps(
+			[]byte{propIDSubscriptionID}, varintBytes(2),
+			[]byte{propIDSubscriptionID}, varintBytes(3),
+		),
 	}
 }
 
@@ -189,16 +198,17 @@ func TestForeignPublishPropsTolerated(t *testing.T) {
 }
 
 // TestDuplicateSingletonPublishPropsDropped pins the section 2.2.2
-// singleton rule: every PUBLISH property except User Property may
-// appear only once per packet, so a second Content Type (or Payload
-// Format, Subscription Identifier, or Message Expiry) is a protocol
-// error and the publish drops.
+// singleton rule: every PUBLISH property except User Property and
+// Subscription Identifier may appear only once per packet, so a
+// second Content Type (or Payload Format or Message Expiry) is a
+// protocol error and the publish drops. Repeated Subscription
+// Identifiers stay legal: see the multiple-identifier case in
+// TestForeignPublishPropsTolerated.
 func TestDuplicateSingletonPublishPropsDropped(t *testing.T) {
 	t.Parallel()
 
 	contentType := concatProps([]byte{propIDContentType}, lpString("application/json"))
 	payloadFormat := []byte{propIDPayloadFormat, 0x01}
-	subscriptionID := concatProps([]byte{propIDSubscriptionID}, varintBytes(42))
 	messageExpiry := []byte{propIDMessageExpiry, 0x00, 0x00, 0x00, 0x3C}
 
 	cases := map[string][]byte{
@@ -207,8 +217,7 @@ func TestDuplicateSingletonPublishPropsDropped(t *testing.T) {
 			payloadFormat,
 			[]byte{propIDPayloadFormat, 0x00},
 		),
-		"duplicate subscription identifier": concatProps(subscriptionID, subscriptionID),
-		"duplicate message expiry":          concatProps(messageExpiry, messageExpiry),
+		"duplicate message expiry": concatProps(messageExpiry, messageExpiry),
 		"duplicate after user property": concatProps(
 			userProperty("frame", "map"),
 			contentType,

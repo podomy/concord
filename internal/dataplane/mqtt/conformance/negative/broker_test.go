@@ -343,7 +343,7 @@ func parseIDFilter(version mqtt.Version, frame []byte, wantType byte, op string)
 
 // parsePublish decodes qos, topic, packet id, and payload from one
 // client PUBLISH.
-func parsePublish(version mqtt.Version, frame []byte) (pubCap, error) {
+func parsePublish(frame []byte) (pubCap, error) {
 	var got pubCap
 
 	if len(frame) < 2 || frame[0]>>4 != typePublish {
@@ -374,14 +374,12 @@ func parsePublish(version mqtt.Version, frame []byte) (pubCap, error) {
 		body = body[2:]
 	}
 
-	if version == mqtt.Version5 {
-		rest2, serr := skipSection(body)
-		if serr != nil {
-			return got, serr
-		}
-
-		body = rest2
+	rest2, serr := skipSection(body)
+	if serr != nil {
+		return got, serr
 	}
+
+	body = rest2
 
 	got.payload = append([]byte(nil), body...)
 
@@ -538,8 +536,8 @@ func ackBytes(ptype, flags byte, id uint16) []byte {
 }
 
 // publishBytes renders one broker-to-client QoS 0 PUBLISH by hand.
-func publishBytes(version mqtt.Version, topic string, payload []byte) []byte {
-	body := lpString(topic)
+func publishBytes(version mqtt.Version, payload []byte) []byte {
+	body := lpString("conf/rt/x")
 
 	if version == mqtt.Version5 {
 		body = append(body, 0x00)

@@ -281,10 +281,10 @@ func appendUserProperty(body []byte, key, value string) ([]byte, error) {
 // PUBLISH are parsed and skipped so broker-added metadata never drops
 // the sample (see decodePropertyPair). Unknown identifiers, topic
 // alias, malformed values, duplicate singleton properties (every
-// PUBLISH property except the repeatable User Property, MQTT-5
-// section 2.2.2), a zero Subscription Identifier, and a Payload
-// Format Indicator outside 0 or 1 report an error. Duplicate
-// type-hash keys keep the first value.
+// PUBLISH property except the repeatable User Property and
+// Subscription Identifier, MQTT-5 section 2.2.2), a zero Subscription
+// Identifier, and a Payload Format Indicator outside 0 or 1 report
+// an error. Duplicate type-hash keys keep the first value.
 func decodeProperties(buf []byte) (Properties, int, error) {
 	length, used, err := decodeVarint(buf)
 	if err != nil {
@@ -327,12 +327,16 @@ func decodeProperties(buf []byte) (Properties, int, error) {
 
 // decodePropertyPair decodes one property into props.
 //
-// User properties decode into props and are the one repeatable
-// PUBLISH property. Every other PUBLISH property defined by MQTT v5
-// section 2.2.2 (payload format indicator, message expiry interval,
-// content type, response topic, correlation data, and subscription
-// identifier) is a singleton: a second occurrence in the same packet
-// is a protocol error, tracked in seenSingleton by the caller. The
+// User properties decode into props and are one of the two
+// repeatable PUBLISH properties: section 2.2.2 permits the User
+// Property and the Subscription Identifier to appear multiple times
+// in one packet (a publish matching overlapping subscriptions carries
+// every matching Subscription Identifier, section 3.3.2.3.8). Every
+// other PUBLISH property defined by section 2.2.2 (payload format
+// indicator, message expiry interval, content type, response topic,
+// and correlation data) is a singleton: a second occurrence in the
+// same packet is a protocol error, tracked in seenSingleton by the
+// caller. The
 // singleton values are still parsed and skipped (brokers and proxies
 // add them without concord acting on the values), with two value
 // rules enforced on decode: a Subscription Identifier of zero is
@@ -364,11 +368,13 @@ func decodePropertyPair(body []byte, props *Properties, seenSingleton map[uint32
 		return 0, fmt.Errorf("mqtt: unsupported property %d", id)
 	}
 
-	if seenSingleton[id] {
-		return 0, fmt.Errorf("mqtt: publish property %d duplicated", id)
-	}
+	if id != propSubscriptionID {
+		if seenSingleton[id] {
+			return 0, fmt.Errorf("mqtt: publish property %d duplicated", id)
+		}
 
-	seenSingleton[id] = true
+		seenSingleton[id] = true
+	}
 
 	err = checkPublishPropValue(id, rest)
 	if err != nil {
@@ -667,8 +673,9 @@ func skipPropValue(id uint32, buf []byte) (int, error) {
 //
 // Every identifier must be allowed on the packet (isAllowedProp),
 // and every singleton property may appear at most once per packet
-// (MQTT-5 section 2.2.2): User Property is the one repeatable
-// property and is exempt from the duplicate check.
+// (MQTT-5 section 2.2.2): User Property and Subscription Identifier
+// are the repeatable properties and are exempt from the duplicate
+// check.
 func checkPropsAllowed(packetType byte, props []byte) error {
 	rest := props
 	seenSingleton := make(map[uint32]bool)
@@ -688,7 +695,7 @@ func checkPropsAllowed(packetType byte, props []byte) error {
 			return fmt.Errorf("mqtt: property %d not allowed on %d", id, packetType)
 		}
 
-		if id != propUserProperty {
+		if id != propUserProperty && id != propSubscriptionID {
 			if seenSingleton[id] {
 				return fmt.Errorf("mqtt: property %d duplicated on %d", id, packetType)
 			}

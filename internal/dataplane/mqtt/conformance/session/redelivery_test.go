@@ -19,7 +19,7 @@ func scriptQoS1Duplicate(bc *brokerConn, acks chan<- uint16) error {
 	}
 
 	// Identical bytes twice: same topic, id, and payload.
-	wire := publishPacket(mqtt.Version5, "conf/rt/a", 42, 1, false, []byte("dup-data"))
+	wire := publishPacket("conf/rt/a", 42, 1, []byte("dup-data"))
 
 	for range 2 {
 		if err := bc.writePacket(wire); err != nil {
