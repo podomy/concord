@@ -169,6 +169,10 @@ func (r *Registry) wrapAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
+		if r.authToken == "" {
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "registry token required")
+			return
+		}
 		got := req.Header.Get(registryAuthHeader)
 		if subtle.ConstantTimeCompare([]byte(got), []byte(r.authToken)) != 1 {
 			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "registry token required")
@@ -197,7 +201,7 @@ type deadlineReader struct {
 
 // Read refreshes the read deadline, then reads one chunk.
 func (d *deadlineReader) Read(p []byte) (int, error) {
-	_ = d.rc.SetReadDeadline(timeNowPlus(transferProgressWindow)) //nolint:errcheck // best-effort deadline refresh on non-TCP conns
+	_ = d.rc.SetReadDeadline(time.Now().Add(transferProgressWindow)) //nolint:errcheck // best-effort deadline refresh on non-TCP conns
 	n, err := d.r.Read(p)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -217,18 +221,12 @@ type deadlineWriter struct {
 
 // Write refreshes the write deadline, then writes one chunk.
 func (d *deadlineWriter) Write(p []byte) (int, error) {
-	_ = d.rc.SetWriteDeadline(timeNowPlus(transferProgressWindow)) //nolint:errcheck // best-effort deadline refresh on non-TCP conns
+	_ = d.rc.SetWriteDeadline(time.Now().Add(transferProgressWindow)) //nolint:errcheck // best-effort deadline refresh on non-TCP conns
 	n, err := d.w.Write(p)
 	if err != nil {
 		return n, fmt.Errorf("registry write: %w", err)
 	}
 	return n, nil
-}
-
-// timeNowPlus returns now plus d, split out so deadline refreshers
-// stay one-liners.
-func timeNowPlus(d time.Duration) time.Time {
-	return time.Now().Add(d)
 }
 
 func (r *Registry) Store() *blob.Store {
@@ -950,7 +948,7 @@ func copyUploadBody(w http.ResponseWriter, req *http.Request, tmp *os.File, dige
 	sum := sha256.New()
 	pw := &progressWriter{dst: tmp, nextCheck: uploadProgressInterval, check: checkTempSpace}
 	body := &deadlineReader{r: req.Body, rc: http.NewResponseController(w)}
-	_ = body.rc.SetReadDeadline(timeNowPlus(transferProgressWindow)) //nolint:errcheck // best-effort on non-TCP conns (tests)
+	_ = body.rc.SetReadDeadline(time.Now().Add(transferProgressWindow)) //nolint:errcheck // best-effort on non-TCP conns (tests)
 	n, err := io.Copy(pw, io.TeeReader(io.LimitReader(body, maxBlobBytes+1), sum))
 	if err != nil {
 		_ = tmp.Close() //nolint:errcheck // close error folded into read error
@@ -1128,6 +1126,9 @@ func (r *Registry) serveBlob(w http.ResponseWriter, req *http.Request, repo, rem
 		case r.downloadSem <- struct{}{}:
 			defer func() { <-r.downloadSem }()
 		case <-req.Context().Done():
+			return
+		default:
+			writeError(w, http.StatusServiceUnavailable, "BLOB_BUSY", "too many concurrent downloads")
 			return
 		}
 	}
@@ -1382,7 +1383,9 @@ func (r *Registry) serveManifest(w http.ResponseWriter, req *http.Request, repo,
 
 // readManifestBody reads and checks size and emptiness of a PUT body.
 func readManifestBody(w http.ResponseWriter, req *http.Request) ([]byte, bool) {
-	raw, err := io.ReadAll(io.LimitReader(req.Body, maxManifestBytes+1))
+	body := &deadlineReader{r: req.Body, rc: http.NewResponseController(w)}
+	_ = body.rc.SetReadDeadline(time.Now().Add(transferProgressWindow)) //nolint:errcheck // best-effort on non-TCP conns (tests)
+	raw, err := io.ReadAll(io.LimitReader(body, maxManifestBytes+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "MANIFEST_INVALID", "read manifest body")
 		return nil, false

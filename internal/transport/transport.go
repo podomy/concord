@@ -221,7 +221,7 @@ func (l *noiseListener) Accept() (net.Conn, error) {
 		if l.sem != nil {
 			<-l.sem
 		}
-		return nil, fmt.Errorf("set handshake deadline: %w", err)
+		return nil, &handshakeError{err: fmt.Errorf("set handshake deadline: %w", err)}
 	}
 
 	conn := &deferredNoiseConn{

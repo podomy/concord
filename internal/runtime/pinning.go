@@ -96,6 +96,10 @@ func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64,
 		return p.pin(ctx, id, generation, pub, "peer key pinned")
 	}
 
+	if generation > journalview.MaxPinGeneration {
+		return fmt.Errorf("peer %s presents generation %d over maximum %d", id, generation, uint64(journalview.MaxPinGeneration))
+	}
+
 	if generation > pinned.Generation {
 		return p.pin(ctx, id, generation, pub, "peer key rotated")
 	}

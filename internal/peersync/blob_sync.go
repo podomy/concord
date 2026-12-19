@@ -92,11 +92,12 @@ type BlobSyncer struct {
 	client  *transport.BlobClient
 	mu      sync.Mutex
 	// verified caches roots proven complete by a full content
-	// verification in this process, keyed by digest. A cached root
-	// is re-trusted only while the store still reports it present;
-	// any failed recheck clears the entry, so disk corruption after
-	// the caching verification still heals instead of latching.
-	verified map[string]struct{}
+	// verification in this process, keyed by digest with the
+	// verification time. Entries expire after verifiedRootTTL, so
+	// same-size corruption after caching is re-verified within
+	// minutes instead of latching, and deletion heals immediately
+	// via the presence check.
+	verified map[string]time.Time
 	wanted   map[string]struct{}
 	cursors  *blobCursorStore
 	ticks    uint64
@@ -179,7 +180,7 @@ func New(store blobIface, members *peerdiscovery.MemberService, logger *logs.Log
 		wanted:   make(map[string]struct{}),
 		cursors:  newBlobCursorStore(nil),
 		absent:   make(map[uuid.UUID]int),
-		verified: make(map[string]struct{}),
+		verified: make(map[string]time.Time),
 	}
 }
 
@@ -328,6 +329,11 @@ func (b *BlobSyncer) Ensure(ctx context.Context, digests []string) error {
 	if len(failed) == 0 {
 		return nil
 	}
+	b.mu.Lock()
+	for digest := range failed {
+		delete(b.verified, digest)
+	}
+	b.mu.Unlock()
 	return fmt.Errorf("blob sync: %d of %d digests still missing: %s", len(failed), len(clean), missingSummary(failed))
 }
 
@@ -1510,24 +1516,41 @@ func (w *splitWriter) finish(ctx context.Context) ([]string, int64, error) {
 // process-cached verifications while the store still holds the blob.
 func (b *BlobSyncer) isComplete(ctx context.Context, digest string) (bool, error) {
 	b.mu.Lock()
-	_, cached := b.verified[digest]
+	verifiedAt, cached := b.verified[digest]
 	b.mu.Unlock()
-	if cached && (b.store.HasBlob(digest) || b.store.HasRaw(digest)) {
+	if cached && time.Since(verifiedAt) < verifiedRootTTL && b.hasVerifiedPresence(digest) {
 		return true, nil
 	}
 	complete, err := b.isCompleteUncached(ctx, digest)
 	b.mu.Lock()
 	if complete && err == nil {
 		if b.verified == nil {
-			b.verified = make(map[string]struct{})
+			b.verified = make(map[string]time.Time)
 		}
-		b.verified[digest] = struct{}{}
+		b.verified[digest] = time.Now()
 	} else {
 		delete(b.verified, digest)
 	}
 	b.mu.Unlock()
 	return complete, err
 }
+
+// hasVerifiedPresence reports whether the store still holds a
+// cached-verified root in any representation: chunked manifest,
+// raw blob, or a tag resolving to a stored manifest. Peer-fetched
+// chunked roots live only in the last form, so HasBlob on the root
+// alone would miss every cache hit for them.
+func (b *BlobSyncer) hasVerifiedPresence(digest string) bool {
+	if b.store.HasBlob(digest) || b.store.HasRaw(digest) {
+		return true
+	}
+	dm, ok := b.store.ResolveTag(blobSyncRepo, strings.TrimPrefix(digest, "sha256:"))
+	return ok && b.store.HasRaw(dm)
+}
+
+// verifiedRootTTL bounds how long a cached verification is trusted
+// before the next isComplete re-verifies content in full.
+const verifiedRootTTL = 5 * time.Minute
 
 // isComplete reports whether digest needs no fetch. HasBlob and HasRaw
 // are existence only, so each hit hash verifies before returning true:

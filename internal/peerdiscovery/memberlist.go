@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,6 +54,13 @@ type MemberService struct {
 	// registryToken is the HMAC of the gossip key for the registry
 	// listener, derived at Start and handed to the runtime wiring.
 	registryToken []byte
+	// membersMu guards the one-second Members snapshot cache.
+	// Members() re-sanitizes every member per call and tick loops
+	// call it several times per five seconds; the cache keeps that
+	// to one pass. Entries are invalidated on successful Join.
+	membersMu    sync.Mutex
+	membersCache []Node
+	membersAt    time.Time
 	// joinMu guards joinMisses only.
 	joinMu sync.Mutex
 	// joinMisses counts consecutive Join failures per candidate and gates
@@ -496,6 +504,7 @@ func (m *MemberService) Publish() error {
 		return fmt.Errorf("update node metadata: %w", err)
 	}
 	d.published = current
+	m.invalidateMembersCache()
 	return nil
 }
 
@@ -718,6 +727,7 @@ func (m *MemberService) Join(
 		return 0, joinErr(err, m.gossipFP)
 	}
 	m.joinRecord(attempted, nil)
+	m.invalidateMembersCache()
 
 	return n, nil
 }
@@ -799,7 +809,28 @@ func (m *MemberService) joinRecord(attempted []netip.AddrPort, err error) {
 // untrusted input, so every record is re-validated here; see
 // sanitizeNodeMeta. The local write path (SetPressure, SetPosition,
 // Publish) stays authoritative for what this node sends.
+// membersCacheTTL bounds Members snapshot reuse. One second sits
+// inside gossip (200ms) and pressure (500ms) staleness already
+// accepted by every consumer of this list.
+const membersCacheTTL = time.Second
+
+// invalidateMembersCache drops the cached Members snapshot.
+func (m *MemberService) invalidateMembersCache() {
+	m.membersMu.Lock()
+	m.membersAt = time.Time{}
+	m.membersMu.Unlock()
+}
+
 func (m *MemberService) Members() ([]Node, error) {
+	now := time.Now()
+	m.membersMu.Lock()
+	if m.membersCache != nil && now.Sub(m.membersAt) < membersCacheTTL {
+		cached := slices.Clone(m.membersCache)
+		m.membersMu.Unlock()
+		return cached, nil
+	}
+	m.membersMu.Unlock()
+
 	members := m.list.Members()
 
 	out := make([]Node, 0, len(members))
@@ -837,6 +868,11 @@ func (m *MemberService) Members() ([]Node, error) {
 			Metadata: sanitizeNodeMeta(meta),
 		})
 	}
+
+	m.membersMu.Lock()
+	m.membersCache = slices.Clone(out)
+	m.membersAt = time.Now()
+	m.membersMu.Unlock()
 
 	return out, nil
 }
