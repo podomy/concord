@@ -31,7 +31,9 @@ import (
 // Default announcement intervals for discovery loops.
 const (
 	// defaultSPDPInterval is the period between SPDP announcements.
-	defaultSPDPInterval = 50 * time.Millisecond
+	// One second leaves a 10x margin inside the 10s SPDP lease; the
+	// first announce still fires immediately at join.
+	defaultSPDPInterval = 1 * time.Second
 	// defaultSEDPInterval is the period between SEDP announcements.
 	defaultSEDPInterval = 50 * time.Millisecond
 )

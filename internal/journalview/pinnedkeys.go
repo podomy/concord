@@ -58,10 +58,10 @@ func NewPinnedKeys(kv *kvstore.KVStore) *PinnedKeys {
 // real rotation count. A forged pin at an astronomical generation
 // would otherwise stick forever (nothing can supersede it), so
 // absurd generations are skipped like other invalid pins.
-const maxPinGeneration = 1 << 20
+const MaxPinGeneration = 1 << 20
 
 func (v *PinnedKeys) putPin(b *bolt.Bucket, pin KeyPin) error {
-	if len(pin.PublicKey) != 32 || pin.NodeID == uuid.Nil || pin.Generation > maxPinGeneration {
+	if len(pin.PublicKey) != 32 || pin.NodeID == uuid.Nil || pin.Generation > MaxPinGeneration {
 		return nil
 	}
 

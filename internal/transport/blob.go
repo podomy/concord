@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -153,7 +154,21 @@ type BlobClient struct {
 
 // NewBlobClient creates a blob client with a default HTTP client.
 func NewBlobClient() *BlobClient {
-	return &BlobClient{http: &http.Client{}}
+	return &BlobClient{http: &http.Client{CheckRedirect: stripAuthOnRedirect}}
+}
+
+// stripAuthOnRedirect drops the registry credential when a redirect
+// crosses to a different host, so a redirecting peer cannot harvest
+// the fleet token with a 302 to an attacker port. The default
+// ten-redirect limit is preserved.
+func stripAuthOnRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects") //nolint:wrapcheck // plain sentinel, no wrap target
+	}
+	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+		req.Header.Del("X-Concord-Registry-Token")
+	}
+	return nil
 }
 
 // SetAuthToken sets the registry credential sent to non-loopback
