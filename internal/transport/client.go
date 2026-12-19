@@ -54,8 +54,11 @@ type Client struct {
 }
 
 // pooledSession is one verified Noise session to a peer, reused across
-// Sync pages. refs counts in-flight requests; eviction skips sessions
-// with refs above zero so a sweep never yanks a live request.
+// Sync pages. refs counts in-flight requests. broken marks a session
+// that must not be reused again (transport failure, 503, expiry, or
+// replacement): session treats it as a miss and dials fresh, and the
+// last releaser closes it once refs reaches zero, so a sweep never
+// yanks a live request.
 type pooledSession struct {
 	key         string
 	conn        *noiseConn
@@ -63,6 +66,7 @@ type pooledSession struct {
 	pub         [32]byte
 	established time.Time
 	refs        int
+	broken      bool
 }
 
 // maxSessionAge bounds reuse of one Noise session. Rotation propagates
@@ -160,7 +164,8 @@ func (c *Client) noteDecodeSuccess() {
 // out, error, or the peer's key changes; a transport failure evicts the
 // session and retries the page once over a fresh handshake.
 func (c *Client) Sync(ctx context.Context, peer netip.AddrPort, expect Peer, req SyncRequest) (SyncResponse, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return SyncResponse{}, fmt.Errorf("context cancelled: %w", err)
 	}
 	if !peer.IsValid() {
@@ -231,46 +236,43 @@ func (c *Client) newSyncRequest(ctx context.Context, peer netip.AddrPort, req Sy
 }
 
 // session returns the pooled session for a peer, dialing and verifying
-// a fresh one when none is cached, the cached key differs, or the cached
-// session aged out. Idle expired sessions are swept on the way through.
-// The handshake may hold the pool mutex; it is bounded by the handshake
-// timeout and Sync callers already serialize per peer per tick.
+// a fresh one when none is cached, the cached key differs, the cached
+// session is broken, or the cached session aged out. Idle expired
+// sessions are swept on the way through.
+//
+// The handshake runs outside sessMu so one peer's stalling dial cannot
+// block Syncs to other peers. The fresh session installs under the lock
+// with a double-check: if a concurrent Sync already installed a valid
+// session, the loser closes its dialed conn and takes the winner. A
+// replaced session with in-flight refs is marked broken and closed by
+// its last releaser, never underfoot; only an idle replacement closes
+// immediately.
 func (c *Client) session(ctx context.Context, peer netip.AddrPort, expect Peer) (*pooledSession, error) {
-	c.sessMu.Lock()
-	defer c.sessMu.Unlock()
-	c.sweepSessionsLocked()
-
 	key := expect.ID.String()
 	var pub [32]byte
 	copy(pub[:], expect.Pub)
-	if sess, ok := c.sessions[key]; ok && sess.pub == pub && time.Since(sess.established) < maxSessionAge {
+
+	c.sessMu.Lock()
+	c.sweepSessionsLocked()
+	sess, ok := c.sessions[key]
+	if ok && sessionUsable(sess, pub) {
 		sess.refs++
+		c.sessMu.Unlock()
 		return sess, nil
 	}
-	return c.dialLocked(ctx, peer, expect, key, pub)
-}
+	c.sessMu.Unlock()
 
-// dialLocked handshakes a fresh session and pools it, replacing any
-// older session for the peer. The caller holds sessMu.
-func (c *Client) dialLocked(ctx context.Context, peer netip.AddrPort, expect Peer, key string, pub [32]byte) (*pooledSession, error) {
 	conn, parcel, err := c.dial(ctx, peer, expect)
 	if err != nil {
 		return nil, err
 	}
-
 	err = c.verifyResponder(expect, parcel)
 	if err != nil {
 		_ = conn.Close() //nolint:errcheck // best-effort close on failed verify
 		return nil, fmt.Errorf("verify responder %s: %w", peer, err)
 	}
 
-	if old, ok := c.sessions[key]; ok {
-		delete(c.sessions, key)
-		_ = old.conn.Close() //nolint:errcheck // replaced session, best-effort close
-		old.transport.CloseIdleConnections()
-	}
-
-	sess := &pooledSession{
+	sess = &pooledSession{
 		key:         key,
 		conn:        conn,
 		pub:         pub,
@@ -284,21 +286,77 @@ func (c *Client) dialLocked(ctx context.Context, peer netip.AddrPort, expect Pee
 		MaxIdleConnsPerHost: 1,
 		IdleConnTimeout:     sessionIdleTimeout,
 	}
+
+	c.sessMu.Lock()
+	current, ok := c.sessions[key]
+	if ok && sessionUsable(current, pub) {
+		current.refs++
+		c.sessMu.Unlock()
+		_ = conn.Close() //nolint:errcheck // lost install race, best-effort close of duplicate dial
+		return current, nil
+	}
+	old, ok := c.sessions[key]
+	if ok {
+		delete(c.sessions, key)
+		retireReplacedLocked(old)
+	}
 	c.sessions[key] = sess
+	c.sessMu.Unlock()
 	return sess, nil
 }
 
-// release drops one in-flight reference. Sessions stay pooled until
-// eviction, expiry, or key change.
-func (c *Client) release(sess *pooledSession) {
-	c.sessMu.Lock()
-	defer c.sessMu.Unlock()
-	sess.refs--
+// sessionUsable reports whether sess may serve a new request for pub:
+// same peer key, not broken, and inside the age cap. The caller holds
+// sessMu.
+func sessionUsable(sess *pooledSession, pub [32]byte) bool {
+	return sess.pub == pub && !sess.broken && time.Since(sess.established) < maxSessionAge
 }
 
-// evict drops a session from the pool and closes it, but only when it
-// is still the pooled one: a concurrent Sync may already have replaced
-// it, and the replacement must survive.
+// retireReplacedLocked disposes of a session just replaced in the pool.
+// An idle session closes now; an in-flight one is marked broken so its
+// last releaser closes it. The caller holds sessMu.
+func retireReplacedLocked(old *pooledSession) {
+	if old.refs == 0 {
+		_ = old.conn.Close() //nolint:errcheck // replaced idle session, best-effort close
+		old.transport.CloseIdleConnections()
+		return
+	}
+	old.broken = true
+}
+
+// release drops one in-flight reference. A broken session whose last
+// reference just dropped is removed from the pool and closed here, so
+// eviction during a request takes effect as soon as the request ends
+// instead of waiting for the age cap. Healthy sessions stay pooled
+// until eviction, expiry, or key change. A release at zero refs (double
+// release) is ignored so the counter can never go negative.
+func (c *Client) release(sess *pooledSession) {
+	c.sessMu.Lock()
+	if sess.refs == 0 {
+		c.sessMu.Unlock()
+		return
+	}
+	sess.refs--
+	closeIt := false
+	if sess.refs == 0 && sess.broken {
+		current, ok := c.sessions[sess.key]
+		if ok && current == sess {
+			delete(c.sessions, sess.key)
+		}
+		closeIt = true
+	}
+	c.sessMu.Unlock()
+	if closeIt {
+		_ = sess.conn.Close() //nolint:errcheck // broken session at zero refs, best-effort close
+		sess.transport.CloseIdleConnections()
+	}
+}
+
+// evict retires a session: while requests are in flight it only marks
+// the session broken (the last releaser closes it); an idle session is
+// removed from the pool and closed at once. Only the still-pooled
+// session is affected: a concurrent Sync may already have replaced it,
+// and the replacement must survive.
 func (c *Client) evict(sess *pooledSession) {
 	c.sessMu.Lock()
 	defer c.sessMu.Unlock()
@@ -306,13 +364,20 @@ func (c *Client) evict(sess *pooledSession) {
 }
 
 // evictLocked drops and closes sess when pooled and idle. The caller holds sessMu.
-// An in-flight session is left for the releaser to evict so a concurrent
-// Sync is never closed underfoot.
+// An in-flight session is marked broken instead: session treats it as a
+// miss and dials fresh, and its last releaser closes it, so a concurrent
+// Sync is never closed underfoot and a failed session is never reused
+// until the age cap. The idle close deliberately runs under sessMu:
+// refs==0 proves no request is in flight, the close itself is brief,
+// and holding the lock keeps a concurrent acquire from observing a
+// half-removed entry.
 func (c *Client) evictLocked(sess *pooledSession) {
-	if current, ok := c.sessions[sess.key]; !ok || current != sess {
+	current, ok := c.sessions[sess.key]
+	if !ok || current != sess {
 		return
 	}
 	if sess.refs > 0 {
+		sess.broken = true
 		return
 	}
 	delete(c.sessions, sess.key)
@@ -320,11 +385,12 @@ func (c *Client) evictLocked(sess *pooledSession) {
 	sess.transport.CloseIdleConnections()
 }
 
-// sweepSessionsLocked closes idle sessions past the age cap. Sessions
-// with in-flight requests are skipped; they age out on a later Sync.
+// sweepSessionsLocked closes idle sessions past the age cap and marks
+// in-flight expired sessions broken so their last releaser closes them
+// and no new Sync reuses them.
 func (c *Client) sweepSessionsLocked() {
 	for _, sess := range c.sessions {
-		if sess.refs == 0 && time.Since(sess.established) >= maxSessionAge {
+		if time.Since(sess.established) >= maxSessionAge {
 			c.evictLocked(sess)
 		}
 	}
@@ -344,9 +410,15 @@ func (c *Client) roundTrip(sess *pooledSession, httpReq *http.Request) (int, []b
 		_ = httpResp.Body.Close() //nolint:errcheck // body fully read below
 	}()
 
-	body, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20)) // 1 MiB.
+	// Read one byte past the cap (the getCapped sentinel pattern) so an
+	// oversize body is rejected explicitly instead of silently truncated
+	// into a decode failure that looks like peer corruption.
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxSyncResponseBytes+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("read sync response: %w", err)
+	}
+	if int64(len(body)) > maxSyncResponseBytes {
+		return 0, nil, fmt.Errorf("sync response exceeds max %d bytes", maxSyncResponseBytes)
 	}
 	return httpResp.StatusCode, body, nil
 }
@@ -361,11 +433,13 @@ func (c *Client) decodeResponse(peer netip.AddrPort, status int, body []byte, ex
 	}
 
 	var resp SyncResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	err := json.Unmarshal(body, &resp)
+	if err != nil {
 		c.noteDecodeFailure()
 		return SyncResponse{}, fmt.Errorf("decode sync response: %w", err)
 	}
-	if err := validateSyncResponse(peer, resp, expectedCursor); err != nil {
+	err = validateSyncResponse(peer, resp, expectedCursor)
+	if err != nil {
 		return SyncResponse{}, fmt.Errorf("sync %s: %w", peer, err)
 	}
 	resp.Events, _ = filterSyncEvents(peer, c.logger, resp.Events)
@@ -373,6 +447,9 @@ func (c *Client) decodeResponse(peer netip.AddrPort, status int, body []byte, ex
 	c.noteDecodeSuccess()
 	return resp, nil
 }
+
+// maxSyncResponseBytes caps one sync response body at 1 MiB.
+const maxSyncResponseBytes = 1 << 20
 
 // maxSyncEventPayload caps one event payload in a sync page at 1 MiB.
 // The response body is already capped at 1 MiB, and the per-event cap
@@ -409,7 +486,8 @@ func validateSyncResponse(peer netip.AddrPort, resp SyncResponse, expectedCursor
 		return checkEmptyEcho(peer, resp, expectedCursor[0])
 	}
 	if resp.NextCursor != "" {
-		if _, err := uuid.Parse(resp.NextCursor); err != nil {
+		_, err := uuid.Parse(resp.NextCursor)
+		if err != nil {
 			return fmt.Errorf("sync %s: bad next cursor: %w", peer, err)
 		}
 		if len(resp.Events) > 0 && resp.NextCursor != resp.Events[len(resp.Events)-1].ID.String() {
@@ -429,7 +507,8 @@ func filterSyncEvents(peer netip.AddrPort, logger *logs.Logger, events []journal
 	kept := events[:0]
 	var first error
 	for i := range events {
-		if err := validateSyncEvent(peer, &events[i], i, seen); err != nil {
+		err := validateSyncEvent(peer, &events[i], i, seen)
+		if err != nil {
 			if first == nil {
 				first = err
 			}
@@ -437,7 +516,8 @@ func filterSyncEvents(peer netip.AddrPort, logger *logs.Logger, events []journal
 		}
 		kept = append(kept, events[i])
 	}
-	if dropped := len(events) - len(kept); dropped > 0 {
+	dropped := len(events) - len(kept)
+	if dropped > 0 {
 		logger.Debug("sync dropped invalid events",
 			logs.String("peer", peer.String()),
 			logs.Int("dropped", dropped),
@@ -487,7 +567,8 @@ func validateSyncEvent(peer netip.AddrPort, ev *journal.Event, i int, seen map[u
 	if ev.ID == uuid.Nil {
 		return fmt.Errorf("sync %s: event %d has nil id", peer, i)
 	}
-	if _, dup := seen[ev.ID]; dup {
+	_, dup := seen[ev.ID]
+	if dup {
 		return fmt.Errorf("sync %s: event %s duplicated", peer, ev.ID)
 	}
 	seen[ev.ID] = struct{}{}

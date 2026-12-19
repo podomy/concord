@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -240,6 +241,61 @@ func TestLoadSyncPageEmptyCursorSkipsIndex(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Fatalf("got %d events, want 2", len(got))
+	}
+}
+
+// normalizeCursor returns canonical parsed.String() form: valid UUIDs
+// in any accepted spelling (upper case, braced) fold to the lowercase
+// unbraced form index lookups compare against.
+func TestNormalizeCursorCanonical(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	canonical := id.String()
+	for _, tc := range []struct {
+		name   string
+		cursor string
+		want   string
+	}{
+		{"canonical", canonical, canonical},
+		{"upper", strings.ToUpper(canonical), canonical},
+		{"braced", "{" + canonical + "}", canonical},
+		{"braced upper", "{" + strings.ToUpper(canonical) + "}", canonical},
+		{"empty", "", ""},
+		{"bogus", "not-a-uuid", ""},
+	} {
+		if got := normalizeCursor(tc.cursor); got != tc.want {
+			t.Fatalf("%s: normalizeCursor(%q) = %q, want %q", tc.name, tc.cursor, got, tc.want)
+		}
+	}
+}
+
+// An uppercase or braced cursor canonicalizes before the index probe, so
+// it hits the indexed page instead of missing into a gated full scan.
+func TestLoadSyncPageNonCanonicalCursorHitsIndex(t *testing.T) {
+	dir := t.TempDir()
+	events := []journal.Event{testEvent("1"), testEvent("2"), testEvent("3")}
+	writeEnvJournal(t, dir, events...)
+	actual := collectOffsets(t, filepath.Join(dir, "concord", "journal.jsonl"))
+	index := testOffsetIndex(t)
+	if err := index.record(actual); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cursor := range []string{
+		strings.ToUpper(events[1].ID.String()),
+		"{" + events[1].ID.String() + "}",
+	} {
+		got, next, err := loadSyncPage(context.Background(), index, cursor, 10)
+		if err != nil {
+			t.Fatalf("cursor %q: %v", cursor, err)
+		}
+		if len(got) != 1 || got[0].ID != events[2].ID {
+			t.Fatalf("cursor %q: got %d events, want [e3]", cursor, len(got))
+		}
+		if next != events[2].ID.String() {
+			t.Fatalf("cursor %q: next = %q, want %q", cursor, next, events[2].ID.String())
+		}
 	}
 }
 

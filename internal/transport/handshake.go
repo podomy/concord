@@ -5,6 +5,7 @@ package transport
 
 import (
 	"context"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
@@ -182,7 +183,8 @@ func dialHandshake(
 	}
 
 	deadline := time.Now().Add(handshakeTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+	d, ok := ctx.Deadline()
+	if ok && d.Before(deadline) {
 		deadline = d
 	}
 	err = raw.SetDeadline(deadline)
@@ -353,7 +355,8 @@ func classifyHandshakeError(err error) string {
 	if err == nil {
 		return "none"
 	}
-	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+	netErr, ok := errors.AsType[net.Error](err)
+	if ok && netErr.Timeout() {
 		return "timeout"
 	}
 	msg := err.Error()
@@ -378,7 +381,8 @@ func classifyHandshakeError(err error) string {
 // The caller ran the handshake to completion but the result is unwanted, so
 // the conn closes and the ctx error reports instead of a live session.
 func abandonIfCancelled(ctx context.Context, conn *noiseConn, addr string) (*noiseConn, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		_ = conn.Close() //nolint:errcheck // abandoned session, nothing to report
 		return nil, fmt.Errorf("handshake %s: %w", addr, err)
 	}
@@ -386,14 +390,36 @@ func abandonIfCancelled(ctx context.Context, conn *noiseConn, addr string) (*noi
 	return conn, nil
 }
 
-// LoadCACert parses the fleet CA certificate from caFile. Only the RSA public
-// key inside is ever used; no X.509 verification runs against it. Runtime uses
-// it to build the transport verifier; tests use it directly.
+// maxCACertBytes caps the CA cert file read at 64 KiB, far past any real
+// CA PEM, so a grown file cannot load unbounded memory. Reads stream
+// through an opened handle so a swap after any stat stays bounded.
+const maxCACertBytes = 64 << 10
+
+// LoadCACert parses the fleet CA certificate from caFile and enforces the
+// load-time trust-anchor checks: CA structure, cert-sign usage, RSA size,
+// and current validity. Only the RSA public key inside is ever used for
+// parcel verification; no X.509 chain verification runs against it.
+// Runtime uses it to build the transport verifier; tests use it directly.
+// Expiry is enforced here and in certs.Ensure at startup; certs.
+// VerifyNodeKey itself stays signature-only so sessions established
+// before the expiry boundary do not flap mid-run.
 func LoadCACert(caFile string) (*x509.Certificate, error) {
 	// #nosec G304: caFile is local runtime configuration, not user input.
-	caPEM, err := os.ReadFile(caFile)
+	f, err := os.Open(caFile)
 	if err != nil {
 		return nil, fmt.Errorf("read ca: %w", err)
+	}
+	caPEM, err := io.ReadAll(io.LimitReader(f, maxCACertBytes+1))
+	if err != nil {
+		_ = f.Close() //nolint:errcheck // close error folded into read error
+		return nil, fmt.Errorf("read ca: %w", err)
+	}
+	err = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("close ca: %w", err)
+	}
+	if int64(len(caPEM)) > maxCACertBytes {
+		return nil, fmt.Errorf("ca file too large %d bytes", len(caPEM))
 	}
 
 	block, _ := pem.Decode(caPEM)
@@ -406,7 +432,40 @@ func LoadCACert(caFile string) (*x509.Certificate, error) {
 		return nil, fmt.Errorf("parse ca certificate: %w", err)
 	}
 
+	err = validateLoadedCA(ca, time.Now())
+	if err != nil {
+		return nil, err
+	}
+
 	return ca, nil
+}
+
+// validateLoadedCA enforces the structural and validity requirements for
+// a fleet trust anchor loaded through LoadCACert.
+func validateLoadedCA(ca *x509.Certificate, now time.Time) error {
+	if !ca.IsCA {
+		return fmt.Errorf("ca certificate is not a CA") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	if !ca.BasicConstraintsValid {
+		return fmt.Errorf("ca certificate basic constraints invalid") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	if ca.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("ca certificate lacks cert-sign key usage") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	if now.Before(ca.NotBefore) {
+		return fmt.Errorf("ca certificate not yet valid") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	if now.After(ca.NotAfter) {
+		return fmt.Errorf("ca certificate expired %s", ca.NotAfter.UTC().Format(time.RFC3339))
+	}
+	rsaPub, ok := ca.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return fmt.Errorf("ca certificate key is %T, want *rsa.PublicKey", ca.PublicKey)
+	}
+	if rsaPub.N.BitLen() < certs.MinCAKeyBits {
+		return fmt.Errorf("ca certificate key is %d bits, want at least %d", rsaPub.N.BitLen(), certs.MinCAKeyBits)
+	}
+	return nil
 }
 
 // maxTransportFrame caps one decrypted transport read: the largest Noise

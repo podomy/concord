@@ -169,6 +169,73 @@ func TestServeSyncAllBadEchoesCursor(t *testing.T) {
 	}
 }
 
+// A non-canonical (braced uppercase) cursor on an empty page echoes
+// in canonical form, so the client's checkEmptyEcho, which compares
+// against normalizeCursor(expected), accepts it instead of wedging
+// sync. The gate-denied load path canonicalizes the same way, and a
+// bogus non-UUID cursor canonicalizes to empty (normalizeCursor
+// maps non-UUIDs to from-start, not back to the raw spelling).
+func TestServeSyncNonCanonicalEmptyEchoCanonical(t *testing.T) {
+	prevGate := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prevGate })
+
+	dir := t.TempDir()
+	bad1 := testEvent("bad1")
+	bad1.Timestamp = time.Time{}
+	bad2 := testEvent("bad2")
+	bad2.Type = ""
+	writeEnvJournal(t, dir, bad1, bad2)
+
+	canonical := uuid.New().String()
+	raw := "{" + strings.ToUpper(canonical) + "}"
+	body := []byte(`{"cursor":"` + raw + `","limit":10}`)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, SyncPath, bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	serveSyncPage(rec, req, nil, logs.NewNop())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var resp SyncResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Events) != 0 {
+		t.Fatalf("got %d events, want 0", len(resp.Events))
+	}
+	if resp.NextCursor != canonical {
+		t.Fatalf("next = %q, want canonical echo %q", resp.NextCursor, canonical)
+	}
+	peer := netip.MustParseAddrPort("10.0.0.1:7946")
+	if err := checkEmptyEcho(peer, resp, raw); err != nil {
+		t.Fatalf("client checkEmptyEcho rejected canonical echo: %v", err)
+	}
+	if err := validateSyncResponse(peer, resp, raw); err != nil {
+		t.Fatalf("client validateSyncResponse rejected canonical echo: %v", err)
+	}
+
+	// The serve above consumed the one allowed full scan, so this
+	// load takes the gate-denied path: it must echo canonical too.
+	got, next, err := loadSyncPage(context.Background(), nil, raw, 10)
+	if err != nil {
+		t.Fatalf("gate-denied load: %v", err)
+	}
+	if len(got) != 0 || next != canonical {
+		t.Fatalf("gate-denied load = len %d next %q, want empty canonical echo %q", len(got), next, canonical)
+	}
+
+	// A bogus cursor on the denied path canonicalizes to empty:
+	// normalizeCursor maps non-UUIDs to "", never to the raw bogus
+	// spelling the client would reject.
+	_, bogusNext, err := loadSyncPage(context.Background(), nil, "not-a-uuid", 10)
+	if err != nil {
+		t.Fatalf("bogus gate-denied load: %v", err)
+	}
+	if bogusNext != "" {
+		t.Fatalf("bogus gate-denied next = %q, want empty canonical form", bogusNext)
+	}
+}
+
 // A dropped tail rebinds the cursor to the surviving tail instead of
 // failing: the page makes progress past the corruption.
 func TestServeSyncDroppedTailRebinds(t *testing.T) {

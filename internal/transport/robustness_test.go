@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -345,8 +344,11 @@ func TestPostSyncBodyTooLarge(t *testing.T) {
 	}
 }
 
-// postSync normalizes a non-UUID cursor to from-start with 200.
-func TestPostSyncNonUUIDCursorServesFromStart(t *testing.T) {
+// postSync rejects a non-UUID, non-empty cursor with 400. Normalizing
+// it to from-start would bypass the full-scan throttle: every bogus
+// cursor collapses to the always-allowed empty cursor, letting a peer
+// force one full journal scan per request.
+func TestPostSyncNonUUIDCursorRejected(t *testing.T) {
 	dir := t.TempDir()
 	e1, e2 := testEvent("a"), testEvent("b")
 	writeEnvJournal(t, dir, e1, e2)
@@ -354,20 +356,19 @@ func TestPostSyncNonUUIDCursorServesFromStart(t *testing.T) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, SyncPath, strings.NewReader(`{"cursor":"not-a-uuid","limit":10}`))
 	rec := httptest.NewRecorder()
 	postSync(rec, req, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("non-uuid cursor status = %d, want 200", rec.Code)
-	}
-	var resp SyncResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if len(resp.Events) != 2 || resp.Events[0].ID != e1.ID {
-		t.Fatalf("non-uuid cursor did not serve from start: %+v", resp)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("non-uuid cursor status = %d, want 400", rec.Code)
 	}
 }
 
-// loadSyncPage serves a non-UUID cursor from the start in one pass.
+// loadSyncPage serves a non-UUID cursor from the start in one pass on
+// the first scan; repeats are throttled by the raw-cursor gate so a
+// stream of fresh bogus cursors cannot force a scan per request.
 func TestLoadSyncPageNonUUIDSinglePass(t *testing.T) {
+	prevGate := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prevGate })
+
 	dir := t.TempDir()
 	e1 := testEvent("x1")
 	e2 := testEvent("x2")
@@ -379,6 +380,19 @@ func TestLoadSyncPageNonUUIDSinglePass(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].ID != e1.ID || got[1].ID != e2.ID {
 		t.Fatalf("non-uuid cursor got %d events, want from-start pair", len(got))
+	}
+
+	// A second bogus cursor inside the interval is throttled: empty
+	// page echoing the canonical cursor, no scan. normalizeCursor
+	// maps a non-UUID to "" (from-start form), never back to the
+	// raw bogus spelling, so the echo is empty here rather than
+	// "another-bogus".
+	got2, next2, err := loadSyncPage(context.Background(), nil, "another-bogus", 10)
+	if err != nil {
+		t.Fatalf("throttled load: %v", err)
+	}
+	if len(got2) != 0 || next2 != "" {
+		t.Fatalf("throttled load = len %d next %q, want empty echo of canonical cursor", len(got2), next2)
 	}
 }
 

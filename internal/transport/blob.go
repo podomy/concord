@@ -187,13 +187,16 @@ func (c *BlobClient) SetAuthToken(token []byte) {
 // converted raw blobs. The response is capped so an oversized peer
 // reply fails instead of filling memory.
 func (c *BlobClient) FetchManifestTag(ctx context.Context, base, repo, tag string) ([]byte, string, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return nil, "", fmt.Errorf("context cancelled: %w", err)
 	}
-	if err := validateBlobRepo(repo); err != nil {
+	err = validateBlobRepo(repo)
+	if err != nil {
 		return nil, "", err
 	}
-	if err := validateBlobTag(tag); err != nil {
+	err = validateBlobTag(tag)
+	if err != nil {
 		return nil, "", err
 	}
 	raw, err := c.getCapped(ctx, base+"/"+repo+"/manifests/"+tag, "application/json", maxBlobManifestJSON)
@@ -219,10 +222,12 @@ func blobFetchContext(ctx context.Context, maxBytes int64) (context.Context, con
 // size cap. A mismatch fails the fetch and the caller discards its
 // partial output.
 func (c *BlobClient) FetchBlob(ctx context.Context, base, repo, digest string, w io.Writer, maxBytes int64) (int64, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return 0, fmt.Errorf("context cancelled: %w", err)
 	}
-	if err := validateBlobRepo(repo); err != nil {
+	err = validateBlobRepo(repo)
+	if err != nil {
 		return 0, err
 	}
 	if !ValidBlobDigest(digest) {
@@ -274,10 +279,12 @@ func (c *BlobClient) FetchBlob(ctx context.Context, base, repo, digest string, w
 // are not blob hexes are skipped: the repo is syncer owned, but a
 // foreign writer must never inject fetch work.
 func (c *BlobClient) FetchTags(ctx context.Context, base, repo string) ([]string, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return nil, fmt.Errorf("context cancelled: %w", err)
 	}
-	if err := validateBlobRepo(repo); err != nil {
+	err = validateBlobRepo(repo)
+	if err != nil {
 		return nil, err
 	}
 	raw, err := c.getCapped(ctx, base+"/"+repo+"/tags/list", "application/json", maxBlobManifestJSON)
@@ -311,16 +318,20 @@ func ParseBlobManifest(raw []byte) (BlobManifest, error) {
 	if err != nil {
 		return BlobManifest{}, fmt.Errorf("decode manifest: %w", err)
 	}
-	if err := checkManifestFixed(m); err != nil {
+	err = checkManifestFixed(m)
+	if err != nil {
 		return BlobManifest{}, err
 	}
-	if err := checkManifestSizes(m); err != nil {
+	err = checkManifestSizes(m)
+	if err != nil {
 		return BlobManifest{}, err
 	}
-	if err := checkManifestChunks(m.Chunks); err != nil {
+	err = checkManifestChunks(m.Chunks)
+	if err != nil {
 		return BlobManifest{}, err
 	}
-	if err := checkManifestRoot(m); err != nil {
+	err = checkManifestRoot(m)
+	if err != nil {
 		return BlobManifest{}, err
 	}
 	return m, nil
