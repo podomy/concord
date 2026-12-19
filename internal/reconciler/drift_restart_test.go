@@ -136,9 +136,10 @@ func TestRemovedSpecStopsLocalEntryAssignedElsewhere(t *testing.T) {
 }
 
 // Identical specs never drift, so a no-op update neither bumps nor
-// restarts through the drift path.
+// restarts through the drift path. RestartNever isolates the drift
+// question from the empty-policy default (always).
 func TestNoOpUpdateSkipsDriftRestart(t *testing.T) {
-	spec := workload.Spec{ID: uuid.New(), Image: "app:v1"}
+	spec := workload.Spec{ID: uuid.New(), Image: "app:v1", Restart: workload.RestartNever}
 	entry := &WorkloadEntry{Spec: spec, ExitStatus: &proc.ExitStatus{Code: 0}}
 	running := map[uuid.UUID]*WorkloadEntry{spec.ID: entry}
 

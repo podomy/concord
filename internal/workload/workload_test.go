@@ -79,6 +79,11 @@ func TestFileRefValidate(t *testing.T) {
 		t.Errorf("Validate = %v", err)
 	}
 
+	atCap := FileRef{Path: "/" + strings.Repeat("a", 4095), Digest: "sha256:" + strings.Repeat("a", 64)}
+	if err := atCap.Validate(); err != nil {
+		t.Errorf("4096-byte path rejected: %v", err)
+	}
+
 	bad := []FileRef{
 		{Path: "relative.yaml", Digest: "sha256:" + strings.Repeat("a", 64)},
 		{Path: "/etc/../escape", Digest: "sha256:" + strings.Repeat("a", 64)},
@@ -87,8 +92,35 @@ func TestFileRefValidate(t *testing.T) {
 		{Path: "/ok", Digest: "sha256:short"},
 		{Path: "/ok", Digest: "sha256:" + strings.Repeat("z", 64)},
 		{Path: "/ok", Digest: "sha256:" + strings.Repeat("a", 64), Mode: 0o7777},
+		{Path: "/" + strings.Repeat("a", 4096), Digest: "sha256:" + strings.Repeat("a", 64)},
 	}
 	assertInvalidFileRefs(t, bad)
+}
+
+// NUL, C0 controls, and DEL in a staged path are rejected like env
+// controls: a NUL truncates at syscall boundaries and other controls
+// smuggle terminal/log escapes through the file boundary.
+func TestFileRefValidateRejectsControlBytes(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("a", 64)
+	bad := []FileRef{
+		{Path: "/app/\x00bin", Digest: digest},
+		{Path: "/app/\x1b[31mred", Digest: digest},
+		{Path: "/app/\x7fbin", Digest: digest},
+		{Path: "/app/\tbin", Digest: digest},
+		{Path: "/app/\nbin", Digest: digest},
+	}
+	for _, ref := range bad {
+		err := ref.Validate()
+		if err == nil {
+			t.Errorf("Validate(%q) = nil, want control rejection", ref.Path)
+			continue
+		}
+		if !strings.Contains(err.Error(), "control bytes") {
+			t.Errorf("Validate(%q) error %q missing the control marker", ref.Path, err.Error())
+		}
+	}
 }
 
 // assertInvalidFileRefs fails the test on the first ref that validates.

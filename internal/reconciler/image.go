@@ -73,7 +73,8 @@ var newSandboxLauncher = func(root string, memMB int64) proc.Launcher {
 // sandboxed. Any stage or config failure fails the start so the next
 // tick retries; nothing launches half-staged. Files on an image spec
 // are ignored with a warning: the rootfs comes from the manifest, so
-// staged files would never be observed.
+// staged files would never be observed. It reports whether a process
+// launched, for failed-start backoff.
 func startImageProcess(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -86,7 +87,7 @@ func startImageProcess(
 	peerService *peerdiscovery.MemberService,
 	views []journalview.View,
 	sampler *node.Sampler,
-) {
+) bool {
 	if len(spec.Files) > 0 {
 		logger.Warn("image workload ignores staged files", logs.String("id", spec.ID.String()), logs.Int("file_count", len(spec.Files)))
 	}
@@ -97,18 +98,18 @@ func startImageProcess(
 		} else {
 			logger.Debug("stage image, retrying next tick", logs.String("id", spec.ID.String()), logs.Error(err))
 		}
-		return
+		return false
 	}
 	cfg, err := buildImageStartConfig(spec, imgCfg, sampler)
 	if err != nil {
 		logger.Error("image start config", logs.Error(err), logs.String("id", spec.ID.String()))
-		return
+		return false
 	}
 	if cfg.Dir == "/" && imgCfg.Config.WorkingDir != "" && imgCfg.Config.WorkingDir != "/" {
 		logger.Warn("image workdir falls back to /", logs.String("id", spec.ID.String()), logs.String("workdir", imgCfg.Config.WorkingDir))
 	}
 	launcher := newSandboxLauncher(rootfs, spec.Resources.MemoryMB)
-	launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
+	return launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
 }
 
 // imageRefusalError marks permanent image config refusals: a set User,
@@ -439,7 +440,14 @@ func launchStageFetch(ctx context.Context, digest, dest string) <-chan error {
 }
 
 // waitStageFetch polls dest until the fetch completes, cancelling past
-// the cap or on parent cancellation.
+// the cap or on parent cancellation. Deliberately no total or
+// no-progress watchdog here: stageFetch (the SDK PullTo) streams to a
+// temp file beside dest and dest appears only at the final rename, so
+// dest size stays flat/missing for an entire legitimate pull and
+// cannot prove no progress; a total timeout could abort a large pull
+// that would have converged. The synchronous-staging block this
+// leaves on the RunLoop is acknowledged at startProcess, with an async
+// staging worker as the tracked follow-up.
 func waitStageFetch(ctx context.Context, cancel context.CancelFunc, digest, dest string, capBytes int64, done <-chan error) error {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()

@@ -37,7 +37,8 @@ type Spec struct {
 	// means http.
 	HealthProbe HealthProbe
 	// HealthCommand is the argv run on the host for exec
-	// probes. Required when HealthProbe is exec, ignored otherwise.
+	// probes. Required when HealthProbe is exec; validated whenever
+	// present and ignored at runtime otherwise.
 	HealthCommand []string
 	// DependsOn lists workload IDs that must be running on the same node
 	// before this workload starts. Unknown, removed, or elsewhere-assigned
@@ -153,10 +154,12 @@ func (s *cycleState) visit(id uuid.UUID) error {
 	s.visiting[id] = true
 	deps := s.graph[id]
 	for _, dep := range deps {
-		if _, ok := s.graph[dep]; !ok {
+		_, ok := s.graph[dep]
+		if !ok {
 			continue
 		}
-		if err := s.visit(dep); err != nil {
+		err := s.visit(dep)
+		if err != nil {
 			return err
 		}
 	}
@@ -203,11 +206,20 @@ type FileRef struct {
 	Mode   uint32
 }
 
-// Validate rejects non-absolute, unclean, or escaping paths, malformed
-// digests, and modes above 0777. Submit answers 400 on any of these;
-// the materializer re-checks paths defensively because journal lines
-// can be hand-written.
+// Validate rejects non-absolute, unclean, escaping, overlong, or
+// control-carrying paths, malformed digests, and modes above 0777.
+// Submit answers 400 on any of these; the materializer re-checks paths
+// defensively because journal lines can be hand-written. Control bytes
+// (NUL, C0, DEL) reuse the env rule (hasEnvControl): a NUL would
+// truncate the path at syscall boundaries and other controls smuggle
+// terminal/log escapes.
 func (f FileRef) Validate() error {
+	if len(f.Path) > 4096 {
+		return fmt.Errorf("file path exceeds 4096 bytes: %d", len(f.Path))
+	}
+	if hasEnvControl(f.Path) {
+		return fmt.Errorf("file path carries control bytes: %q", f.Path)
+	}
 	if !filepath.IsAbs(f.Path) {
 		return fmt.Errorf("file path must be absolute: %q", f.Path)
 	}
