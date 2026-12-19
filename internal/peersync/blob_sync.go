@@ -98,6 +98,13 @@ type BlobSyncer struct {
 	// minutes instead of latching, and deletion heals immediately
 	// via the presence check.
 	verified map[string]time.Time
+	// chunkSem bounds concurrent chunk fetches across all roots and
+	// windows in this syncer. Without it, four root workers times a
+	// four-chunk window offer sixteen simultaneous GETs at one peer
+	// registry whose download semaphore admits eight and fail-fasts
+	// the rest with 503 - self-inflicted churn on every converge.
+	// Nil disables the bound (struct-literal syncers in tests).
+	chunkSem chan struct{}
 	wanted   map[string]struct{}
 	cursors  *blobCursorStore
 	ticks    uint64
@@ -181,6 +188,7 @@ func New(store blobIface, members *peerdiscovery.MemberService, logger *logs.Log
 		cursors:  newBlobCursorStore(nil),
 		absent:   make(map[uuid.UUID]int),
 		verified: make(map[string]time.Time),
+		chunkSem: make(chan struct{}, maxConcurrentChunkFetches),
 	}
 }
 
@@ -1208,6 +1216,12 @@ func (b *BlobSyncer) publishFetchedManifest(ctx context.Context, peer blobPeer, 
 // completed window, never per chunk.
 const chunkFetchWindow = 4
 
+// maxConcurrentChunkFetches bounds chunk fetches across all roots in
+// one syncer. It matches the registry download semaphore capacity so
+// a single client converging on one peer does not spend its window
+// on fail-fast 503s.
+const maxConcurrentChunkFetches = 8
+
 // fetchMissingChunks stores every chunk from chunks that is not already
 // local, in windows of chunkFetchWindow concurrent fetches. The
 // persisted cursor advances only after a whole window is stored, so a
@@ -1247,7 +1261,7 @@ func (b *BlobSyncer) fetchChunkWindow(ctx context.Context, peer blobPeer, window
 		wg.Add(1)
 		go func(slot int, digest string) {
 			defer wg.Done()
-			errs[slot] = b.ensureOneChunk(ctx, peer, digest)
+			errs[slot] = b.ensureOneChunkBounded(ctx, peer, digest)
 		}(i, chunk)
 	}
 	wg.Wait()
@@ -1257,6 +1271,23 @@ func (b *BlobSyncer) fetchChunkWindow(ctx context.Context, peer blobPeer, window
 		}
 	}
 	return nil
+}
+
+// ensureOneChunkBounded ensures one chunk under the syncer-wide
+// concurrency bound. A nil semaphore (struct-literal syncers) skips
+// the bound. Context cancellation while queued reports the context
+// error instead of fetching.
+func (b *BlobSyncer) ensureOneChunkBounded(ctx context.Context, peer blobPeer, chunk string) error {
+	if b.chunkSem == nil {
+		return b.ensureOneChunk(ctx, peer, chunk)
+	}
+	select {
+	case b.chunkSem <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("context cancelled: %w", ctx.Err())
+	}
+	defer func() { <-b.chunkSem }()
+	return b.ensureOneChunk(ctx, peer, chunk)
 }
 
 // ensureOneChunk guarantees chunk exists and verifies: a present chunk
