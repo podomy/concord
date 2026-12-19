@@ -112,7 +112,8 @@ func (b *seccompBuilder) mark(label seccompLabel) {
 	if b.err != nil {
 		return
 	}
-	if _, exists := b.labels[label]; exists {
+	_, exists := b.labels[label]
+	if exists {
 		b.err = fmt.Errorf("duplicate label %d", int(label))
 		return
 	}

@@ -6,6 +6,7 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,10 @@ import (
 // the request are returned as *composeRefusalError; host mechanism
 // failures are plain errors.
 func composeInit(cfg initConfig) error {
+	err := checkDenyNetwork(cfg)
+	if err != nil {
+		return err
+	}
 	pidsFile, err := openPidsFile(cfg.PidsMaxFile)
 	if err != nil {
 		return err
@@ -51,6 +56,53 @@ func composeInit(cfg initConfig) error {
 		return err
 	}
 	return applyLateLimits(cfg, pidsFile)
+}
+
+// netNSInode returns the inode of the calling process network
+// namespace via /proc/self/ns/net.
+func netNSInode() (uint64, error) {
+	info, err := os.Stat("/proc/self/ns/net")
+	if err != nil {
+		return 0, fmt.Errorf("stat network namespace: %w", err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, fmt.Errorf("stat network namespace: unexpected stat type %T", info.Sys())
+	}
+	return st.Ino, nil
+}
+
+// checkDenyNetwork enforces the DenyNetwork contract at the top of
+// composition, before any mount work: when denial was requested, the
+// init child must provably sit in a different network namespace
+// than the parent recorded. Unknown parent namespace fails closed.
+func checkDenyNetwork(cfg initConfig) error {
+	if !cfg.DenyNetwork {
+		return nil
+	}
+	current, err := netNSInode()
+	if err != nil {
+		return fmt.Errorf("sandbox: verify network namespace denial: %w", err)
+	}
+	return validateDenyNetwork(cfg.HostNetNSInode, current)
+}
+
+// DenyNetwork refusal sentinels.
+var (
+	errDenyNetworkUnknownHost = errors.New("sandbox: deny network requested but host network namespace is unknown, refusing")
+	errDenyNetworkSharedHost  = errors.New("sandbox: deny network requested but payload shares the host network namespace")
+)
+
+// validateDenyNetwork compares the parent-recorded host namespace
+// inode against the init child's current one.
+func validateDenyNetwork(hostInode, currentInode uint64) error {
+	if hostInode == 0 {
+		return errDenyNetworkUnknownHost //nolint:wrapcheck // plain sentinel, no wrap target
+	}
+	if hostInode == currentInode {
+		return errDenyNetworkSharedHost //nolint:wrapcheck // plain sentinel, no wrap target
+	}
+	return nil
 }
 
 // openPidsFile opens the cgroup pids.max file before the pivot, while

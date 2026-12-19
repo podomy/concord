@@ -550,6 +550,72 @@ func TestSandboxLiveDestroyBeforeStart(t *testing.T) {
 	}
 }
 
+// sandboxWaitResult carries one background Wait outcome.
+type sandboxWaitResult struct {
+	status sandbox.ExitStatus
+	err    error
+}
+
+// waitInBackground starts sb.Wait on its own goroutine.
+func waitInBackground(sb sandbox.Sandbox) chan sandboxWaitResult {
+	ch := make(chan sandboxWaitResult, 1)
+	go func() {
+		status, err := sb.Wait()
+		ch <- sandboxWaitResult{status: status, err: err}
+	}()
+	return ch
+}
+
+// requireWaitPending fails when the background Wait returns within d.
+func requireWaitPending(t *testing.T, ch chan sandboxWaitResult, d time.Duration, iter int) {
+	t.Helper()
+	select {
+	case res := <-ch:
+		t.Fatalf("iteration %d: payload died after context cancel: %+v err=%v", iter, res.status, res.err)
+	case <-time.After(d):
+	}
+}
+
+// requireKilledWait fails unless the background Wait reports SIGKILL.
+func requireKilledWait(t *testing.T, ch chan sandboxWaitResult, iter int) {
+	t.Helper()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("iteration %d: wait: %v", iter, res.err)
+		}
+		if !res.status.Signaled || res.status.Code != 128+int(syscall.SIGKILL) {
+			t.Fatalf("iteration %d: status = %+v, want signaled SIGKILL", iter, res.status)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("iteration %d: wait did not return after destroy", iter)
+	}
+}
+
+// TestSandboxLiveCancelAfterStartKeepsPayload verifies cancelling the
+// Start context after a successful Start never kills the running
+// payload: the launch watcher must observe the launched flag, not
+// race the stopWatch close. Repeated because the failure was a race.
+func TestSandboxLiveCancelAfterStartKeepsPayload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	requireSandboxHost(t, ctx)
+	root := makeRootfs(t, buildPayload(t, ctx), nil)
+
+	for i := range 5 {
+		startCtx, startCancel := context.WithCancel(context.Background())
+		sb := startSleepPayload(t, startCtx, root)
+		startCancel()
+		waitCh := waitInBackground(sb)
+		requireWaitPending(t, waitCh, 250*time.Millisecond, i)
+		err := sb.Destroy()
+		if err != nil {
+			t.Fatalf("iteration %d: destroy: %v", i, err)
+		}
+		requireKilledWait(t, waitCh, i)
+	}
+}
+
 // TestSandboxLiveLargeConfig verifies a launch near the adapter's
 // argv/env caps still execs: the init fd sweep must not close the
 // Go runtime fds the exec path itself allocates through.

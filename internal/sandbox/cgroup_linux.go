@@ -507,11 +507,13 @@ func openCgroupDir(dir string) (*os.File, error) {
 }
 
 // probeCloneInto reports clone-into support for one parent cgroup,
-// caching only definitive results per parent.
+// caching only definitive results per parent. The cache lock is never
+// held across the probe exec: check, drop, exec, re-take to store.
 func probeCloneInto(ctx context.Context, parent string) bool {
 	cloneProbeMu.Lock()
-	defer cloneProbeMu.Unlock()
-	if entry, ok := cloneProbeCache[parent]; ok && (entry.supported || time.Now().Before(entry.expiresAt)) {
+	entry, ok := cloneProbeCache[parent]
+	cloneProbeMu.Unlock()
+	if ok && (entry.supported || time.Now().Before(entry.expiresAt)) {
 		return entry.supported
 	}
 	supported, definitive := probeCloneIntoOnce(ctx, parent)
@@ -520,7 +522,9 @@ func probeCloneInto(ctx context.Context, parent string) bool {
 		if !supported {
 			entry.expiresAt = time.Now().Add(5 * time.Minute)
 		}
+		cloneProbeMu.Lock()
 		cloneProbeCache[parent] = entry
+		cloneProbeMu.Unlock()
 	}
 	return supported
 }
@@ -540,7 +544,9 @@ func probeCloneIntoOnce(ctx context.Context, parent string) (bool, bool) {
 	defer func() {
 		_ = f.Close() //nolint:errcheck // probe descriptor closes before process exit
 	}()
-	cmd := exec.CommandContext(ctx, "/proc/self/exe")
+	probeCtx, cancel := probeContext(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, "/proc/self/exe")
 	cmd.Env = []string{"_SANDBOX_INIT=1", "_SANDBOX_PROBE=1"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(f.Fd())}
 	err = cmd.Run()
@@ -636,12 +642,15 @@ func systemdUnescape(s string) string {
 
 // delegationAllowed reports whether systemd delegated the needed controllers
 // to the unit. Decisions (including query failures, except caller-context
-// aborts) are cached for five minutes per unit and needed-set.
+// aborts and probe timeouts) are cached for five minutes per unit and
+// needed-set. The cache lock is never held across the systemctl exec,
+// which runs under a short timeout derived from the caller context.
 func delegationAllowed(ctx context.Context, unit string, userFlag bool, needed []string) bool {
-	delegationMu.Lock()
-	defer delegationMu.Unlock()
 	key := unit + "|user=" + strconv.FormatBool(userFlag) + "|need=" + strings.Join(needed, ",")
-	if entry, ok := delegationCache[key]; ok && time.Now().Before(entry.expiresAt) {
+	delegationMu.Lock()
+	entry, ok := delegationCache[key]
+	delegationMu.Unlock()
+	if ok && time.Now().Before(entry.expiresAt) {
 		return entry.allowed
 	}
 	args := make([]string, 0, 6)
@@ -649,18 +658,24 @@ func delegationAllowed(ctx context.Context, unit string, userFlag bool, needed [
 		args = append(args, "--user")
 	}
 	args = append(args, "--no-ask-password", "show", "--property=Delegate,DelegateControllers,OOMPolicy", "--", unit)
-	cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", args...) //nolint:gosec // systemctl is absolute and the unit name follows --
+	probeCtx, cancel := probeContext(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, "/usr/bin/systemctl", args...) //nolint:gosec // systemctl is absolute and the unit name follows --
 	out, err := cmd.Output()
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && probeCtx.Err() == nil {
+			delegationMu.Lock()
 			delegationCache[key] = delegationCacheEntry{allowed: false, expiresAt: time.Now().Add(5 * time.Minute)}
+			delegationMu.Unlock()
 		}
 		return false
 	}
 	props := parseKeyValueLines(string(out))
 	policyOK := props["OOMPolicy"] == "continue" || (props["OOMPolicy"] == "" && strings.HasSuffix(unit, ".scope"))
 	allowed := props["Delegate"] == "yes" && policyOK && controllersCover(props["DelegateControllers"], needed)
+	delegationMu.Lock()
 	delegationCache[key] = delegationCacheEntry{allowed: allowed, expiresAt: time.Now().Add(5 * time.Minute)}
+	delegationMu.Unlock()
 	return allowed
 }
 
