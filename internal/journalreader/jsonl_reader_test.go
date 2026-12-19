@@ -220,3 +220,37 @@ func TestJSONLReaderMidFileCorruptionErrors(t *testing.T) {
 		t.Fatal("expected error for mid-file corruption")
 	}
 }
+
+// A corrupt final line WITH its newline landed whole, so it errors
+// loudly instead of being silently dropped as a torn tail. Only an
+// unterminated tail may be dropped.
+func TestJSONLReaderTerminatedCorruptTailErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, ending := range []string{"\n", "\r\n"} {
+		path := filepath.Join(t.TempDir(), "journal.jsonl")
+		line := `{"a":1}`
+		content := line + ending + "not-json" + ending
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write journal: %v", err)
+		}
+
+		reader, err := OpenJSONLReaderPath(path)
+		if err != nil {
+			t.Fatalf("open journal reader: %v", err)
+		}
+
+		ctx := context.Background()
+		mustReadOffset(t, reader, ctx, 0)
+		_, _, readErr := reader.ReadWithOffset(ctx)
+		if readErr == nil {
+			t.Fatalf("ending %q: expected error for terminated corrupt tail, got nil", ending)
+		}
+		if errors.Is(readErr, io.EOF) {
+			t.Fatalf("ending %q: terminated corrupt tail reported EOF, want loud error: %v", ending, readErr)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatalf("close journal reader: %v", err)
+		}
+	}
+}
