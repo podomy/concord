@@ -51,6 +51,9 @@ type Server struct {
 	listener   net.Listener
 	socketPath string
 	closed     bool
+	// generation increments per Start so a cancellation watcher from an
+	// earlier run cannot shut down a later one.
+	generation uint64
 	// submitMu serializes explicit-ID submits so the duplicate-ID check
 	// and append cannot interleave: without it two concurrent submits
 	// with the same ID both observe Get==nil and both append.
@@ -85,14 +88,71 @@ func NewServer(
 // restrictSocket locks the bound socket to owner-only access, cleaning
 // up the file when chmod fails so a world-readable socket never lingers.
 func restrictSocket(logger *logs.Logger, l net.Listener, socketPath string) error {
-	if err := os.Chmod(socketPath, 0o600); err != nil {
+	err := os.Chmod(socketPath, 0o600)
+	if err != nil {
 		_ = l.Close() //nolint:errcheck // error during cleanup after failed chmod
-		if rerr := os.Remove(socketPath); rerr != nil && !os.IsNotExist(rerr) {
+		rerr := os.Remove(socketPath)
+		if rerr != nil && !os.IsNotExist(rerr) {
 			logger.Debug("cleaning up socket file after chmod failure", logs.Error(rerr))
 		}
 		return fmt.Errorf("chmod socket file: %w", err)
 	}
 	return nil
+}
+
+// checkStaleSocket removes a leftover socket file only when the probe
+// proves no live server is connectable at the path. A live listener is
+// ErrAlreadyRunning: unlinking it would steal the path from the running
+// server. A done context returns its error immediately without
+// unlinking, and any other probe error (timeout, permission) fails
+// without unlinking too: the probe proved nothing about the far end,
+// so the file may still belong to a live server.
+func checkStaleSocket(ctx context.Context, socketPath string) error {
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat socket file %s: %w", socketPath, err)
+	}
+	err = ctx.Err()
+	if err != nil {
+		return fmt.Errorf("check stale socket %s: %w", socketPath, err)
+	}
+	if info.Mode()&os.ModeSocket != 0 {
+		dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+		conn, probeErr := dialer.DialContext(ctx, "unix", socketPath)
+		if probeErr == nil {
+			_ = conn.Close() //nolint:errcheck // probe connection, nothing to send
+			return fmt.Errorf("%w: live server answering on %s", ErrAlreadyRunning, socketPath)
+		}
+		ctxErr := ctx.Err()
+		if ctxErr != nil {
+			return fmt.Errorf("check stale socket %s: %w", socketPath, ctxErr)
+		}
+		if !isStaleSocketProbeError(probeErr) {
+			return fmt.Errorf("probe socket file %s: %w", socketPath, probeErr)
+		}
+	}
+	err = os.Remove(socketPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale socket file %s: %w", socketPath, err)
+	}
+	return nil
+}
+
+// isStaleSocketProbeError reports whether a failed socket probe proves
+// nothing is connectable at the path: connection refused (a dead
+// listener left the file behind) or the file vanished mid-probe.
+// Timeouts, permission errors, and context errors prove nothing about
+// the far end and are not stale.
+func isStaleSocketProbeError(err error) bool {
+	refused := errors.Is(err, syscall.ECONNREFUSED)
+	if refused {
+		return true
+	}
+	missing := errors.Is(err, syscall.ENOENT)
+	return missing
 }
 
 // resolveSocketPath fills the default path and enforces the unix
@@ -132,19 +192,23 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 	}
 
 	socketDir := filepath.Dir(socketPath)
-	if err := os.MkdirAll(socketDir, 0o700); err != nil {
+	err = os.MkdirAll(socketDir, 0o700)
+	if err != nil {
 		return fmt.Errorf("create socket directory %s: %w", socketDir, err)
 	}
 	// Tighten a pre-existing lax socket directory: MkdirAll does
 	// not chmod an existing dir, and the socket is the control
 	// plane's only credential.
-	if err := os.Chmod(socketDir, 0o700); err != nil { //nolint:gosec // directory needs owner rwx; 0700 grants no group/other access
+	err = os.Chmod(socketDir, 0o700) //nolint:gosec // directory needs owner rwx; 0700 grants no group/other access
+	if err != nil {
 		s.logger.Debug("chmod socket directory", logs.Error(err))
 	}
 
-	// Clean up any stale socket file left from previous process termination.
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		s.logger.Debug("cleaning up old socket file", logs.Error(err))
+	// Remove only a stale socket file: a live server at the path keeps
+	// its socket and this Start fails with ErrAlreadyRunning.
+	err = checkStaleSocket(ctx, socketPath)
+	if err != nil {
+		return err
 	}
 
 	// Bind under a restrictive umask so the socket file is born
@@ -158,7 +222,8 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 		return fmt.Errorf("listen on unix socket %s: %w", socketPath, err)
 	}
 
-	if err := restrictSocket(s.logger, l, socketPath); err != nil {
+	err = restrictSocket(s.logger, l, socketPath)
+	if err != nil {
 		return err
 	}
 
@@ -175,6 +240,8 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 	s.listener = l
 	s.socketPath = socketPath
 	s.closed = false
+	s.generation++
+	generation := s.generation
 
 	s.logger.Info("local ipc server listening", logs.String("socket", socketPath))
 
@@ -183,20 +250,34 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 	// restart while this goroutine is still starting.
 	srv, ln := s.httpServer, l
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		err := srv.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			s.logger.Error("ipc http serve failed", logs.Error(err))
 		}
 	}()
 
-	// Monitor context cancellation for graceful shutdown.
+	// Monitor context cancellation for graceful shutdown of this run
+	// only: a stale watcher must not kill a restarted server.
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		_ = s.Shutdown(shutdownCtx) //nolint:errcheck // best-effort shutdown on context cancellation
+		s.shutdownGeneration(ctx, generation)
 	}()
 
 	return nil
+}
+
+// shutdownGeneration shuts the server down only when generation is still
+// the current run. The check and the shutdown share one lock hold, so a
+// restart between them cannot be torn down by a stale watcher.
+func (s *Server) shutdownGeneration(ctx context.Context, generation uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != generation || s.closed {
+		return
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = s.shutdownLocked(shutdownCtx) //nolint:errcheck // best-effort shutdown on context cancellation
 }
 
 // Shutdown gracefully stops the HTTP server, closes the listener, and unlinks the Unix socket file.
@@ -207,24 +288,33 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.closed {
 		return nil
 	}
+	return s.shutdownLocked(ctx)
+}
+
+// shutdownLocked is Shutdown's body for callers already holding s.mu.
+// It marks the server closed and releases its fields for a later Start.
+func (s *Server) shutdownLocked(ctx context.Context) error {
 	s.closed = true
 
 	var errs []error
 
 	if s.httpServer != nil {
-		if err := s.httpServer.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		err := s.httpServer.Shutdown(ctx)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs = append(errs, fmt.Errorf("http server shutdown: %w", err))
 		}
 	}
 
 	if s.listener != nil {
-		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		err := s.listener.Close()
+		if err != nil && !errors.Is(err, net.ErrClosed) {
 			errs = append(errs, fmt.Errorf("close socket listener: %w", err))
 		}
 	}
 
 	if s.socketPath != "" {
-		if err := os.Remove(s.socketPath); err != nil && !os.IsNotExist(err) {
+		err := os.Remove(s.socketPath)
+		if err != nil && !os.IsNotExist(err) {
 			errs = append(errs, fmt.Errorf("remove socket file %s: %w", s.socketPath, err))
 		}
 	}
