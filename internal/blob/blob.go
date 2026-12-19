@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -311,6 +312,27 @@ func statSize(path string) (int64, bool) {
 	return fi.Size(), true
 }
 
+// readBlobFileCapped reads path through an opened handle capped at
+// limit+1 bytes, so a file swapped or grown after any stat cannot load
+// unbounded memory. The returned slice may hold limit+1 bytes when the
+// file exceeds the cap; callers reject that case.
+func readBlobFileCapped(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // path is built from a validated digest under the store root
+	if err != nil {
+		return nil, fmt.Errorf("blob: open file: %w", err)
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		_ = f.Close() //nolint:errcheck // close error folded into read error
+		return nil, fmt.Errorf("blob: read file: %w", err)
+	}
+	err = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("blob: close file: %w", err)
+	}
+	return buf, nil
+}
+
 // writeAll writes the full buffer to the file.
 func writeAll(f *os.File, data []byte) error {
 	off := 0
@@ -414,7 +436,10 @@ func finishTemp(tmp *os.File, tmpName, path string) error {
 }
 
 // writeFileAtomic writes data via a temp file beside dest plus rename,
-// then fsyncs the file and the dir chain up to the store root.
+// then fsyncs the file and the dir chain up to the store root. The file
+// fsync runs before the rename (inside finishTemp); a dir-chain fsync
+// failure after the rename is ignored because the install already
+// succeeded - reporting it would claim a failed write that stuck.
 func (s *Store) writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	err := os.MkdirAll(dir, 0o700)
@@ -435,10 +460,7 @@ func (s *Store) writeFileAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	err = syncChain(dir, s.dir)
-	if err != nil {
-		return err
-	}
+	_ = syncChain(dir, s.dir) //nolint:errcheck // post-install dirsync is best-effort durability only
 	return nil
 }
 
@@ -585,14 +607,23 @@ func (s *Store) loadManifest(digest string) (Manifest, error) {
 }
 
 // fileMatchesHash reports whether path holds bytes hashing to hx.
+// The read streams through an opened handle capped at len(data)+1, so
+// a file grown after the stat cannot load unbounded memory; any size
+// mismatch is a miss, not an error.
 func fileMatchesHash(path string, data []byte, hx string) (bool, error) {
 	size, ok := statSize(path)
 	if !ok || size != int64(len(data)) {
 		return false, nil
 	}
-	existing, err := os.ReadFile(path) //nolint:gosec // path is built from a validated hex under the store root
+	existing, err := readBlobFileCapped(path, int64(len(data)))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
 		return false, fmt.Errorf("blob: read existing chunk: %w", err)
+	}
+	if int64(len(existing)) != int64(len(data)) {
+		return false, nil
 	}
 	esum := sha256.Sum256(existing)
 	if hex.EncodeToString(esum[:]) == hx {
@@ -721,9 +752,17 @@ func (s *Store) HasBlob(digest string) bool {
 	return true
 }
 
-// GetBlobSize returns the total size recorded in the manifest.
+// GetBlobSize returns the total size recorded in the manifest after
+// verifying it against the summed on-disk chunk sizes, the same check
+// OpenBlob runs. A corrupt TotalSize (which passes the manifest root,
+// since the root binds only chunk digests) therefore reports false
+// here instead of a size HEAD would disagree with on GET.
 func (s *Store) GetBlobSize(digest string) (int64, bool) {
 	m, err := s.loadManifest(digest)
+	if err != nil {
+		return 0, false
+	}
+	err = s.verifyManifestTotalSize(&m)
 	if err != nil {
 		return 0, false
 	}
@@ -785,9 +824,12 @@ func verifyChunkBytes(d string, buf []byte) error {
 	return nil
 }
 
-// chunkFile reads and verifies the current chunk.
+// chunkFile reads and verifies the current chunk. The read streams
+// through an opened handle capped at ChunkSize+1, so a file swapped
+// after the stat cannot load unbounded memory; chunkBytes then
+// rejects anything over ChunkSize.
 func (r *blobReader) chunkFile(d, p string, last bool) error {
-	buf, err := os.ReadFile(p) //nolint:gosec // p is built from a validated chunk hex under the store root
+	buf, err := readBlobFileCapped(p, int64(ChunkSize))
 	if err != nil {
 		return fmt.Errorf("blob: read chunk: %w", err)
 	}
@@ -873,10 +915,49 @@ func (r *blobReader) Close() error {
 	return nil
 }
 
+// verifyManifestTotalSize sums the on-disk chunk file sizes for m and
+// fails when the sum differs from the manifest TotalSize or a chunk is
+// missing. TotalSize is not covered by the manifest root (which binds
+// only the chunk digest list), so a corrupt or tampered TotalSize that
+// still passes the count bounds in checkManifestCounts would otherwise
+// serve a reader whose size lies until EOF. Checking here fails fast
+// before any bytes are served. The on-disk format is unchanged.
+func (s *Store) verifyManifestTotalSize(m *Manifest) error {
+	var sum int64
+	for _, c := range m.Chunks {
+		hx, err := VerifyDigest(c)
+		if err != nil {
+			return fmt.Errorf("blob: bad chunk digest %q: %w", c, err)
+		}
+		cp, err := s.chunkPath(hx)
+		if err != nil {
+			return fmt.Errorf("blob: bad chunk path %q: %w", c, err)
+		}
+		size, ok := statSize(cp)
+		if !ok {
+			return fmt.Errorf("blob: missing chunk %s", c)
+		}
+		sum += size
+		if sum > m.TotalSize || sum < 0 {
+			return fmt.Errorf("blob: size mismatch: chunks exceed total %d", m.TotalSize)
+		}
+	}
+	if sum != m.TotalSize {
+		return fmt.Errorf("blob: size mismatch: got %d want %d", sum, m.TotalSize)
+	}
+	return nil
+}
+
 // OpenBlob returns a streaming reader over the verified blob bytes
-// plus the total size. The manifest root is checked before opening.
+// plus the total size. The manifest root is checked before opening,
+// and the manifest total is verified early against the summed chunk
+// file sizes so a corrupt TotalSize fails before serving.
 func (s *Store) OpenBlob(digest string) (io.ReadCloser, int64, error) {
 	m, err := s.loadManifest(digest)
+	if err != nil {
+		return nil, 0, err
+	}
+	err = s.verifyManifestTotalSize(&m)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -904,15 +985,23 @@ func checkRawInput(ctx context.Context, digest string, data []byte) (string, err
 	return hx, nil
 }
 
-// rawUpToDate reports whether the raw file already matches.
+// rawUpToDate reports whether the raw file already matches. The read
+// streams through an opened handle capped at len(data)+1, so a file
+// grown after the stat cannot load unbounded memory.
 func (s *Store) rawUpToDate(p, digest string, data []byte) (bool, error) {
 	size, ok := statSize(p)
 	if !ok || size != int64(len(data)) {
 		return false, nil
 	}
-	existing, err := os.ReadFile(p) //nolint:gosec // p is built from a validated hex under the store root
+	existing, err := readBlobFileCapped(p, int64(len(data)))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
 		return false, fmt.Errorf("blob: read existing raw: %w", err)
+	}
+	if int64(len(existing)) != int64(len(data)) {
+		return false, nil
 	}
 	esum := sha256.Sum256(existing)
 	if digestPrefix+hex.EncodeToString(esum[:]) == digest {
@@ -1004,18 +1093,26 @@ func (s *Store) rawPath(digest string) (string, error) {
 	return cp, nil
 }
 
-// readRawFile reads and size checks a raw file.
+// readRawFile reads and size checks a raw file. The read streams
+// through an opened handle capped at limit+1, so a file swapped or
+// grown after any stat cannot load unbounded memory. A missing file
+// reports os.ErrNotExist wrapped, matching the old stat-based error.
 func readRawFile(cp string, limit int64) ([]byte, error) {
-	size, ok := statSize(cp)
-	if !ok {
-		return nil, fmt.Errorf("blob: read raw: %w", os.ErrNotExist)
-	}
-	if size > limit {
-		return nil, fmt.Errorf("blob: raw too large %d", size)
-	}
-	buf, err := os.ReadFile(cp) //nolint:gosec // cp is built from a validated digest under the store root
+	f, err := os.Open(cp) //nolint:gosec // cp is built from a validated digest under the store root
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("blob: read raw: %w", os.ErrNotExist)
+		}
 		return nil, fmt.Errorf("blob: read raw: %w", err)
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		_ = f.Close() //nolint:errcheck // close error folded into read error
+		return nil, fmt.Errorf("blob: read raw: %w", err)
+	}
+	err = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("blob: close raw: %w", err)
 	}
 	if int64(len(buf)) > limit {
 		return nil, fmt.Errorf("blob: raw too large %d", len(buf))
@@ -1062,7 +1159,15 @@ func (s *Store) GetRawCapped(digest string, ceiling int64) ([]byte, error) {
 // Tags starting with a dot are rejected to avoid collision with
 // .tmp-* temp files removed by SweepTmp and hidden from ListTags.
 // Tags accumulate without bound and are never garbage collected;
-// pruning stays operator owned.
+// pruning stays operator owned. A tag-rooted Sweep GC is deferred on
+// purpose: this store cannot enumerate every live root, because raw
+// OCI configs and manifests are reachable only from image manifests
+// held by callers, untagged in-flight puts have chunks on disk with
+// no manifest yet, and PutBlob writes chunks before its manifest.
+// Deleting by tag reachability alone could therefore destroy live
+// raw objects and mid-put chunks. Until callers supply a complete
+// live-root set under the same no-concurrent-put contract SweepTmp
+// documents, space reclamation stays operator owned.
 func (s *Store) PutTag(repo, tag, digest string) error {
 	_, err := VerifyDigest(digest)
 	if err != nil {
@@ -1079,7 +1184,13 @@ func (s *Store) PutTag(repo, tag, digest string) error {
 	return nil
 }
 
-// readTagDigest reads and validates a tag file.
+// maxTagFileBytes caps a tag file read at 4 KiB; a real tag holds one
+// 71-byte digest, so anything larger is corrupt and resolves to false.
+const maxTagFileBytes = 4 << 10
+
+// readTagDigest reads and validates a tag file. The read streams
+// through an opened handle capped at maxTagFileBytes+1, so a grown
+// tag file cannot load unbounded memory.
 func readTagDigest(p string) (string, bool) {
 	fi, err := os.Stat(p)
 	if err != nil {
@@ -1088,8 +1199,11 @@ func readTagDigest(p string) (string, bool) {
 	if !fi.Mode().IsRegular() {
 		return "", false
 	}
-	buf, err := os.ReadFile(p) //nolint:gosec // p is built from validated repo and tag under the store root
+	buf, err := readBlobFileCapped(p, maxTagFileBytes)
 	if err != nil {
+		return "", false
+	}
+	if int64(len(buf)) > maxTagFileBytes {
 		return "", false
 	}
 	d := strings.TrimSpace(string(buf))
@@ -1167,7 +1281,8 @@ func (s *Store) ListTags(repo string) []string {
 	for {
 		entries, err := dir.ReadDir(512)
 		for _, e := range entries {
-			if name, visible := isTagVisible(e); visible {
+			name, visible := isTagVisible(e)
+			if visible {
 				out = append(out, name)
 			}
 		}

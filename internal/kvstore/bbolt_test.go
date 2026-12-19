@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -70,6 +72,38 @@ func TestOpenDBPath(t *testing.T) {
 			t.Parallel()
 			testOpenPath(t, tc.path, tc.wantErr)
 		})
+	}
+}
+
+// TestOpenDBPathCreatesParentAndTimeout pins that OpenDBPath creates
+// missing parent dirs at 0700 and that shared bolt options carry the
+// 10s lock timeout instead of the unbounded default.
+func TestOpenDBPathCreatesParentAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	opts := boltOptions()
+	if opts == nil || opts.Timeout != 10*time.Second {
+		t.Fatalf("boltOptions = %+v, want 10s timeout", opts)
+	}
+
+	path := filepath.Join(t.TempDir(), "nested", "deeper", "kv.db")
+	kv, err := OpenDBPath(path)
+	if err != nil {
+		t.Fatalf("OpenDBPath nested: %v", err)
+	}
+	defer func() {
+		cerr := kv.Close()
+		if cerr != nil {
+			t.Errorf("close kv: %v", cerr)
+		}
+	}()
+
+	info, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("stat parent: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		t.Fatalf("parent mode = %04o, want no group/other access", perm)
 	}
 }
 
