@@ -113,31 +113,32 @@ const (
 // control bytes. Spec entries bypass submit validation on hand-written
 // lines, so they are checked here too.
 func MergeImageEnv(imageEnv []string, specEnv map[string]string) ([]string, error) {
-	vals := make(map[string]string, len(imageEnv)+len(specEnv))
-	keys := make([]string, 0, len(imageEnv)+len(specEnv))
+	// Capacity is capped too: preallocating for an uncapped input would
+	// rebuild a million-entry map before the count check ever ran. The
+	// loops below bail the moment the distinct-key count passes the cap.
+	capHint := min(len(imageEnv)+len(specEnv), maxImageEnvEntries+1)
+	vals := make(map[string]string, capHint)
+	keys := make([]string, 0, capHint)
 	for _, kv := range imageEnv {
 		key, value := splitImageEnv(kv)
 		err := checkImageEnvEntry(key, value)
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := vals[key]; !ok {
-			keys = append(keys, key)
+		err = addImageEnvEntry(vals, &keys, key, value)
+		if err != nil {
+			return nil, err
 		}
-		vals[key] = value
 	}
 	for _, key := range slices.Sorted(maps.Keys(specEnv)) {
 		err := checkImageEnvEntry(key, specEnv[key])
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := vals[key]; !ok {
-			keys = append(keys, key)
+		err = addImageEnvEntry(vals, &keys, key, specEnv[key])
+		if err != nil {
+			return nil, err
 		}
-		vals[key] = specEnv[key]
-	}
-	if len(keys) > maxImageEnvEntries {
-		return nil, fmt.Errorf("image env has %d entries, over cap %d", len(keys), maxImageEnvEntries)
 	}
 	out := make([]string, 0, len(keys))
 	total := 0
@@ -149,6 +150,22 @@ func MergeImageEnv(imageEnv []string, specEnv map[string]string) ([]string, erro
 		out = append(out, key+"="+vals[key])
 	}
 	return out, nil
+}
+
+// addImageEnvEntry records one validated entry, appending unseen keys in
+// first-seen order. It bails before inserting a distinct key that would
+// pass the entry cap, so oversize inputs stop at the cap instead of
+// building the whole map first.
+func addImageEnvEntry(vals map[string]string, keys *[]string, key, value string) error {
+	_, ok := vals[key]
+	if !ok {
+		if len(*keys) >= maxImageEnvEntries {
+			return fmt.Errorf("image env exceeds %d entries", maxImageEnvEntries)
+		}
+		*keys = append(*keys, key)
+	}
+	vals[key] = value
+	return nil
 }
 
 // splitImageEnv cuts one KEY=value entry at the first equals sign. A

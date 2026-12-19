@@ -203,7 +203,8 @@ func execEnv(spec workload.Spec) []string {
 	for k, v := range spec.Env {
 		env = append(env, k+"="+v)
 	}
-	if _, ok := spec.Env["PATH"]; !ok {
+	_, hasPath := spec.Env["PATH"]
+	if !hasPath {
 		env = append(env, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
 	return env

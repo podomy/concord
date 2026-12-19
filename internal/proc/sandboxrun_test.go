@@ -103,6 +103,37 @@ func TestMergeImageEnvRejectsLoader(t *testing.T) {
 	}
 }
 
+// TestMergeImageEnvEntryCap verifies the 256 distinct-key cap bails
+// inside the loops on both sides: 257 image keys fail, exactly 256 pass,
+// and a spec-only 257th key fails.
+func TestMergeImageEnvEntryCap(t *testing.T) {
+	makeEnv := func(n int) []string {
+		env := make([]string, 0, n)
+		for i := range n {
+			env = append(env, fmt.Sprintf("K%d=v", i))
+		}
+		return env
+	}
+	if _, err := proc.MergeImageEnv(makeEnv(257), nil); err == nil {
+		t.Error("257 image entries accepted, want cap error")
+	}
+	got, err := proc.MergeImageEnv(makeEnv(256), nil)
+	if err != nil {
+		t.Fatalf("exactly 256 entries rejected: %v", err)
+	}
+	if len(got) != 256 {
+		t.Errorf("256 entries merged to %d", len(got))
+	}
+	if _, err := proc.MergeImageEnv(makeEnv(256), map[string]string{"EXTRA": "v"}); err == nil {
+		t.Error("spec-only 257th entry accepted, want cap error")
+	}
+	// Duplicates do not count toward the cap.
+	dup := append(makeEnv(256), "K0=again")
+	if _, err := proc.MergeImageEnv(dup, nil); err != nil {
+		t.Errorf("duplicate key over line rejected: %v", err)
+	}
+}
+
 // TestResolveImageWorkDir verifies clean absolute dirs pass, else root.
 func TestResolveImageWorkDir(t *testing.T) {
 	cases := []struct {
