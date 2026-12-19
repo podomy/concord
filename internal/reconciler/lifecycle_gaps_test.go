@@ -108,10 +108,11 @@ func TestDrainExitEventsProcessesQueue(t *testing.T) {
 	}
 }
 
-// A lost monitor send must not SIGKILL: when done stays open but the
-// outcome already sits in the buffered Exited channel, the timer
-// re-checks the handle and stands down instead of signalling a
-// possibly recycled PID.
+// A blocked monitor forward must not SIGKILL: the monitor (sole
+// Exited receiver) sets procExited before its send blocks on the
+// unbuffered queue, so the timer stands down at fire time instead of
+// signalling a possibly recycled PID. The forwarded status still
+// arrives intact once the queue drains.
 func TestStopWorkloadProcessSkipsSigkillOnLostExit(t *testing.T) {
 	t.Parallel()
 
@@ -121,7 +122,9 @@ func TestStopWorkloadProcessSkipsSigkillOnLostExit(t *testing.T) {
 	handle := &mockHandle{exited: exited}
 	entry := &WorkloadEntry{Spec: spec, Handle: handle, done: make(chan struct{})}
 	running := map[uuid.UUID]*WorkloadEntry{spec.ID: entry}
+	exitEvents := make(chan ExitEvent)
 
+	go monitorProcessExit(context.Background(), entry, exitEvents)
 	stopWorkloadProcess(logs.NewTest(t), spec, running)
 
 	time.Sleep(1500 * time.Millisecond)
@@ -130,6 +133,15 @@ func TestStopWorkloadProcessSkipsSigkillOnLostExit(t *testing.T) {
 		if sig == syscall.SIGKILL {
 			t.Fatalf("signals = %v, want no SIGKILL when the exit was already observed", handle.signals)
 		}
+	}
+
+	select {
+	case ev := <-exitEvents:
+		if ev.ExitStatus.Code != 0 {
+			t.Fatalf("forwarded code = %d, want 0", ev.ExitStatus.Code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("monitor forward never delivered")
 	}
 }
 

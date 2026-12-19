@@ -103,13 +103,16 @@ func TestReconcilerStageError(t *testing.T) {
 	launcher := &proc.FakeLauncher{}
 
 	exitEvents := make(chan ExitEvent, 100)
-	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, map[uuid.UUID]int{}, exitEvents, nil, nil, nil)
+	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, newBlockedTracker(), exitEvents, nil, nil, nil, nil)
 
 	if launcher.Calls() != 0 {
 		t.Error("launcher started despite stage failure")
 	}
-	if _, ok := running[id]; ok {
-		t.Error("entry recorded despite stage failure")
+	// The failed-start placeholder carries the backoff streak; no
+	// process entry exists.
+	entry, ok := running[id]
+	if !ok || entry == nil || !entry.startFailed || entry.ExitStatus == nil || entry.ExitStatus.Code != -1 {
+		t.Errorf("stage failure left %+v, want failed-start placeholder", entry)
 	}
 }
 
@@ -121,8 +124,11 @@ func TestReconcilerStartError(t *testing.T) {
 
 	runTickWith(t, launcher, workloads, running)
 
-	if _, ok := running[id]; ok {
-		t.Error("entry recorded despite start failure")
+	// The failed-start placeholder carries the backoff streak; no
+	// process entry exists.
+	entry, ok := running[id]
+	if !ok || entry == nil || !entry.startFailed || entry.ExitStatus == nil || entry.ExitStatus.Code != -1 {
+		t.Errorf("start failure left %+v, want failed-start placeholder", entry)
 	}
 }
 
@@ -175,7 +181,7 @@ func runTickWith(t *testing.T, launcher *proc.FakeLauncher, workloads *journalvi
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	stubStageFetch(t)
 	exitEvents := make(chan ExitEvent, 100)
-	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, map[uuid.UUID]int{}, exitEvents, nil, nil, nil)
+	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, newBlockedTracker(), exitEvents, nil, nil, nil, nil)
 }
 
 func writeSpecEvent(t *testing.T, workloads *journalview.Workloads, spec workload.Spec, nodeID uuid.UUID) {
@@ -218,7 +224,7 @@ func TestReconcilerDestroyProcessAsync(t *testing.T) {
 	running := map[uuid.UUID]*WorkloadEntry{spec.ID: entry}
 	exitEvents := make(chan ExitEvent, 1)
 
-	go monitorProcessExit(t.Context(), spec.ID, handle, exitEvents)
+	go monitorProcessExit(t.Context(), entry, exitEvents)
 
 	stopWorkloadProcess(logs.NewTest(t), spec, running)
 
@@ -373,7 +379,8 @@ func TestBuildStartConfigEmptyCommandRunsBinaryBare(t *testing.T) {
 }
 
 // A command naming no staged file never starts: staging fails and the
-// tick retries instead of running the wrong binary.
+// tick retries (with failed-start backoff) instead of running the
+// wrong binary.
 func TestReconcileUnmatchedCommandStartsNothing(t *testing.T) {
 	_, workloads, running := setupReconcilerTest(t)
 	spec := binSpec(uuid.New())
@@ -386,8 +393,9 @@ func TestReconcileUnmatchedCommandStartsNothing(t *testing.T) {
 	if launcher.Calls() != 0 {
 		t.Fatal("launcher started despite unmatched command")
 	}
-	if _, ok := running[spec.ID]; ok {
-		t.Fatal("entry recorded despite unmatched command")
+	entry, ok := running[spec.ID]
+	if !ok || entry == nil || !entry.startFailed {
+		t.Fatalf("unmatched command left %+v, want failed-start placeholder", entry)
 	}
 }
 
@@ -579,7 +587,7 @@ func TestReconcilerStopTimeoutNegativeDefaults(t *testing.T) {
 // until progress resets the count.
 func TestNoteBlockedTickStallThreshold(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), DependsOn: []uuid.UUID{uuid.New()}}
-	blocked := map[uuid.UUID]int{}
+	blocked := newBlockedTracker()
 	rec := &recordingJournal{}
 	logger := logs.NewTest(t)
 	nodeID := uuid.New()
@@ -587,16 +595,16 @@ func TestNoteBlockedTickStallThreshold(t *testing.T) {
 	for i := 1; i < blockedTickStallThreshold; i++ {
 		noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
 	}
-	if blocked[spec.ID] != blockedTickStallThreshold-1 {
-		t.Fatalf("blocked ticks = %d, want %d", blocked[spec.ID], blockedTickStallThreshold-1)
+	if blocked.counts[spec.ID] != blockedTickStallThreshold-1 {
+		t.Fatalf("blocked ticks = %d, want %d", blocked.counts[spec.ID], blockedTickStallThreshold-1)
 	}
 	if len(rec.events) != 0 {
 		t.Fatalf("reported %d events before threshold, want 0", len(rec.events))
 	}
 
 	noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
-	if blocked[spec.ID] != blockedTickStallThreshold {
-		t.Fatalf("blocked ticks = %d, want %d", blocked[spec.ID], blockedTickStallThreshold)
+	if blocked.counts[spec.ID] != blockedTickStallThreshold {
+		t.Fatalf("blocked ticks = %d, want %d", blocked.counts[spec.ID], blockedTickStallThreshold)
 	}
 	if len(rec.events) != 1 {
 		t.Fatalf("events = %d, want 1 stall edge", len(rec.events))
@@ -626,22 +634,23 @@ func TestBlockedCountersResetAndPrune(t *testing.T) {
 	writeSpecEvent(t, workloads, dep, uuid.Nil)
 	writeSpecEvent(t, workloads, sub, uuid.Nil)
 	running[dep.ID] = &WorkloadEntry{Spec: dep}
-	blocked := map[uuid.UUID]int{sub.ID: 5}
+	blocked := newBlockedTracker()
+	blocked.counts[sub.ID] = 5
 
 	exitEvents := make(chan ExitEvent, 100)
-	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, blocked, exitEvents, nil, nil, nil)
+	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, blocked, exitEvents, nil, nil, nil, nil)
 
 	if launcher.Calls() == 0 {
 		t.Fatal("dependent did not start once dependency ran")
 	}
-	if _, ok := blocked[sub.ID]; ok {
+	if _, ok := blocked.counts[sub.ID]; ok {
 		t.Fatal("stall counter not reset on progress")
 	}
 
-	blocked[uuid.New()] = blockedTickStallThreshold
+	blocked.counts[uuid.New()] = blockedTickStallThreshold
 	pruneBlocked(blocked, []workload.Spec{dep, sub})
-	if len(blocked) != 0 {
-		t.Fatalf("stale counters not pruned: %v", blocked)
+	if len(blocked.counts) != 0 {
+		t.Fatalf("stale counters not pruned: %v", blocked.counts)
 	}
 	pruneBlocked(nil, []workload.Spec{dep, sub})
 }

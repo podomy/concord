@@ -10,6 +10,14 @@ import (
 	"github.com/google/uuid"
 )
 
+// MaxAssignmentEpoch bounds reassignment epochs far past any real
+// fleet lifetime. It is defense in depth against forged or corrupt
+// specs claiming an unbeatable epoch: legitimate epochs increment
+// once per reassignment and stay orders of magnitude below this. The
+// scheduler refuses to increment an epoch already at this cap, so a
+// stored epoch at the cap is terminal but still valid.
+const MaxAssignmentEpoch = 1 << 20
+
 // Validate reports whether the spec is submittable. It is the single
 // server-side check: the IPC submit handler rejects invalid specs with
 // 400, and the journalview Apply path skips invalid synced specs so one
@@ -30,12 +38,6 @@ import (
 // kernel default applies (no explicit shares set), any other value is
 // passed through. Negative values cannot arrive typed; raw JSON
 // negatives fail decoding before they get here.
-// maxAssignmentEpoch bounds reassignment epochs far past any real
-// fleet lifetime. It is defense in depth against forged or corrupt
-// specs claiming an unbeatable epoch: legitimate epochs increment
-// once per reassignment and stay orders of magnitude below this.
-const maxAssignmentEpoch = 1 << 20
-
 func (s Spec) Validate() error {
 	if s.ID == uuid.Nil {
 		return fmt.Errorf("workload id is required") //nolint:perfsprint // plain error, no wrap target
@@ -120,8 +122,12 @@ func validatePorts(host, container uint16) error {
 // validateHealth accepts action 0 (restart) or 1 (signal) and probe
 // "", http, tcp, or exec. Exec without a command is rejected here, at
 // the edge, instead of restart-looping a workload that can never pass.
-// Unknown probes are rejected; the runtime treats them as unhealthy,
-// so both layers refuse to run a misconfigured check silently.
+// A health command present with any probe type runs through the same
+// validation as Command, so a stored command cannot smuggle unbounded
+// or NUL-carrying argv past submit only to be ignored until a later
+// probe-type edit activates it. Unknown probes are rejected; the
+// runtime treats them as unhealthy, so both layers refuse to run a
+// misconfigured check silently.
 func validateHealth(action HealthAction, probe HealthProbe, command []string) error {
 	switch action {
 	case HealthActionRestart, HealthActionSignal:
@@ -139,6 +145,13 @@ func validateHealth(action HealthAction, probe HealthProbe, command []string) er
 		return fmt.Errorf("invalid health probe %q; must be 'http', 'tcp', or 'exec'", string(probe))
 	}
 
+	if len(command) > 0 {
+		err := validateCommand(command)
+		if err != nil {
+			return fmt.Errorf("invalid health command: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -148,8 +161,8 @@ func validateHealth(action HealthAction, probe HealthProbe, command []string) er
 // shares, memory over 1TB, giant labels, and duration-overflowing
 // timeouts fail.
 func validateQuotas(res Resources, image string, stopTimeout int, assignmentEpoch uint64) error {
-	if assignmentEpoch > maxAssignmentEpoch {
-		return fmt.Errorf("assignment epoch %d exceeds maximum %d", assignmentEpoch, uint64(maxAssignmentEpoch))
+	if assignmentEpoch > MaxAssignmentEpoch {
+		return fmt.Errorf("assignment epoch %d exceeds maximum %d", assignmentEpoch, uint64(MaxAssignmentEpoch))
 	}
 	if res.MemoryMB < 0 {
 		return fmt.Errorf("memory limit cannot be negative: %d", res.MemoryMB)
@@ -206,10 +219,11 @@ func isHealthPathRune(r rune) bool {
 	return strings.ContainsRune("/-_.~", r)
 }
 
-// validateCommand caps argv count and size and rejects empty elements.
-// The entrypoint itself is unrestricted by design (any host binary may
-// run), but unbounded argv journals forever and empty elements exec
-// obscurely on both the host and image paths.
+// validateCommand caps argv count and size and rejects empty or
+// NUL-carrying elements. The entrypoint itself is unrestricted by
+// design (any host binary may run), but unbounded argv journals
+// forever, empty elements exec obscurely on both the host and image
+// paths, and a NUL would truncate the element at exec.
 func validateCommand(argv []string) error {
 	if len(argv) > 64 {
 		return fmt.Errorf("command exceeds 64 args: %d", len(argv))
@@ -217,6 +231,9 @@ func validateCommand(argv []string) error {
 	for i, arg := range argv {
 		if arg == "" {
 			return fmt.Errorf("command arg %d is empty", i)
+		}
+		if strings.ContainsRune(arg, '\x00') {
+			return fmt.Errorf("command arg %d carries a NUL byte", i)
 		}
 		if len(arg) > 8192 {
 			return fmt.Errorf("command arg exceeds 8192 bytes: %d", len(arg))
@@ -234,7 +251,8 @@ func validateEnv(env map[string]string) error {
 		return fmt.Errorf("env exceeds 64 entries: %d", len(env))
 	}
 	for k, v := range env {
-		if err := validateEnvEntry(k, v); err != nil {
+		err := validateEnvEntry(k, v)
+		if err != nil {
 			return err
 		}
 	}
@@ -304,7 +322,8 @@ func validateFiles(files []FileRef) error {
 	}
 	seen := make(map[string]struct{}, len(files))
 	for _, file := range files {
-		if _, dup := seen[file.Path]; dup {
+		_, dup := seen[file.Path]
+		if dup {
 			return fmt.Errorf("duplicate file path: %q", file.Path)
 		}
 		seen[file.Path] = struct{}{}
@@ -328,7 +347,8 @@ func validateDependsOn(self uuid.UUID, deps []uuid.UUID) error {
 		if dep == self {
 			return fmt.Errorf("workload cannot depend on itself: %s", self)
 		}
-		if _, dup := seen[dep]; dup {
+		_, dup := seen[dep]
+		if dup {
 			return fmt.Errorf("duplicate dependency: %s", dep)
 		}
 		seen[dep] = struct{}{}

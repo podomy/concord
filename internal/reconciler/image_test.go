@@ -874,8 +874,16 @@ func TestProbeTargetRefusesImageExecProbe(t *testing.T) {
 	}
 	t.Cleanup(func() { checkHealth = old })
 	entry := &WorkloadEntry{Spec: workload.Spec{ID: uuid.New(), Image: testManifestDigest, HealthProbe: workload.HealthProbeExec}}
-	var result, abandoned bool
-	probeTarget(t.Context(), logs.NewTest(t), make(chan struct{}, 1), healthTarget{id: entry.Spec.ID, entry: entry}, &result, &abandoned)
+	done := make(chan struct{})
+	result, abandoned, started := probeTarget(t.Context(), logs.NewTest(t), make(chan struct{}, 1), healthTarget{id: entry.Spec.ID, entry: entry}, done)
+	if started {
+		t.Error("started = true, want no inner probe for image exec refusal")
+	}
+	select {
+	case <-done:
+	default:
+		t.Error("done not closed after refused probe")
+	}
 	if result {
 		t.Error("result = true, want unhealthy without running the probe")
 	}

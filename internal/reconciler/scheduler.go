@@ -153,7 +153,8 @@ func pendingIndexes(specs []workload.Spec, alive map[uuid.UUID]struct{}) []int {
 			unassigned = append(unassigned, i)
 			continue
 		}
-		if _, ok := alive[spec.AssignedNodeID]; !ok {
+		_, ok := alive[spec.AssignedNodeID]
+		if !ok {
 			orphans = append(orphans, i)
 		}
 	}
@@ -202,6 +203,10 @@ func schedulePending(
 	if !initial && chosenMember.State != peerdiscovery.NodeStateAlive {
 		return
 	}
+	if !initial && epochAtCap(spec.AssignmentEpoch) {
+		refuseEpochCapped(logger, spec.ID, spec.AssignmentEpoch, "assignment epoch at cap, refusing reassignment (terminal)")
+		return
+	}
 	prevAssigned := spec.AssignedNodeID
 	prevEpoch := spec.AssignmentEpoch
 	spec.AssignedNodeID = chosenMember.ID
@@ -209,7 +214,8 @@ func schedulePending(
 		reserved[chosenMember.ID] += reservationBytes(spec.Resources.MemoryMB)
 	}
 	if initial {
-		if err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec assigned"); err != nil {
+		err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec assigned")
+		if err != nil {
 			reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
 			spec.AssignedNodeID = prevAssigned
 			return
@@ -217,12 +223,57 @@ func schedulePending(
 		return
 	}
 	spec.AssignmentEpoch++
-	if err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec reassigned"); err != nil {
+	err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec reassigned")
+	if err != nil {
 		reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
 		spec.AssignmentEpoch = prevEpoch
 		spec.AssignedNodeID = prevAssigned
 		return
 	}
+}
+
+// epochAtCap reports whether epoch may not be incremented again. The
+// cap matches workload validation, which accepts an epoch at the cap
+// as the terminal valid state and rejects anything above it, so the
+// scheduler never writes a spec its own validation would skip.
+func epochAtCap(epoch uint64) bool {
+	return epoch >= workload.MaxAssignmentEpoch
+}
+
+// epochCapWarned remembers which workloads already logged their
+// terminal epoch-cap refusal, so repeated scheduler ticks (every 5s
+// for the life of the process) warn once per workload ID instead of
+// spamming the log forever. The cap is terminal for a workload ID -
+// epochs only increment - so suppression is permanent per ID, unlike
+// the drift warning's timed resuppress. All access holds the mutex;
+// scheduleWorkloads runs single-threaded in production.
+var epochCapWarned = struct {
+	sync.Mutex
+	seen map[uuid.UUID]struct{}
+}{seen: make(map[uuid.UUID]struct{})}
+
+// noteEpochCap reports whether this call should log the epoch-cap
+// refusal for id: true only the first time per workload ID.
+func noteEpochCap(id uuid.UUID) bool {
+	epochCapWarned.Lock()
+	defer epochCapWarned.Unlock()
+	_, ok := epochCapWarned.seen[id]
+	if ok {
+		return false
+	}
+	epochCapWarned.seen[id] = struct{}{}
+	return true
+}
+
+// refuseEpochCapped logs the terminal epoch-cap refusal for id at
+// most once per workload (see noteEpochCap).
+func refuseEpochCapped(logger *logs.Logger, id uuid.UUID, epoch uint64, message string) {
+	if !noteEpochCap(id) {
+		return
+	}
+	logger.Error(message,
+		logs.String("workload_id", id.String()),
+		logs.Uint64("epoch", epoch))
 }
 
 // maxEvictionsPerTick caps preemption evictions per scheduler tick. One
@@ -301,10 +352,45 @@ func tryPreempt(
 		return false
 	}
 
+	victim, cappedVictim := pickPreemptVictim(members, specs, reserved, arrival)
+	if victim < 0 {
+		if cappedVictim != nil {
+			refuseEpochCapped(logger, cappedVictim.ID, cappedVictim.AssignmentEpoch, "preemption victim at assignment epoch cap, refusing increment (terminal)")
+		}
+		return false
+	}
+
+	evicted := &specs[victim]
+	prevNode, prevEpoch := evicted.AssignedNodeID, evicted.AssignmentEpoch
+	evicted.AssignedNodeID = uuid.Nil
+	evicted.AssignmentEpoch++
+	err := recordAssignment(ctx, logger, j, views, nodeID, *evicted, "workload.spec preempted")
+	if err != nil {
+		evicted.AssignedNodeID = prevNode
+		evicted.AssignmentEpoch = prevEpoch
+		return false
+	}
+	recordEviction(evicted.ID)
+	return true
+}
+
+// pickPreemptVictim scans specs for the best victim for arrival: the
+// lowest class whose freed request covers the deficit, skipping
+// cooldown victims and epoch-capped victims (remembering the first
+// capped candidate for the terminal log). It reports the victim index
+// (-1 when none) and the capped candidate, if any.
+func pickPreemptVictim(members []peerdiscovery.Node, specs []workload.Spec, reserved map[uuid.UUID]uint64, arrival *workload.Spec) (int, *workload.Spec) {
 	victim := -1
 	var victimSpec *workload.Spec
+	var cappedVictim *workload.Spec
 	for j := range specs {
 		if onEvictCooldown(specs[j].ID) {
+			continue
+		}
+		if epochAtCap(specs[j].AssignmentEpoch) && victimCovers(members, &specs[j], arrival, reserved) {
+			if cappedVictim == nil {
+				cappedVictim = &specs[j]
+			}
 			continue
 		}
 		if !victimCovers(members, &specs[j], arrival, reserved) {
@@ -315,21 +401,7 @@ func tryPreempt(
 			victimSpec = &specs[j]
 		}
 	}
-	if victim < 0 {
-		return false
-	}
-
-	evicted := &specs[victim]
-	prevNode, prevEpoch := evicted.AssignedNodeID, evicted.AssignmentEpoch
-	evicted.AssignedNodeID = uuid.Nil
-	evicted.AssignmentEpoch++
-	if err := recordAssignment(ctx, logger, j, views, nodeID, *evicted, "workload.spec preempted"); err != nil {
-		evicted.AssignedNodeID = prevNode
-		evicted.AssignmentEpoch = prevEpoch
-		return false
-	}
-	recordEviction(evicted.ID)
-	return true
+	return victim, cappedVictim
 }
 
 // isBetterVictim reports whether candidate displaces current as the

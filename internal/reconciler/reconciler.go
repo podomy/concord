@@ -15,6 +15,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -70,6 +72,52 @@ type WorkloadEntry struct {
 	// handleExitEvent. Nil means pre-change entry; timer then waits out
 	// the timeout.
 	done chan struct{}
+	// procExited is set by monitorProcessExit, the sole receiver on the
+	// handle's one-value Exited channel, before it forwards the status.
+	// The SIGKILL timer observes completion through this flag and never
+	// receives from Exited itself, so it cannot steal the real exit
+	// status. Written by the monitor goroutine, read by the timer.
+	procExited atomic.Bool
+	// healthStopIntent records that the fast beat SIGTERMed this entry
+	// for a failed health probe. A graceful code 0 exit then still owes
+	// a restart (subject to backoff): the health verdict, not the exit
+	// code, caused the stop. Main goroutine only; the fresh entry from
+	// launchWithConfig starts clear.
+	healthStopIntent bool
+	// startFailed marks a placeholder entry for a start that never
+	// produced a process (stage, config, or spawn failure). The entry
+	// carries the failed-start backoff streak in restartCount and
+	// restartAfter so the next tick retries with exponential backoff
+	// instead of hammering the stage path every tick. specKey is the
+	// fingerprint of the spec that failed; a changed spec resets the
+	// streak. Main goroutine only.
+	startFailed bool
+	specKey     string
+	// probeInFlight, probeDone, and probeCooldownUntil track abandoned
+	// fast-beat probes. Main-loop owned: set at launch in
+	// runHealthChecks, sampled in collectProbeTargets. probeDone closes
+	// when the inner checkHealth call returns, so a later beat can tell
+	// a finished-but-abandoned probe from one still wedged; the
+	// cooldown bounds the skip when the inner call never returns.
+	probeInFlight      bool
+	probeDone          <-chan struct{}
+	probeCooldownUntil time.Time
+	// probeDeferred marks a target skipped at a beat bound before its
+	// probe started. Deferred targets launch first on the next beat so
+	// a queued tail cannot starve behind hung head probes.
+	probeDeferred bool
+	// stoppingSince records when Stopping was set (SIGTERM sent), so
+	// shutdown can arm SIGKILL escalation for the stopTimeout time
+	// actually remaining, capped to the drain bound. Zero on
+	// hand-built entries means unknown: callers fall back to the full
+	// stop timeout. Main goroutine only.
+	stoppingSince time.Time
+	// pendingUnhealthyEvent is a workload.unhealthy event built once
+	// and retained across signalUnhealthy retries until recording
+	// fully succeeds; hasPendingUnhealthy marks it valid. Same event
+	// ID on retry lets the journal dedup the re-append.
+	pendingUnhealthyEvent journal.Event
+	hasPendingUnhealthy   bool
 }
 
 // ExitEvent carries a process exit status paired with its workload ID to the main loop channel.
@@ -137,7 +185,8 @@ func wantedFileDigests(spec workload.Spec) []string {
 		if len(digest) < 8 || digest[:7] != "sha256:" {
 			continue
 		}
-		if _, ok := seen[digest]; ok {
+		_, ok := seen[digest]
+		if ok {
 			continue
 		}
 		seen[digest] = struct{}{}
@@ -150,8 +199,37 @@ func wantedFileDigests(spec workload.Spec) []string {
 // already queued record stopped status and free network deterministically;
 // anything later is lost with the process. No WaitGroup: monitor
 // goroutines are detached and the channel is the accounting, so the bound
-// is documented, not exact.
-const shutdownDrainBound = 5 * time.Second
+// is documented, not exact. A var so unit tests shrink it; production
+// keeps the 5s bound.
+var shutdownDrainBound = 5 * time.Second
+
+// loopDoneKey carries the RunLoop lifetime channel in the loop
+// context. It closes only when RunLoop returns, after the shutdown
+// drain, which is strictly later than ctx cancellation: monitors
+// forwarding exits select on it so a full exitEvents queue after the
+// loop exits drops the send instead of leaking the goroutine, while
+// forwards during the drain (channel still open) are never dropped.
+// Callers without a RunLoop context (tests driving ticks directly)
+// carry no channel and keep the blocking-send behavior.
+type loopDoneKey struct{}
+
+// withLoopDone returns ctx carrying done for monitorProcessExit.
+func withLoopDone(ctx context.Context, done chan struct{}) context.Context {
+	return context.WithValue(ctx, loopDoneKey{}, done)
+}
+
+// loopDoneFrom extracts the RunLoop lifetime channel from ctx, or nil
+// when the context carries none (direct tick/monitor calls in tests).
+func loopDoneFrom(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	done, ok := ctx.Value(loopDoneKey{}).(chan struct{})
+	if !ok {
+		return nil
+	}
+	return done
+}
 
 // RunLoop watches for workload events and drives host processes.
 // It blocks until ctx is cancelled. Always launch as a goroutine.
@@ -166,11 +244,22 @@ func RunLoop(
 	peerService *peerdiscovery.MemberService,
 	sampler *node.Sampler,
 ) {
+	// loopDone closes when RunLoop returns (after the shutdown drain
+	// on the only return path). Monitors spawned from ticks below
+	// inherit it through ctx and stop forwarding instead of blocking
+	// forever on a full exitEvents queue nobody reads any more.
+	loopDone := make(chan struct{})
+	defer close(loopDone)
+	ctx = withLoopDone(ctx, loopDone)
+
 	running := map[uuid.UUID]*WorkloadEntry{}
 	// blocked counts consecutive ticks each workload waits on same-node
 	// dependencies. Crossing blockedTickStallThreshold reports the stall
 	// loudly; the wait itself never auto-breaks.
-	blocked := map[uuid.UUID]int{}
+	blocked := newBlockedTracker()
+	// driftState edge-triggers the subnet drift warning so a persistent
+	// mismatch warns once per index pair, not once per tick.
+	driftState := &subnetDriftState{}
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -201,7 +290,7 @@ func RunLoop(
 				scheduleWorkloads(ctx, logger, j, workloads, peerService, nodeID, views)
 			}
 
-			reconcileTick(ctx, logger, nodeID, launcher, j, workloads, running, blocked, exitEvents, peerService, views, sampler)
+			reconcileTick(ctx, logger, nodeID, launcher, j, workloads, running, blocked, exitEvents, peerService, views, sampler, driftState)
 
 		case <-fastTicker.C:
 			runFastTick(ctx, logger, sampler, running, j, views, nodeID, peerService)
@@ -212,38 +301,69 @@ func RunLoop(
 	}
 }
 
+// stopTimeoutRemaining returns the graceful-stop time left for an
+// already-stopping entry at now. A zero stoppingSince (hand-built
+// entries) means unknown elapsed time, so the full timeout remains;
+// an overdue stop reports zero (escalation already due).
+func stopTimeoutRemaining(entry *WorkloadEntry, now time.Time) time.Duration {
+	timeout := stopTimeout(entry.Spec)
+	if entry.stoppingSince.IsZero() {
+		return timeout
+	}
+	remaining := timeout - now.Sub(entry.stoppingSince)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 // stopAllProcesses SIGTERMs every live entry on shutdown. SIGKILL
 // escalation is capped to the drain bound so it can fire before the
 // daemon exits: the steady-state stopTimeout (60s default) would
 // otherwise outlive drainExitEvents and never escalate. Already exited
-// entries are left alone.
+// entries are left alone. Already-stopping entries get no second
+// SIGTERM, but they do get a capped escalation timer for the stop
+// timeout actually remaining: their original timer (full timeout from
+// the first SIGTERM) would outlive the drain and strand a
+// SIGTERM-ignoring process. The capped timer and the original timer
+// both stand down via procExited/done once the exit lands, so at most
+// the earlier one SIGKILLs.
 func stopAllProcesses(logger *logs.Logger, running map[uuid.UUID]*WorkloadEntry) {
 	for _, entry := range running {
 		if entry == nil || entry.ExitStatus != nil {
 			continue
 		}
 		if entry.Stopping {
+			if entry.done == nil {
+				entry.done = make(chan struct{})
+			}
+			timeout := min(stopTimeoutRemaining(entry, clock.Now()), shutdownDrainBound)
+			armSigkill(logger, entry, timeout)
 			continue
 		}
 		entry.Stopping = true
+		entry.stoppingSince = clock.Now()
 		if entry.done == nil {
 			entry.done = make(chan struct{})
 		}
 		logger.Debug("stopping process", logs.String("id", entry.Spec.ID.String()))
-		if err := entry.Signal(syscall.SIGTERM); err != nil {
+		err := entry.Signal(syscall.SIGTERM)
+		if err != nil {
 			logger.Error("SIGTERM failed", logs.String("id", entry.Spec.ID.String()), logs.Error(err))
 		}
 		timeout := min(stopTimeout(entry.Spec), shutdownDrainBound)
-		armSigkill(logger, entry.Spec.ID, entry.Handle, entry.done, timeout)
+		armSigkill(logger, entry, timeout)
 	}
 }
 
 // drainExitEvents processes queued exits after cancel for at most
 // shutdownDrainBound, so in-flight exits record stopped status and free
 // network deterministically instead of stranding. A detached context
-// carries the writes: the parent ctx is already done. It returns early
-// after 200ms idle so a quiet shutdown does not pay the full bound;
-// the 5s bound only caps a busy queue or racing monitors.
+// carries the writes: the parent ctx is already done. The 200ms idle
+// early return applies only when no live stopping entry remains: a
+// SIGTERMed process whose monitor has not forwarded yet is still owed
+// its exit record, so the drain waits for it (or the full bound). A
+// quiet shutdown with nothing stopping pays only the idle window.
 func drainExitEvents(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -273,39 +393,104 @@ func drainExitEvents(
 		case <-timeout.C:
 			return
 		case <-idle.C:
+			if hasLiveStoppingEntry(running) {
+				idle.Reset(200 * time.Millisecond)
+				continue
+			}
 			return
 		}
 	}
 }
 
+// hasLiveStoppingEntry reports whether any entry was SIGTERMed but its
+// exit has not been recorded yet. The shutdown drain consults it before
+// taking the idle early return.
+func hasLiveStoppingEntry(running map[uuid.UUID]*WorkloadEntry) bool {
+	for _, entry := range running {
+		if entry != nil && entry.Stopping && entry.ExitStatus == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// subnetDriftState edge-triggers the drift warning across ticks. The
+// (current, active) pair names one drift condition: the same pair warns
+// once, a changed pair warns again, and a resolved pair clears the
+// edge. A long suppression (subnetDriftResuppressAfter) re-warns the
+// same pair so a permanently drifted node does not stay silent forever.
+// Main-loop owned.
+type subnetDriftState struct {
+	warned  bool
+	current int
+	active  int
+	last    time.Time
+}
+
+// subnetDriftResuppressAfter bounds how long one drift pair stays
+// quiet. A var so unit tests shrink it without waiting an hour.
+var subnetDriftResuppressAfter = time.Hour
+
+// noteSubnetDrift records one (current, active) observation and reports
+// whether it should warn now. Equal indexes never warn and clear the
+// edge; an unchanged drifted pair warns once per suppression window.
+func noteSubnetDrift(state *subnetDriftState, current, active int) bool {
+	if current == active {
+		if state != nil {
+			state.warned = false
+			state.last = time.Time{}
+		}
+		return false
+	}
+	if state == nil {
+		return true
+	}
+	now := clock.Now()
+	if state.warned && state.current == current && state.active == active && now.Sub(state.last) < subnetDriftResuppressAfter {
+		return false
+	}
+	state.warned = true
+	state.current = current
+	state.active = active
+	state.last = now
+	return true
+}
+
 // detectSubnetDrift compares the live membership order's subnet index
-// against the boot-time index and warns on mismatch. The index stays
-// sticky: no auto-migration, no restart, no bridge change, so overlapping
-// /24s can never flap into existence mid-tick. The operator action is a
-// node restart, which re-picks the index and lets CreateBridge reconcile
+// against the boot-time index and warns on mismatch, edge-triggered on
+// the (current, active) pair via state. The index stays sticky: no
+// auto-migration, no restart, no bridge change, so overlapping /24s can
+// never flap into existence mid-tick. The operator action is a node
+// restart, which re-picks the index and lets CreateBridge reconcile
 // stale gateway addrs on boot. A missing or failing member list skips
-// quietly: uncertainty never warns.
-func detectSubnetDrift(logger *logs.Logger, nodeID uuid.UUID, peerService *peerdiscovery.MemberService) {
+// quietly: uncertainty never warns. It reports whether it warned.
+func detectSubnetDrift(logger *logs.Logger, nodeID uuid.UUID, peerService *peerdiscovery.MemberService, state *subnetDriftState) bool {
 	if peerService == nil {
-		return
+		return false
 	}
 	members, err := peerService.Members()
 	if err != nil {
 		logger.Debug("subnet drift check skipped, members failed", logs.Error(err))
-		return
+		return false
 	}
 	drifted, current, active, err := checkSubnetDrift(members, nodeID)
 	if err != nil {
 		logger.Debug("subnet drift check skipped, self absent", logs.Error(err))
-		return
+		return false
 	}
-	if drifted {
-		logger.Warn("subnet index drift: membership now selects index, node keeps boot index; restart the node to re-pick its /24",
-			logs.Int("current_index", current),
-			logs.Int("active_index", active),
-			logs.String("node_id", nodeID.String()),
-		)
+	if !drifted {
+		noteSubnetDrift(state, current, active)
+		return false
 	}
+	if !noteSubnetDrift(state, current, active) {
+		return false
+	}
+	logger.Warn("subnet index drift: membership now selects index, node keeps boot index; restart the node to re-pick its /24",
+		logs.Int("current_index", current),
+		logs.Int("active_index", active),
+		logs.String("node_id", nodeID.String()),
+	)
+	return true
 }
 
 // checkSubnetDrift compares the live membership order's subnet index
@@ -329,16 +514,17 @@ func reconcileTick(
 	j journal.Journal,
 	workloadsView *journalview.Workloads,
 	running map[uuid.UUID]*WorkloadEntry,
-	blocked map[uuid.UUID]int,
+	blocked *blockedTracker,
 	exitEvents chan<- ExitEvent,
 	peerService *peerdiscovery.MemberService,
 	views []journalview.View,
 	sampler *node.Sampler,
+	driftState *subnetDriftState,
 ) {
 	// Subnet index is sticky: membership churn never re-picks it. Detect
-	// drift every tick and warn; the operator restarts the node to
-	// re-pick. See detectSubnetDrift.
-	detectSubnetDrift(logger, nodeID, peerService)
+	// drift every tick and warn once per index pair; the operator
+	// restarts the node to re-pick. See detectSubnetDrift.
+	detectSubnetDrift(logger, nodeID, peerService, driftState)
 
 	workloadSpecs, err := workloadsView.List(ctx)
 	if err != nil {
@@ -412,43 +598,99 @@ func specsByID(specs []workload.Spec) map[uuid.UUID]workload.Spec {
 // cycle stalls here forever by design, loudly.
 const blockedTickStallThreshold = 12
 
-// noteBlockedTick counts one more tick of dependency waiting. On crossing
-// the stall threshold it warns naming the workload and its dependencies and
-// records one workload.unhealthy edge so the stall is visible in the
-// journal, not just logs. Later ticks stay debug-quiet until progress
-// resets the count.
-func noteBlockedTick(ctx context.Context, logger *logs.Logger, j journal.Journal, views []journalview.View, nodeID uuid.UUID, spec workload.Spec, blocked map[uuid.UUID]int) {
+// blockedTracker counts consecutive dependency-wait ticks per workload
+// and remembers which workloads already recorded their stall edge, so a
+// journal failure at the threshold tick retries on later ticks instead
+// of losing the edge forever. pending retains the built stall event
+// across retries until recording fully succeeds, so a retry after an
+// append-ok/apply-fail reuses the same event ID (journal dedup by ID)
+// instead of minting a duplicate logical event. Main-loop owned.
+type blockedTracker struct {
+	counts   map[uuid.UUID]int
+	reported map[uuid.UUID]bool
+	pending  map[uuid.UUID]journal.Event
+}
+
+// newBlockedTracker builds an empty stall tracker for the main loop.
+func newBlockedTracker() *blockedTracker {
+	return &blockedTracker{
+		counts:   make(map[uuid.UUID]int),
+		reported: make(map[uuid.UUID]bool),
+		pending:  make(map[uuid.UUID]journal.Event),
+	}
+}
+
+// resetBlocked clears one workload's stall count and edge memory after
+// progress. A nil tracker is a no-op for callers without tracking.
+func resetBlocked(blocked *blockedTracker, id uuid.UUID) {
 	if blocked == nil {
 		return
 	}
-	blocked[spec.ID]++
-	if blocked[spec.ID] != blockedTickStallThreshold {
+	delete(blocked.counts, id)
+	delete(blocked.reported, id)
+	delete(blocked.pending, id)
+}
+
+// noteBlockedTick counts one more tick of dependency waiting. On crossing
+// the stall threshold it warns naming the workload and its dependencies and
+// records one workload.unhealthy edge so the stall is visible in the
+// journal, not just logs. The edge records only on success: a failed
+// journal write retries on the next tick, like signalUnhealthy, instead
+// of being lost past the threshold. The built event is retained in the
+// tracker across retries, so an append-ok/apply-fail retry re-records
+// the same event ID rather than a duplicate. Later ticks stay
+// debug-quiet until progress resets the count.
+func noteBlockedTick(ctx context.Context, logger *logs.Logger, j journal.Journal, views []journalview.View, nodeID uuid.UUID, spec workload.Spec, blocked *blockedTracker) {
+	if blocked == nil {
 		return
 	}
-	logger.Warn("dependency stall: workload waits on dependencies",
-		logs.String("id", spec.ID.String()),
-		logs.Strings("depends_on", workloadIDStrings(spec.DependsOn)),
-		logs.Int("blocked_ticks", blocked[spec.ID]),
-	)
+	if blocked.counts == nil {
+		blocked.counts = make(map[uuid.UUID]int)
+	}
+	if blocked.reported == nil {
+		blocked.reported = make(map[uuid.UUID]bool)
+	}
+	if blocked.pending == nil {
+		blocked.pending = make(map[uuid.UUID]journal.Event)
+	}
+	blocked.counts[spec.ID]++
+	if blocked.counts[spec.ID] < blockedTickStallThreshold || blocked.reported[spec.ID] {
+		return
+	}
+	if blocked.counts[spec.ID] == blockedTickStallThreshold {
+		logger.Warn("dependency stall: workload waits on dependencies",
+			logs.String("id", spec.ID.String()),
+			logs.Strings("depends_on", workloadIDStrings(spec.DependsOn)),
+			logs.Int("blocked_ticks", blocked.counts[spec.ID]),
+		)
+	}
 	if j == nil {
 		return
 	}
-	payload, err := json.Marshal(workload.Unhealthy{WorkloadID: spec.ID})
+	event, ok := blocked.pending[spec.ID]
+	if !ok {
+		payload, err := json.Marshal(workload.Unhealthy{WorkloadID: spec.ID})
+		if err != nil {
+			logger.Error("marshal unhealthy event", logs.Error(err))
+			return
+		}
+		event = journal.NewEvent(nodeID, journalview.EventTypeWorkloadUnhealthy, payload)
+		blocked.pending[spec.ID] = event
+	}
+	err := journalview.RecordEventAndLog(ctx, logger, j, views, event, "workload.unhealthy",
+		logs.String("workload_id", spec.ID.String()),
+	)
 	if err != nil {
-		logger.Error("marshal unhealthy event", logs.Error(err))
+		logger.Error("record event failed", logs.Error(err))
 		return
 	}
-	event := journal.NewEvent(nodeID, journalview.EventTypeWorkloadUnhealthy, payload)
-	if err := journalview.RecordEventAndLog(ctx, logger, j, views, event, "workload.unhealthy",
-		logs.String("workload_id", spec.ID.String()),
-	); err != nil {
-		logger.Error("record event failed", logs.Error(err))
-	}
+	blocked.reported[spec.ID] = true
+	delete(blocked.pending, spec.ID)
 }
 
 // pruneBlocked drops stall counters for specs that left the view, so a
 // removed workload never carries a stale count into a future same-ID spec.
-func pruneBlocked(blocked map[uuid.UUID]int, specs []workload.Spec) {
+func pruneBlocked(blocked *blockedTracker, specs []workload.Spec) {
 	if blocked == nil {
 		return
 	}
@@ -456,9 +698,18 @@ func pruneBlocked(blocked map[uuid.UUID]int, specs []workload.Spec) {
 	for _, spec := range specs {
 		live[spec.ID] = struct{}{}
 	}
-	for id := range blocked {
-		if _, ok := live[id]; !ok {
-			delete(blocked, id)
+	for id := range blocked.counts {
+		_, ok := live[id]
+		if !ok {
+			delete(blocked.counts, id)
+			delete(blocked.reported, id)
+			delete(blocked.pending, id)
+		}
+	}
+	for id := range blocked.pending {
+		_, ok := live[id]
+		if !ok {
+			delete(blocked.pending, id)
 		}
 	}
 }
@@ -474,10 +725,12 @@ func workloadIDStrings(ids []uuid.UUID) []string {
 
 // depsReady reports whether spec's same-node dependencies are running. A
 // dependency gates only when it is live and assigned to this node:
-// unknown, removed, unassigned, or elsewhere-assigned IDs are ignored,
-// never waited on, and the spec itself is skipped so a hand-written
-// cycle cannot stall it forever. Health is not consulted: flapping
-// health must not stall dependents in sympathy.
+// unknown, removed, unassigned, elsewhere-assigned, exited, or stopping
+// IDs are ignored or waited on accordingly, never waited on forever by
+// mistake, and the spec itself is skipped so a hand-written cycle
+// cannot stall it forever. A stopping dependency is going away, so it
+// is not ready. Health is not consulted: flapping health must not stall
+// dependents in sympathy.
 func depsReady(running map[uuid.UUID]*WorkloadEntry, specs map[uuid.UUID]workload.Spec, nodeID uuid.UUID, spec workload.Spec) bool {
 	for _, dep := range spec.DependsOn {
 		if dep == spec.ID {
@@ -488,7 +741,7 @@ func depsReady(running map[uuid.UUID]*WorkloadEntry, specs map[uuid.UUID]workloa
 			continue
 		}
 		entry, ok := running[dep]
-		if !ok || entry == nil || entry.ExitStatus != nil {
+		if !ok || entry == nil || entry.ExitStatus != nil || entry.Stopping {
 			return false
 		}
 	}
@@ -547,7 +800,7 @@ func reconcileWorkloadSpec(
 	j journal.Journal,
 	spec workload.Spec,
 	running map[uuid.UUID]*WorkloadEntry,
-	blocked map[uuid.UUID]int,
+	blocked *blockedTracker,
 	exitEvents chan<- ExitEvent,
 	peerService *peerdiscovery.MemberService,
 	views []journalview.View,
@@ -561,7 +814,7 @@ func reconcileWorkloadSpec(
 	// deleter's copy of AssignedNodeID, which may name another node
 	// after a reassignment, and the local duplicate must still stop.
 	if spec.Removed {
-		delete(blocked, spec.ID)
+		resetBlocked(blocked, spec.ID)
 		reconcileRemovedSpec(logger, spec, running, entry, peerService)
 		return
 	}
@@ -594,13 +847,145 @@ func reconcileWorkloadSpec(
 	}
 
 	// 5. Start new process instance, gated on same-node dependencies.
+	startGatedProcess(ctx, logger, nodeID, launcher, j, spec, running, blocked, exitEvents, peerService, views, sampler, specs)
+}
+
+// startGatedProcess starts one new process instance when dependencies
+// are ready, recording failed-start backoff on failure.
+func startGatedProcess(
+	ctx context.Context,
+	logger *logs.Logger,
+	nodeID uuid.UUID,
+	launcher proc.Launcher,
+	j journal.Journal,
+	spec workload.Spec,
+	running map[uuid.UUID]*WorkloadEntry,
+	blocked *blockedTracker,
+	exitEvents chan<- ExitEvent,
+	peerService *peerdiscovery.MemberService,
+	views []journalview.View,
+	sampler *node.Sampler,
+	specs map[uuid.UUID]workload.Spec,
+) {
 	if !depsReady(running, specs, nodeID, spec) {
 		noteBlockedTick(ctx, logger, j, views, nodeID, spec, blocked)
 		logger.Debug("waiting on dependencies", logs.String("id", spec.ID.String()))
 		return
 	}
-	delete(blocked, spec.ID)
-	startProcess(ctx, logger, launcher, j, nodeID, spec, running, exitEvents, peerService, views, sampler)
+	resetBlocked(blocked, spec.ID)
+	started := startProcess(ctx, logger, launcher, j, nodeID, spec, running, exitEvents, peerService, views, sampler)
+	if !started {
+		noteFailedStart(running, spec)
+	}
+}
+
+// errStartFailed marks a placeholder entry's exit status: no process
+// ever ran, so the code is the transport-failure -1 and this cause.
+var errStartFailed = errors.New("workload start failed")
+
+// startFingerprintFields is the start-relevant subset of a spec used
+// for failed-start keying. Placement and policy fields are excluded
+// on purpose: AssignmentEpoch, AssignedNodeID, DependsOn, QoS, and
+// Restart changes say nothing about whether staging/starting the
+// desired process can now succeed, so they must not reset the
+// failed-start backoff streak (an epoch bump on reassignment would
+// otherwise retry a missing blob immediately on every move).
+type startFingerprintFields struct {
+	Image              string
+	Command            []string
+	Env                map[string]string
+	Resources          workload.Resources
+	ID                 uuid.UUID
+	Removed            bool
+	HostPort           uint16
+	ContainerPort      uint16
+	StopTimeoutSeconds int
+	HealthAction       workload.HealthAction
+	HealthPath         string
+	HealthProbe        workload.HealthProbe
+	HealthCommand      []string
+	Files              []workload.FileRef
+}
+
+// normalizedStrings copies in into a non-nil slice so nil and empty
+// fingerprint equally.
+func normalizedStrings(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// normalizedEnv copies in into a non-nil map so nil and empty
+// fingerprint equally. JSON marshaling sorts map keys.
+func normalizedEnv(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	maps.Copy(out, in)
+	return out
+}
+
+// normalizedFiles copies in into a non-nil slice so nil and empty
+// fingerprint equally.
+func normalizedFiles(in []workload.FileRef) []workload.FileRef {
+	out := make([]workload.FileRef, len(in))
+	copy(out, in)
+	return out
+}
+
+// specFingerprint renders the start-relevant normalized spec content
+// for failed-start keying (see startFingerprintFields for the excluded
+// fields). A marshal failure falls back to the Go-syntax rendering of
+// the same normalized fields, still unique per distinct start-relevant
+// value and still blind to excluded fields.
+func specFingerprint(spec workload.Spec) string {
+	fields := startFingerprintFields{
+		Image:              spec.Image,
+		Command:            normalizedStrings(spec.Command),
+		Env:                normalizedEnv(spec.Env),
+		Resources:          spec.Resources,
+		ID:                 spec.ID,
+		Removed:            spec.Removed,
+		HostPort:           spec.HostPort,
+		ContainerPort:      spec.ContainerPort,
+		StopTimeoutSeconds: spec.StopTimeoutSeconds,
+		HealthAction:       spec.HealthAction,
+		HealthPath:         spec.HealthPath,
+		HealthProbe:        spec.HealthProbe,
+		HealthCommand:      normalizedStrings(spec.HealthCommand),
+		Files:              normalizedFiles(spec.Files),
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return fmt.Sprintf("%#v", fields)
+	}
+	return string(raw)
+}
+
+// noteFailedStart records one failed start as a placeholder exited
+// entry carrying the exponential backoff streak. The same spec keeps
+// escalating through backOff; a changed spec resets the streak, and a
+// real exited predecessor's streak carries into the placeholder.
+func noteFailedStart(running map[uuid.UUID]*WorkloadEntry, spec workload.Spec) {
+	key := specFingerprint(spec)
+	count := 1
+	old := running[spec.ID]
+	if old != nil && old.ExitStatus != nil {
+		if old.startFailed && old.specKey != key {
+			count = 1
+		} else {
+			count = old.restartCount + 1
+		}
+	}
+	now := clock.Now()
+	running[spec.ID] = &WorkloadEntry{
+		Spec:         spec,
+		ExitStatus:   &proc.ExitStatus{Code: -1, Err: errStartFailed},
+		startFailed:  true,
+		specKey:      key,
+		restartCount: count,
+		startedAt:    now,
+		exitedAt:     now,
+		restartAfter: now.Add(backOff(count)),
+	}
 }
 
 // stopOnDrift stops a running process whose spec differs from the
@@ -687,11 +1072,32 @@ func specDriftedRuntime(old, next workload.Spec) bool {
 }
 
 // handleExitedEntry processes an exited entry and reports whether to
-// start a fresh process now. An explicit spec update (ports, files, or
-// resources) drops policy but keeps the backoff: the operator ordered a
-// new spec, so a Never policy still restarts, but the normal cooldown
-// still paces a hot crash loop. Otherwise the restart policy decides.
+// start a fresh process now. A failed-start placeholder retries on its
+// backoff streak (a changed start-relevant spec resets it). An explicit
+// spec update (ports, files, or resources) drops policy but keeps the
+// backoff: the operator ordered a new spec, so a Never policy still
+// restarts, but the normal cooldown still paces a hot crash loop.
+// Otherwise the restart policy decides, with a recorded health-stop
+// intent reviving a graceful exit the health verdict caused.
+//
+// Failed-start retries ignore the restart policy, RestartNever
+// included, by design: a failed start is not a process exit. No
+// process ever ran, so there is nothing to leave stopped; the desired
+// spec is simply not yet converged (for example its blob has not
+// synced). Honoring Never here would strand that spec forever -
+// until an unrelated edit - and a missing blob arriving later would
+// never start the workload. Backoff still paces the retries, and once
+// a process does start and exit, the policy governs as usual.
 func handleExitedEntry(entry *WorkloadEntry, spec workload.Spec, running map[uuid.UUID]*WorkloadEntry, peerService *peerdiscovery.MemberService) bool {
+	if entry.startFailed {
+		if entry.specKey != specFingerprint(spec) {
+			return true
+		}
+		if entry.restartAfter.After(clock.Now()) {
+			return false
+		}
+		return true
+	}
 	if specDrifted(entry.Spec, spec) {
 		// Drift restarts ride the same cooldown as normal restarts.
 		// Without this a crash-looping workload that also drifted
@@ -709,8 +1115,25 @@ func handleExitedEntry(entry *WorkloadEntry, spec workload.Spec, running map[uui
 
 // evaluateRestart applies the restart policy to an exited entry. It
 // reports whether to start a new instance now, clearing the old entry
-// when policy allows. Cooling down or policy refusal both mean wait.
+// when policy allows. A health-stop intent revives regardless of the
+// exit code (the health verdict caused the stop), still subject to
+// backoff - unless the current spec says RestartNever. The intent was
+// recorded under the spec running at probe time; an operator edit to
+// Never after the health stop wins over the stale intent, which is
+// cleared so a later policy edit cannot resurrect it. Cooling down or
+// policy refusal both mean wait.
 func evaluateRestart(entry *WorkloadEntry, spec workload.Spec, running map[uuid.UUID]*WorkloadEntry, peerService *peerdiscovery.MemberService) bool {
+	if spec.Restart == workload.RestartNever {
+		entry.healthStopIntent = false
+		return false
+	}
+	if entry.healthStopIntent {
+		if entry.restartAfter.After(clock.Now()) {
+			return false
+		}
+		peerService.SetWorkloadCount(countLiveEntries(running))
+		return true
+	}
 	if !shouldRestartWorkload(spec.Restart, *entry.ExitStatus) {
 		return false // Restart policy dictates no restart; retain exited status entry.
 	}
@@ -759,26 +1182,29 @@ func stageWorkloadBinary(ctx context.Context, logger *logs.Logger, spec workload
 }
 
 // launchWorkloadProcess starts the staged binary, tracks the entry, and
-// records the running event. Start failures leave no entry behind, so
-// the next tick retries from a clean map.
-func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, binPath string, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View, sampler *node.Sampler) {
+// records the running event. It reports whether a process launched so
+// the caller can record failed-start backoff on failure.
+func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, binPath string, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View, sampler *node.Sampler) bool {
 	cfg, err := buildStartConfig(spec, binPath, sampler)
 	if err != nil {
 		logger.Error("start config refused", logs.Error(err), logs.String("workload_id", spec.ID.String()))
-		return
+		return false
 	}
-	launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
+	return launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
 }
 
 // launchWithConfig starts one staged config, tracks the entry, and
 // records the running event. Image and binary starts share this tail
-// so tracking, monitoring, and instance events stay identical.
-func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, cfg proc.StartConfig, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View) {
+// so tracking, monitoring, and instance events stay identical. It
+// reports whether a process launched. The fresh entry starts with a
+// clear health-stop intent and failed-start marker: only the restart
+// streak carries over from the exited predecessor.
+func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, cfg proc.StartConfig, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View) bool {
 	logger.Info("start workload process", logs.String("workload_id", spec.ID.String()), logs.Strings("args", cfg.Args), logs.Int("mem_mb", int(spec.Resources.MemoryMB)))
 	handle, err := launcher.Start(ctx, cfg)
 	if err != nil {
 		logger.Error("start process", logs.Error(err), logs.String("workload_id", spec.ID.String()))
-		return
+		return false
 	}
 
 	entry := WorkloadEntry{
@@ -790,7 +1216,8 @@ func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.La
 	// Carry the crash-loop streak across entry replacement: an
 	// exited predecessor's count escalates backOff until a run
 	// survives a minute, which resets the streak.
-	if old := running[spec.ID]; old != nil && old.ExitStatus != nil {
+	old := running[spec.ID]
+	if old != nil && old.ExitStatus != nil {
 		entry.restartCount = old.restartCount
 		if old.exitedAt.Sub(old.startedAt) > time.Minute {
 			entry.restartCount = 0
@@ -801,9 +1228,10 @@ func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.La
 
 	// Spawn background exit monitor so both natural process exits and forced shutdowns
 	// forward process termination events back to the main loop via exitEvents channel.
-	go monitorProcessExit(ctx, spec.ID, handle, exitEvents)
+	go monitorProcessExit(ctx, &entry, exitEvents)
 
 	recordInstanceEvent(ctx, logger, j, views, spec, nodeID, workload.StateRunning, handle.PID())
+	return true
 }
 
 // startProcess stages the spec and starts it on the host. Image specs
@@ -813,7 +1241,20 @@ func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.La
 // half-written set, and a missing blob (sync has not arrived) fails
 // the start so the next tick retries. A required blob that never
 // arrives blocks this workload forever by design; it must not start
-// without its files.
+// without its files. It reports whether a process launched.
+//
+// Residual risk, acknowledged: staging runs synchronously on the
+// RunLoop goroutine, so a slow or wedged stage fetch blocks every
+// other workload's reconcile tick and fast beat, exit handling, and
+// the shutdown entry (stopAllProcesses/drain) until the fetch returns
+// or ctx cancellation propagates into it. The tracked follow-up is an
+// async staging worker feeding completions back into the loop; until
+// then no stage-fetch watchdog is interposed: a total timeout could
+// abort a legitimate large pull, and a no-progress timeout cannot
+// tell wedged from merely slow (the SDK pulls to a temp file and the
+// destination appears only at the final rename, so a flat destination
+// size is not evidence of no progress; see waitStageFetch). The
+// failed-start backoff bounds retry rate, not a single wedged fetch.
 func startProcess(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -826,16 +1267,15 @@ func startProcess(
 	peerService *peerdiscovery.MemberService,
 	views []journalview.View,
 	sampler *node.Sampler,
-) {
+) bool {
 	stageDir, err := stageDirPath(spec.ID)
 	if err != nil {
 		logger.Error("stage dir for workload", logs.Error(err), logs.String("id", spec.ID.String()))
-		return
+		return false
 	}
 
 	if proc.IsImageDigest(spec.Image) {
-		startImageProcess(ctx, logger, j, nodeID, spec, stageDir, running, exitEvents, peerService, views, sampler)
-		return
+		return startImageProcess(ctx, logger, j, nodeID, spec, stageDir, running, exitEvents, peerService, views, sampler)
 	}
 	if strings.HasPrefix(strings.ToLower(spec.Image), "sha256:") {
 		logger.Error("malformed image digest, running binary path", logs.String("id", spec.ID.String()), logs.String("image", spec.Image))
@@ -843,31 +1283,44 @@ func startProcess(
 
 	binPath, ok := stageWorkloadBinary(ctx, logger, spec, stageDir)
 	if !ok {
-		return
+		return false
 	}
 
-	launchWorkloadProcess(ctx, logger, launcher, j, nodeID, spec, binPath, running, exitEvents, peerService, views, sampler)
+	return launchWorkloadProcess(ctx, logger, launcher, j, nodeID, spec, binPath, running, exitEvents, peerService, views, sampler)
 }
 
-// monitorProcessExit waits on Handle.Exited() and forwards the exit status to exitEvents.
-// A closed channel (producers close after the single send) delivers its
-// zero value at once, so a monitor starting after the exit still drains
-// without blocking.
+// monitorProcessExit is the sole receiver on the handle's one-value
+// Exited channel. It sets the entry's procExited flag before
+// forwarding, so the SIGKILL timer observes completion through the
+// flag and never competes for the channel (a competing receive could
+// steal the real status and leave this monitor forwarding the closed
+// channel's zero value). The forward send is detached from ctx
+// cancellation: daemon shutdown cancels ctx, and dropping the send
+// there would strand the exit record the drain is waiting for.
+// Instead the send selects on the loopDone channel carried in ctx
+// (see loopDoneKey), which RunLoop closes only when it returns, after
+// the drain: during the drain the channel is still open, so the
+// no-drop guarantee holds; after the loop returns, a monitor blocked
+// on a full exitEvents queue drops the send and exits instead of
+// leaking. Contexts without loopDone (tests) keep the blocking send.
+// A closed Exited channel (producers close after the single send)
+// delivers its value at once, so a monitor starting after the exit
+// still drains without blocking.
 func monitorProcessExit(
 	ctx context.Context,
-	id uuid.UUID,
-	handle proc.Handle,
+	entry *WorkloadEntry,
 	exitEvents chan<- ExitEvent,
 ) {
-	select {
-	case exitStatus := <-handle.Exited():
-		if exitEvents != nil {
-			select {
-			case exitEvents <- ExitEvent{WorkloadID: id, ExitStatus: exitStatus}:
-			case <-ctx.Done():
-			}
+	if entry == nil || entry.Handle == nil {
+		return
+	}
+	exitStatus := <-entry.Exited()
+	entry.procExited.Store(true)
+	if exitEvents != nil {
+		select {
+		case exitEvents <- ExitEvent{WorkloadID: entry.Spec.ID, ExitStatus: exitStatus}:
+		case <-loopDoneFrom(ctx):
 		}
-	case <-ctx.Done():
 	}
 }
 
@@ -881,10 +1334,12 @@ func stopTimeout(spec workload.Spec) time.Duration {
 }
 
 // stopWorkloadProcess initiates asynchronous shutdown of a host process by sending SIGTERM.
-// If SIGTERM times out after stopTimeout(spec), a SIGKILL fallback is sent
-// unless the target already exited: the timer watches the entry done
-// channel closed by handleExitEvent and cancels on early exit, so no
-// dead-handle signal fires and no PID-reuse risk remains.
+// If SIGTERM times out after stopTimeout(spec), a SIGKILL fallback is
+// sent unless the target already exited: the timer watches the entry
+// done channel closed by handleExitEvent and the monitor's procExited
+// flag, so an already-recorded exit never gets signaled. (A narrow
+// PID-reuse window between the fire-time check and the signal itself
+// remains; see armSigkill.)
 func stopWorkloadProcess(
 	logger *logs.Logger,
 	spec workload.Spec,
@@ -896,63 +1351,88 @@ func stopWorkloadProcess(
 	}
 
 	entry.Stopping = true
+	entry.stoppingSince = clock.Now()
 	if entry.done == nil {
 		entry.done = make(chan struct{})
 	}
-	done := entry.done
 	logger.Debug("stopping process", logs.String("id", spec.ID.String()))
-	if err := entry.Signal(syscall.SIGTERM); err != nil {
+	err := entry.Signal(syscall.SIGTERM)
+	if err != nil {
 		logger.Error("SIGTERM failed", logs.String("id", spec.ID.String()), logs.Error(err))
 	}
 
-	armSigkill(logger, spec.ID, entry.Handle, done, stopTimeout(spec))
+	armSigkill(logger, entry, stopTimeout(spec))
 }
 
 // armSigkill launches the background fallback timer for SIGKILL
 // escalation if SIGTERM times out. Detached from ctx on purpose: daemon
 // shutdown cancels ctx, and aborting the timer there would strand
 // SIGTERM-ignoring processes as orphans with no escalation. The timer
-// also watches done: a clean exit before the timeout cancels escalation,
-// so SIGKILL never fires at a dead handle or a recycled PID.
-func armSigkill(logger *logs.Logger, id uuid.UUID, handle proc.Handle, done <-chan struct{}, timeout time.Duration) {
+// watches entry.done (closed by handleExitEvent) and, at fire time,
+// entry.procExited (set by the monitor, the sole Exited receiver):
+// either completion cancels escalation, and this timer never receives
+// from Exited itself.
+//
+// Residual TOCTOU: between the fire-time completion check and
+// Signal(SIGKILL) the process can still exit and its PID be recycled,
+// so the SIGKILL can land on an unrelated reused PID. The check
+// narrows the window to that gap but cannot close it with PID-based
+// signaling. The proper fix lives in the proc layer: open a pidfd at
+// start (pidfd_open) and signal through it (pidfd_send_signal), which
+// pins the target process. That is out of scope here; flagged as a
+// follow-up in the proc package, not papered over in this timer.
+func armSigkill(logger *logs.Logger, entry *WorkloadEntry, timeout time.Duration) {
+	if entry == nil || entry.Handle == nil {
+		return
+	}
 	go func() {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 
-		select {
-		case <-done:
+		if !sigkillDue(entry, timer.C) {
 			return
-		case <-timer.C:
 		}
-		select {
-		case <-done:
-			return
-		default:
-		}
-		// Re-check the handle itself before escalating: done closes only
-		// when handleExitEvent records the exit, and a dropped monitor
-		// send (full queue at shutdown) leaves done open while the
-		// outcome already sits in the buffered Exited channel. Killing
-		// without this check could SIGKILL a recycled PID. The check is
-		// close-safe: handle channels close after the single send, so a
-		// closed channel returns its zero value at once and correctly
-		// suppresses the kill.
-		select {
-		case <-handle.Exited():
-			return
-		default:
-		}
-		logger.Warn("process SIGTERM timed out, sending SIGKILL", logs.String("id", id.String()))
-		if err := handle.Signal(syscall.SIGKILL); err != nil {
-			logger.Error("SIGKILL failed", logs.String("id", id.String()), logs.Error(err))
+		logger.Warn("process SIGTERM timed out, sending SIGKILL", logs.String("id", entry.Spec.ID.String()))
+		err := entry.Signal(syscall.SIGKILL)
+		if err != nil {
+			logger.Error("SIGKILL failed", logs.String("id", entry.Spec.ID.String()), logs.Error(err))
 		}
 	}()
 }
 
+// sigkillDue waits for the escalation timer and reports whether SIGKILL
+// is due: the recorded-done channel or the monitor's procExited flag
+// both cancel it. It never receives from the handle's Exited channel.
+func sigkillDue(entry *WorkloadEntry, timeout <-chan time.Time) bool {
+	done := entry.done
+	if done != nil {
+		select {
+		case <-done:
+			return false
+		case <-timeout:
+		}
+	} else {
+		<-timeout
+	}
+	if entry.procExited.Load() {
+		return false
+	}
+	if done != nil {
+		select {
+		case <-done:
+			return false
+		default:
+		}
+	}
+	return true
+}
+
 // shouldRestartWorkload determines if a workload should be restarted based on its restart policy and exit status.
+// The empty policy is the pre-field default and means RestartAlways,
+// matching submit validation, which accepts "" as always.
 func shouldRestartWorkload(policy workload.RestartPolicy, status proc.ExitStatus) bool {
 	switch policy {
-	case workload.RestartAlways:
+	case "", workload.RestartAlways:
 		return true
 	case workload.RestartOnFailure:
 		return status.Code != 0 || status.Err != nil
@@ -1183,7 +1663,8 @@ func recordInstanceEvent(
 	}
 
 	event := journal.NewEvent(nodeID, journalview.EventTypeWorkloadInstancePrefix+string(state), payload)
-	if err := journalview.RecordEvent(ctx, j, views, event); err != nil {
+	err = journalview.RecordEvent(ctx, j, views, event)
+	if err != nil {
 		logger.Error("record instance event", logs.Error(err))
 	}
 }

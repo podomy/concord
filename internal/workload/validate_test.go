@@ -80,6 +80,31 @@ func TestSpecValidateRejects(t *testing.T) {
 		{"empty command element", func(s *Spec) {
 			s.Command = []string{"/bin/x", ""}
 		}},
+		{"nul in command element", func(s *Spec) {
+			s.Command = []string{"/bin/x", "a\x00b"}
+		}},
+		{"long command element", func(s *Spec) {
+			s.Command = []string{strings.Repeat("a", 8193)}
+		}},
+		{"empty health command element on http probe", func(s *Spec) {
+			s.HealthProbe = HealthProbeHTTP
+			s.HealthCommand = []string{"/bin/x", ""}
+		}},
+		{"oversized health command on empty probe", func(s *Spec) {
+			s.HealthCommand = make([]string, 65)
+		}},
+		{"nul in health command element on tcp probe", func(s *Spec) {
+			s.HealthProbe = HealthProbeTCP
+			s.HealthCommand = []string{"a\x00b"}
+		}},
+		{"long health command element on exec probe", func(s *Spec) {
+			s.HealthProbe = HealthProbeExec
+			s.HealthCommand = []string{strings.Repeat("a", 8193)}
+		}},
+		{"oversized file path", func(s *Spec) {
+			s.Files = []FileRef{{Path: "/" + strings.Repeat("a", 4096), Digest: "sha256:" + strings.Repeat("a", 64)}}
+		}},
+		{"assignment epoch over cap", func(s *Spec) { s.AssignmentEpoch = MaxAssignmentEpoch + 1 }},
 		{"loader env override", func(s *Spec) { s.Env = map[string]string{"LD_PRELOAD": "/tmp/x.so"} }},
 		{"env key control bytes", func(s *Spec) { s.Env = map[string]string{"A\x00B": "x"} }},
 		{"env value control bytes", func(s *Spec) { s.Env = map[string]string{"A": "x\x7fy"} }},
@@ -145,6 +170,31 @@ func TestSpecValidatePortsPaired(t *testing.T) {
 	for _, spec := range half {
 		if err := spec.Validate(); err == nil {
 			t.Errorf("Validate(%+v) = nil, want error", spec)
+		}
+	}
+}
+
+// An epoch exactly at the cap is the terminal valid state: the
+// scheduler refuses to increment past it, so the stored spec stays
+// valid and readable instead of being skipped as invalid.
+func TestSpecValidateAssignmentEpochAtCap(t *testing.T) {
+	t.Parallel()
+
+	spec := Spec{ID: uuid.New(), Image: "x", AssignmentEpoch: MaxAssignmentEpoch}
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("epoch at cap rejected: %v", err)
+	}
+}
+
+// A well-formed health command validates on every probe type, not
+// only exec: presence alone triggers Command-shaped validation.
+func TestSpecValidateAcceptsWellFormedHealthCommand(t *testing.T) {
+	t.Parallel()
+
+	for _, probe := range []HealthProbe{"", HealthProbeHTTP, HealthProbeTCP, HealthProbeExec} {
+		spec := Spec{ID: uuid.New(), Image: "x", HealthProbe: probe, HealthCommand: []string{"/bin/true", "-q"}}
+		if err := spec.Validate(); err != nil {
+			t.Fatalf("probe %q with good health command rejected: %v", probe, err)
 		}
 	}
 }
