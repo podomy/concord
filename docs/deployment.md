@@ -199,3 +199,24 @@ exception: provision it with concord --mqtt-broker, which persists
 mqtt_broker into the same file (passing --mqtt-broker="" explicitly
 clears an existing value; omitting the flag is a no-op that leaves any
 existing value in place).
+
+Secure DDS is provisioned the same way, with one flag per path:
+--dds-security-cert and --dds-security-key for the discovery plane,
+--dds-security-hint-cert and --dds-security-hint-key for the hint
+plane, plus the shared --dds-security-ca, --dds-security-governance,
+--dds-security-permissions, and optional --dds-security-crl. The
+paths persist into config.json under dds_security; the daemon never
+reads the files at provisioning time. The two planes are separate
+DDS backends and each needs its own cert: sharing one cert across
+both collides the GUID prefix, so both pairs are required
+explicitly (never defaulted). Provision every required path in one
+invocation the first time: a partial set is rejected and nothing is
+stored. Later single-field edits (such as rotating one cert) work
+against the complete stored config. Passing a flag with an empty
+value clears that field; clearing every path together disables
+Secure DDS again. With security configured, a DDS backend that
+fails to build (missing files, bad certs) fails daemon startup
+instead of silently degrading to insecure hints or discovery.
+For exactly what Secure DDS conformance is claimed, what is not
+claimed, and the test evidence behind each claim, see
+docs/conformance.md.
