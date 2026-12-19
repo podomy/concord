@@ -5,9 +5,14 @@ package cn
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/netip"
+	"syscall"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 )
 
 // Invariants
@@ -17,7 +22,9 @@ import (
 // 3. Veth names are deterministic and short. veth-<first-8-of-workload-id>a
 // and veth-<first-8-of-workload-id>b fit the kernel's 15-character
 // IFNAMSIZ limit. a is the host side, b is the peer side.
-// 4. IP assignment happens outside the target namespace before veth is moved.
+// 4. IP assignment and the default route happen inside the
+// target namespace after veth is moved there: state added
+// before the move does not survive it.
 // 5. Cleanup removes both ends. The kernel deletes the peer end when its
 // namespace dies, but the host end must be explicitly removed.
 
@@ -41,35 +48,35 @@ func CreateVethPair(ctx context.Context, containerID string, namespacePID int) (
 	// Get the bridge.
 	bridgeLink, err := netlink.LinkByName(bridgeName)
 	if err != nil {
-		// The veth ends already exist, so a missing bridge would leak
-		// vethA on the host. Remove it best-effort before failing.
-		if delErr := DeleteLink(vethA); delErr != nil {
-			return "", fmt.Errorf("link by name: %w (cleanup %s: %w)", err, vethA, delErr)
-		}
-		return "", fmt.Errorf("link by name: %w", err)
+		return "", failCreateVeth("link by name", err, vethA, ipAndCIDRstring)
 	}
 
 	// Attach vethA to the bridge.
 	err = netlink.LinkSetMaster(vethALink, bridgeLink)
 	if err != nil {
-		// Same leak as above: the pair exists but is unattached.
-		if delErr := DeleteLink(vethA); delErr != nil {
-			return "", fmt.Errorf("link set master: %w (cleanup %s: %w)", err, vethA, delErr)
-		}
-		return "", fmt.Errorf("link set master: %w", err)
+		return "", failCreateVeth("link set master", err, vethA, ipAndCIDRstring)
 	}
 
 	// Bring the vethA link up.
 	err = netlink.LinkSetUp(vethALink)
 	if err != nil {
-		// Attached but down is still a leak once the container dies.
-		if delErr := DeleteLink(vethA); delErr != nil {
-			return "", fmt.Errorf("link set up: %w (cleanup %s: %w)", err, vethA, delErr)
-		}
-		return "", fmt.Errorf("link set up: %w", err)
+		return "", failCreateVeth("link set up", err, vethA, ipAndCIDRstring)
 	}
 
 	return ipAndCIDRstring, nil
+}
+
+// failCreateVeth cleans up after a post-setup CreateVethPair
+// failure: the allocated IP is released (deleting the host end
+// removes the pair) and the host end is removed best-effort, so
+// neither leaks into the unattended retry tick.
+func failCreateVeth(op string, err error, vethA, ipAndCIDR string) error {
+	ReleaseIP(ipAndCIDR)
+	delErr := DeleteLink(vethA)
+	if delErr != nil {
+		return fmt.Errorf("%s: %w (cleanup %s: %w)", op, err, vethA, delErr)
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 // findOrCreateVethLinkDevice returns the existing veth link or creates it
@@ -140,8 +147,6 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 		return nil, "", failVeth("link by name", vethA, err)
 	}
 
-	// Set the address for the link device / interface before putting it into the
-	// target namespace.
 	ipAndCIDRString, err := AllocateIP()
 	if err != nil {
 		return nil, "", failVeth("allocate ip", vethA, err)
@@ -153,25 +158,89 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 		ReleaseIP(ipAndCIDRString)
 		return nil, "", failVeth("netlink parse addr", vethA, err)
 	}
-	err = netlink.AddrAdd(vethBLink, addr)
-	if err != nil {
-		ReleaseIP(ipAndCIDRString)
-		return nil, "", failVeth("netlink addr add", vethA, err)
-	}
-
-	err = netlink.LinkSetUp(vethBLink)
-	if err != nil {
-		ReleaseIP(ipAndCIDRString)
-		return nil, "", failVeth("link set up B", vethA, err)
-	}
-
 	err = netlink.LinkSetNsPid(vethBLink, namespacePID)
 	if err != nil {
 		ReleaseIP(ipAndCIDRString)
 		return nil, "", failVeth("link set ns pid", vethA, err)
 	}
 
+	// Address and routes must be configured after the move, inside
+	// the target namespace: an address added to the link in this
+	// namespace does not survive the move (the kernel flushes
+	// inetdev state with the link), leaving the peer with no
+	// address and no route at all. Configuring after the move also
+	// installs the default route via the bridge gateway, the only
+	// exit off the connected /24 and the path the masquerade for
+	// outbound traffic already assumes.
+	err = configureContainerLink(namespacePID, vethB, addr, ipAndCIDRString)
+	if err != nil {
+		ReleaseIP(ipAndCIDRString)
+		return nil, "", failVeth("configure container link", vethA, err)
+	}
+
 	return vethALink, ipAndCIDRString, nil
+}
+
+// configureContainerLink brings dev up inside the namespace of
+// pid, assigns addr, and adds a default route via the bridge
+// gateway (the .1 address of the container /24, the address
+// CreateBridge assigns). The netlink handle is bound to that
+// namespace at creation, so the configuration lands there without
+// entering it on this thread.
+func configureContainerLink(pid int, dev string, addr *netlink.Addr, ipCIDR string) error {
+	gateway, err := bridgeGateway(ipCIDR)
+	if err != nil {
+		return err
+	}
+	nsHandle, err := netns.GetFromPid(pid)
+	if err != nil {
+		return fmt.Errorf("open container netns: %w", err)
+	}
+	defer func() {
+		_ = nsHandle.Close() //nolint:errcheck // best-effort ns handle close
+	}()
+	handle, err := netlink.NewHandleAt(nsHandle)
+	if err != nil {
+		return fmt.Errorf("netlink handle at container netns: %w", err)
+	}
+	defer func() { handle.Close() }()
+	link, err := handle.LinkByName(dev)
+	if err != nil {
+		return fmt.Errorf("link %s in container netns: %w", dev, err)
+	}
+	err = handle.LinkSetUp(link)
+	if err != nil {
+		return fmt.Errorf("link set up %s in container netns: %w", dev, err)
+	}
+	err = handle.AddrAdd(link, addr)
+	if err != nil && !errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("addr add %s dev %s in container netns: %w", addr, dev, err)
+	}
+	route := &netlink.Route{
+		LinkIndex: link.Attrs().Index,
+		Gw:        gateway,
+	}
+	err = handle.RouteAdd(route)
+	if err != nil && !errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("route add default via %s dev %s: %w", gateway, dev, err)
+	}
+	return nil
+}
+
+// bridgeGateway derives the bridge gateway address from a
+// container CIDR: the .1 address of its /24 (see CreateBridge).
+func bridgeGateway(ipCIDR string) (net.IP, error) {
+	addr, ok := parsePoolAddr(ipCIDR)
+	if !ok {
+		return nil, fmt.Errorf("parse container ip %q", ipCIDR)
+	}
+	b := addr.As4()
+	b[3] = 1
+	gateway, ok := netip.AddrFromSlice(b[:])
+	if !ok {
+		return nil, fmt.Errorf("bridge gateway from %q", ipCIDR)
+	}
+	return net.IP(gateway.AsSlice()), nil
 }
 
 // failVeth wraps an interior veth failure with best-effort vethA cleanup.

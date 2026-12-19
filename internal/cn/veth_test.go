@@ -32,6 +32,23 @@ func TestVethHostNameEndsDiffer(t *testing.T) {
 	}
 }
 
+// The default-route gateway is the .1 address of the container
+// /24, matching the bridge address CreateBridge assigns.
+func TestBridgeGateway(t *testing.T) {
+	t.Parallel()
+
+	gateway, err := bridgeGateway("10.0.7.42/24")
+	if err != nil {
+		t.Fatalf("bridgeGateway: %v", err)
+	}
+	if got := gateway.String(); got != "10.0.7.1" {
+		t.Fatalf("gateway = %s, want 10.0.7.1", got)
+	}
+	if _, err := bridgeGateway("not-a-cidr"); err == nil {
+		t.Fatal("bridgeGateway accepted garbage input")
+	}
+}
+
 func TestVethHostNameShortID(t *testing.T) {
 	name := VethHostName("test-veth", VethA)
 	if !strings.HasPrefix(name, "veth-") {

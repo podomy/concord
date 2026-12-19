@@ -116,6 +116,7 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 		return nil, fmt.Errorf("start workload %s: empty binary path", cfg.ID)
 	}
 	cmd := exec.CommandContext(ctx, cfg.BinPath, cfg.Args...) //nolint:gosec // BinPath is the staged workload binary from a content-addressed digest, argv from the workload spec
+	cmd.SysProcAttr = hostProcAttr()
 	cmd.Dir = cfg.Dir
 	cmd.Env = append(os.Environ(), cfg.Env...)
 	if cfg.Stdout != nil {
