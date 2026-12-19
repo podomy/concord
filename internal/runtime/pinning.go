@@ -79,12 +79,24 @@ func newKeyPinner(
 }
 
 // Verify checks a presented Noise parcel: CA signature first, so an unsigned
-// key is never pinned, then the pin table.
+// key is never pinned, then shape checks, then the pin table. The shape
+// checks run before the first-seen branch so an over-cap generation, short
+// key, or nil node can never be admitted by pinning nothing.
 func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64, pub, sig []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.verify(id, generation, pub, sig); err != nil {
+	err := p.verify(id, generation, pub, sig)
+	if err != nil {
 		return fmt.Errorf("verify peer %s generation %d: %w", id, generation, err)
+	}
+	if id == uuid.Nil {
+		return fmt.Errorf("peer presents no node id at generation %d", generation)
+	}
+	if len(pub) != 32 {
+		return fmt.Errorf("peer %s presents a %d-byte key at generation %d, want 32", id, len(pub), generation)
+	}
+	if generation > journalview.MaxPinGeneration {
+		return fmt.Errorf("peer %s presents generation %d over maximum %d", id, generation, uint64(journalview.MaxPinGeneration))
 	}
 
 	pinned, err := p.pins.Get(ctx, id)
@@ -94,10 +106,6 @@ func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64,
 
 	if pinned == nil {
 		return p.pin(ctx, id, generation, pub, "peer key pinned")
-	}
-
-	if generation > journalview.MaxPinGeneration {
-		return fmt.Errorf("peer %s presents generation %d over maximum %d", id, generation, uint64(journalview.MaxPinGeneration))
 	}
 
 	if generation > pinned.Generation {
@@ -121,11 +129,21 @@ func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64,
 	return nil
 }
 
-// pin records a first sight or rotation and admits the peer.
+// pin records a first sight or rotation and admits the peer only once the
+// pin is verifiably stored: recording success alone proves nothing if the
+// view skipped the pin.
 func (p *KeyPinner) pin(ctx context.Context, id uuid.UUID, generation uint64, pub []byte, message string) error {
 	pin := journalview.KeyPin{NodeID: id, PublicKey: pub, Generation: generation}
-	if err := journalview.RecordKeyPin(ctx, p.journal, p.views, p.selfID, pin); err != nil {
+	err := journalview.RecordKeyPin(ctx, p.journal, p.views, p.selfID, pin)
+	if err != nil {
 		return fmt.Errorf("record key pin: %w", err)
+	}
+	stored, err := p.pins.Get(ctx, id)
+	if err != nil {
+		return fmt.Errorf("pinned keys lookup after pin: %w", err)
+	}
+	if stored == nil || stored.Generation != generation || subtle.ConstantTimeCompare(stored.PublicKey, pub) != 1 {
+		return fmt.Errorf("peer %s key pin at generation %d was not stored", id, generation)
 	}
 
 	p.logger.Info(message,

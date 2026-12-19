@@ -4,10 +4,15 @@
 package dnsserver
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/miekg/dns"
@@ -269,8 +274,110 @@ func TestStopAfterStart(t *testing.T) {
 	Stop()
 }
 
-// Oversize answers truncate with TC set instead of fragmenting: no TCP
-// fallback exists.
+// freePortAddr reserves then releases a port, returning its addr for
+// rebinding tests.
+func freePortAddr(t *testing.T) string {
+	t.Helper()
+	var listenCfg net.ListenConfig
+	probe, err := listenCfg.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe listen: %v", err)
+	}
+	portAddr := probe.Addr().String()
+	err = probe.Close()
+	if err != nil {
+		t.Fatalf("probe close: %v", err)
+	}
+	return portAddr
+}
+
+// startStopLoopRebinds runs Start then immediate Stop on the same
+// port, asserting every iteration rebinds. Before Start waited for
+// NotifyStartedFunc, a Stop before ActivateAndServe marked started
+// was a miekg no-op and leaked the serve goroutines on the port.
+func startStopLoopRebinds(t *testing.T, iterations int) {
+	t.Helper()
+	portAddr := freePortAddr(t)
+	for i := range iterations {
+		ctx, cancel := context.WithCancel(context.Background())
+		err := Start(ctx, nil, logs.NewNop(), portAddr)
+		if err != nil {
+			cancel()
+			t.Fatalf("iteration %d start on %s: %v", i, portAddr, err)
+		}
+		Stop()
+		cancel()
+	}
+}
+
+func TestStartImmediateStopRebindLoop(t *testing.T) {
+	startStopLoopRebinds(t, 20)
+	Stop()
+}
+
+// Single-producer scheduling is the worst case for the old race: the
+// serve goroutines may not run at all between Start returning and
+// Stop shutting down.
+func TestStartImmediateStopRebindSingleProc(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+	startStopLoopRebinds(t, 20)
+	Stop()
+}
+
+// TestWaitBothStartedDrainsPendingServeError proves the post-started
+// drain: when both transports have signalled started but a serve
+// error is already pending (miekg fires NotifyStartedFunc, then a
+// shutdown-closed listener fails the serve), waitBothStarted fails
+// instead of reporting a started-but-dead server. The channels are
+// preloaded, so the test is deterministic and needs no scheduling
+// race. A cancelled context after both started also fails, and the
+// clean control case still succeeds.
+func TestWaitBothStartedDrainsPendingServeError(t *testing.T) {
+	t.Parallel()
+
+	closedStarted := func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+
+	boom := errors.New("serve boom")
+	serveErr := make(chan error, 2)
+	serveErr <- boom
+	err := waitBothStarted(context.Background(), closedStarted(), closedStarted(), serveErr)
+	if err == nil {
+		t.Fatal("waitBothStarted with pending serve error after both started succeeded, want failure")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("waitBothStarted error = %v, want it to wrap %v", err, boom)
+	}
+
+	serveErr = make(chan error, 2)
+	serveErr <- nil
+	err = waitBothStarted(context.Background(), closedStarted(), closedStarted(), serveErr)
+	if err == nil {
+		t.Fatal("waitBothStarted with pending nil serve exit after both started succeeded, want failure")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = waitBothStarted(ctx, closedStarted(), closedStarted(), make(chan error, 2))
+	if err == nil {
+		t.Fatal("waitBothStarted with cancelled ctx after both started succeeded, want failure")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitBothStarted error = %v, want it to wrap context.Canceled", err)
+	}
+
+	err = waitBothStarted(context.Background(), closedStarted(), closedStarted(), make(chan error, 2))
+	if err != nil {
+		t.Fatalf("waitBothStarted clean control: %v", err)
+	}
+}
+
+// Oversize answers truncate with TC set instead of fragmenting; the
+// client completes them over TCP (see TestSocketTCPFallbackComplete).
 func TestTruncateToFit(t *testing.T) {
 	t.Parallel()
 
@@ -350,11 +457,12 @@ func TestServeDNSQuestionCount(t *testing.T) {
 
 // stubResponseWriter captures the reply for ServeDNS unit tests.
 type stubResponseWriter struct {
-	msg *dns.Msg
+	msg    *dns.Msg
+	remote net.Addr
 }
 
 func (s *stubResponseWriter) LocalAddr() net.Addr  { return nil }
-func (s *stubResponseWriter) RemoteAddr() net.Addr { return nil }
+func (s *stubResponseWriter) RemoteAddr() net.Addr { return s.remote }
 func (s *stubResponseWriter) WriteMsg(m *dns.Msg) error {
 	s.msg = m
 	return nil
@@ -364,3 +472,177 @@ func (s *stubResponseWriter) Close() error                { return nil }
 func (s *stubResponseWriter) TsigStatus() error           { return nil }
 func (s *stubResponseWriter) TsigTimersOnly(bool)         {}
 func (s *stubResponseWriter) Hijack()                     {}
+
+// manyAliveNodes builds n alive members with distinct IDs and overlay
+// addresses for truncation and fallback tests.
+func manyAliveNodes(n int) []peerdiscovery.Node {
+	nodes := make([]peerdiscovery.Node, 0, n)
+	for i := range n {
+		id := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1))
+		addr := netip.MustParseAddrPort(fmt.Sprintf("10.0.0.%d:7946", i+2))
+		nodes = append(nodes, peerdiscovery.Node{ID: id, Address: addr, State: peerdiscovery.NodeStateAlive})
+	}
+	return nodes
+}
+
+// A higher truncation limit (EDNS-sized) keeps more answers under TC.
+func TestTruncateToFitLimit(t *testing.T) {
+	t.Parallel()
+
+	msg := &dns.Msg{}
+	for range 40 {
+		msg.Answer = append(msg.Answer, &dns.SRV{
+			Hdr:    dns.RR_Header{Name: "x.", Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: 60},
+			Target: "f7daefa1-a223-4480-a1ca-3b8b07e7472e.concord.local.",
+			Port:   7946,
+		})
+	}
+	truncateToFitLimit(msg, 4096)
+	if msg.Len() > 4096 {
+		t.Fatalf("len = %d, want <= 4096", msg.Len())
+	}
+}
+
+// Over TCP the handler never truncates: all 50 SRV answers survive.
+func TestServeDNSOverTCPNotTruncated(t *testing.T) {
+	t.Parallel()
+
+	h := &handler{membersFn: func() ([]peerdiscovery.Node, error) {
+		return manyAliveNodes(50), nil
+	}}
+	req := &dns.Msg{}
+	req.SetQuestion(peerdiscovery.DNSService+".", dns.TypeSRV)
+	w := &stubResponseWriter{remote: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}}
+	h.ServeDNS(w, req)
+	if w.msg == nil {
+		t.Fatal("no reply written")
+	}
+	if w.msg.Truncated {
+		t.Fatal("TCP reply truncated")
+	}
+	if len(w.msg.Answer) != 50 || len(w.msg.Extra) != 50 {
+		t.Fatalf("answers=%d extra=%d, want 50/50", len(w.msg.Answer), len(w.msg.Extra))
+	}
+}
+
+// EDNS requests over TCP still get an OPT record in the reply: the
+// transport does not suppress EDNS negotiation.
+func TestServeDNSOverTCPWithEDNSIncludesOPT(t *testing.T) {
+	t.Parallel()
+
+	h := &handler{membersFn: func() ([]peerdiscovery.Node, error) {
+		return manyAliveNodes(50), nil
+	}}
+	req := &dns.Msg{}
+	req.SetQuestion(peerdiscovery.DNSService+".", dns.TypeSRV)
+	req.SetEdns0(4096, false)
+	w := &stubResponseWriter{remote: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}}
+	h.ServeDNS(w, req)
+	if w.msg == nil {
+		t.Fatal("no reply written")
+	}
+	if w.msg.Truncated {
+		t.Fatal("TCP EDNS reply truncated")
+	}
+	opt := w.msg.IsEdns0()
+	if opt == nil {
+		t.Fatalf("TCP EDNS reply missing OPT record, extra=%d", len(w.msg.Extra))
+	}
+	if len(w.msg.Answer) != 50 {
+		t.Fatalf("answers=%d, want 50", len(w.msg.Answer))
+	}
+}
+
+// Socket-level TC fallback: with 50 members the UDP SRV answer truncates
+// with TC set, and the same query over TCP on the same port completes
+// with every member.
+func TestSocketTCPFallbackComplete(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	h := &handler{membersFn: func() ([]peerdiscovery.Node, error) {
+		return manyAliveNodes(50), nil
+	}}
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	tc, err := lc.Listen(ctx, "tcp", pc.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: h}
+	tcpSrv := &dns.Server{Listener: tc, Handler: h}
+	go func() { _ = udpSrv.ActivateAndServe() }() //nolint:errcheck // test server; shutdown below reports
+	go func() { _ = tcpSrv.ActivateAndServe() }() //nolint:errcheck // test server; shutdown below reports
+	t.Cleanup(func() {
+		_ = udpSrv.Shutdown() //nolint:errcheck // test teardown
+		_ = tcpSrv.Shutdown() //nolint:errcheck // test teardown
+	})
+
+	serverAddr := pc.LocalAddr().String()
+
+	udpClient := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
+	req := &dns.Msg{}
+	req.SetQuestion(peerdiscovery.DNSService+".", dns.TypeSRV)
+	udpReply, _, err := udpClient.Exchange(req, serverAddr)
+	if err != nil {
+		t.Fatalf("udp exchange: %v", err)
+	}
+	if !udpReply.Truncated {
+		t.Fatalf("udp reply not truncated (answers=%d len=%d)", len(udpReply.Answer), udpReply.Len())
+	}
+	if len(udpReply.Answer) >= 50 {
+		t.Fatalf("udp reply complete despite cap: %d answers", len(udpReply.Answer))
+	}
+
+	tcpClient := &dns.Client{Net: "tcp", Timeout: 5 * time.Second}
+	tcpReply, _, err := tcpClient.Exchange(req, serverAddr)
+	if err != nil {
+		t.Fatalf("tcp exchange: %v", err)
+	}
+	if tcpReply.Truncated {
+		t.Fatal("tcp reply truncated")
+	}
+	if len(tcpReply.Answer) != 50 || len(tcpReply.Extra) != 50 {
+		t.Fatalf("tcp answers=%d extra=%d, want 50/50 complete", len(tcpReply.Answer), len(tcpReply.Extra))
+	}
+}
+
+// Start binds TCP and UDP on the same requested port: both answer
+// (SERVFAIL here, nil member service) on that port.
+func TestStartBindsTCPAndUDPOnSamePort(t *testing.T) {
+	// Reserve then release a port so Start gets a known one.
+	var listenCfg net.ListenConfig
+	probe, err := listenCfg.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe listen: %v", err)
+	}
+	portAddr := probe.Addr().String()
+	err = probe.Close()
+	if err != nil {
+		t.Fatalf("probe close: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = Start(ctx, nil, logs.NewNop(), portAddr)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer Stop()
+
+	for _, network := range []string{"udp", "tcp"} {
+		client := &dns.Client{Net: network, Timeout: 5 * time.Second}
+		req := &dns.Msg{}
+		req.SetQuestion(peerdiscovery.DNSService+".", dns.TypeSRV)
+		reply, _, err := client.Exchange(req, portAddr)
+		if err != nil {
+			t.Fatalf("%s exchange on same port: %v", network, err)
+		}
+		if reply.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("%s rcode = %d, want SERVFAIL from nil-service handler", network, reply.Rcode)
+		}
+	}
+}

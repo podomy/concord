@@ -142,7 +142,8 @@ func (s *Sampler) SampleWorkload(id uuid.UUID, cpuTotal, memUsageBytes, memLimit
 	if memLimitBytes > 0 {
 		sample.MemPercent = percentOf(memUsageBytes, memLimitBytes)
 	}
-	if prev, ok := s.prev[id]; ok && now.After(prev.at) && cpuTotal >= prev.cpuTotal {
+	prev, ok := s.prev[id]
+	if ok && now.After(prev.at) && cpuTotal >= prev.cpuTotal {
 		ns := now.Sub(prev.at).Nanoseconds()
 		if ns > 0 {
 			// Nanoseconds of CPU over nanoseconds of wall clock: over 100
@@ -231,7 +232,8 @@ func (s *Sampler) RecordPosition(pos geo.Point) {
 	s.mu.Lock()
 	s.lastFix = pos
 	s.haveFix = true
-	if last, ok := s.path.last(); ok && geo.DistanceKM(last.Pos, pos) < trailMoveKM {
+	last, ok := s.path.last()
+	if ok && geo.DistanceKM(last.Pos, pos) < trailMoveKM {
 		s.mu.Unlock()
 		return
 	}

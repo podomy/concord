@@ -107,10 +107,13 @@ func attachHintBus(
 	}
 	if brokerURL == "" {
 		logger.Debug("mqtt hint bus off, no broker provisioned")
-	} else if mqtt, err := openHintMQTTBackend(runCtx, participant, brokerURL); err != nil {
-		logger.Warn("mqtt hint bus unavailable", logs.Error(err))
 	} else {
-		backends = append(backends, mqtt)
+		mqtt, err := openHintMQTTBackend(runCtx, participant, brokerURL)
+		if err != nil {
+			logger.Warn("mqtt hint bus unavailable", logs.Error(err))
+		} else {
+			backends = append(backends, mqtt)
+		}
 	}
 	if len(backends) == 0 {
 		logger.Warn("hint bus unavailable, ticker only")

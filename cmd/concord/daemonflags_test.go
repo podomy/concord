@@ -88,7 +88,9 @@ func TestParseDaemonFlagsForms(t *testing.T) {
 }
 
 // --mqtt-broker provisions the MQTT broker URL and defaults to empty,
-// which leaves the MQTT discovery source off.
+// which leaves the MQTT discovery source off. Explicitly given (even
+// empty) is tracked separately so --mqtt-broker "" can clear a
+// previously provisioned broker.
 func TestParseDaemonFlagsMQTTBroker(t *testing.T) {
 	t.Parallel()
 
@@ -99,6 +101,9 @@ func TestParseDaemonFlagsMQTTBroker(t *testing.T) {
 	if got.mqttBroker != "" {
 		t.Fatalf("expected empty broker default, got %q", got.mqttBroker)
 	}
+	if got.mqttBrokerSet {
+		t.Fatal("absent --mqtt-broker marked as set")
+	}
 
 	got, err = parseDaemonFlags([]string{"--mqtt-broker", "mqtt://broker:1883"})
 	if err != nil {
@@ -107,6 +112,9 @@ func TestParseDaemonFlagsMQTTBroker(t *testing.T) {
 	if got.mqttBroker != "mqtt://broker:1883" {
 		t.Fatalf("expected broker URL, got %q", got.mqttBroker)
 	}
+	if !got.mqttBrokerSet {
+		t.Fatal("explicit --mqtt-broker not marked set")
+	}
 
 	got, err = parseDaemonFlags([]string{"--mqtt-broker=mqtt://broker:1883"})
 	if err != nil {
@@ -114,6 +122,22 @@ func TestParseDaemonFlagsMQTTBroker(t *testing.T) {
 	}
 	if got.mqttBroker != "mqtt://broker:1883" {
 		t.Fatalf("expected broker URL in equals form, got %q", got.mqttBroker)
+	}
+}
+
+// An explicitly empty --mqtt-broker (either form) is set-but-empty, so
+// startup provisions the clear instead of skipping the flag.
+func TestParseDaemonFlagsMQTTBrokerExplicitEmpty(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{{"--mqtt-broker", ""}, {"--mqtt-broker="}} {
+		got, err := parseDaemonFlags(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.mqttBroker != "" || !got.mqttBrokerSet {
+			t.Fatalf("explicit empty broker = %+v, want empty and set", got)
+		}
 	}
 }
 

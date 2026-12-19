@@ -41,11 +41,14 @@ func attachBusDiscovery(
 
 	if brokerURL == "" {
 		logger.Debug("mqtt discovery off, no broker provisioned")
-	} else if mqtt, err := peerdiscovery.OpenMQTTBusDiscovery(runCtx, logger, nodeID, selfAddr, brokerURL); err != nil {
-		logger.Warn("mqtt discovery unavailable", logs.Error(err))
 	} else {
-		sources = append(sources, mqtt)
-		discovered = append(discovered, mqtt)
+		mqtt, err := peerdiscovery.OpenMQTTBusDiscovery(runCtx, logger, nodeID, selfAddr, brokerURL)
+		if err != nil {
+			logger.Warn("mqtt discovery unavailable", logs.Error(err))
+		} else {
+			sources = append(sources, mqtt)
+			discovered = append(discovered, mqtt)
+		}
 	}
 
 	return sources, func() {
@@ -78,7 +81,8 @@ func collectBusCandidates(
 ) []netip.AddrPort {
 	var out []netip.AddrPort
 	for _, src := range discoverySources {
-		if updater, ok := src.(selfEndpointTracker); ok {
+		updater, ok := src.(selfEndpointTracker)
+		if ok {
 			updater.UpdateSelfAddr(localAddress)
 		}
 		addrs, err := src.Resolve(ctx)

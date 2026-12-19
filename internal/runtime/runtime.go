@@ -211,7 +211,8 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 		logger,
 		sampler,
 	)
-	if err := ipcServer.Start(runCtx, ""); err != nil {
+	err = ipcServer.Start(runCtx, "")
+	if err != nil {
 		abort()
 		return fmt.Errorf("start local ipc server: %w", err)
 	}
@@ -247,10 +248,12 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 	// Shutdown order: loops already observe ctx cancel, then DNS stop,
 	// then stores (deferred), then network (deferred last). Stop is
 	// idempotent and safe when Start never ran.
-	dnsserver.Stop()
+	dnsserver.Stop() //nolint:contextcheck // Stop takes no context; ctx is already done here by design
 	return nil
 }
 
+// initNodeConfig loads the node config, minting an identity when none
+// exists, and defaults an unset memberlist bind to 0.0.0.0:7946.
 func initNodeConfig() (*node.NodeConfig, error) {
 	nodeConfig, err := node.LoadOrCreateNodeConfig()
 	if err != nil {
@@ -297,11 +300,14 @@ func closeTrackLog(logger *logs.Logger, track *node.TrackLog) {
 	if track == nil {
 		return
 	}
-	if err := track.Close(); err != nil {
+	err := track.Close()
+	if err != nil {
 		logger.Warn("close track log", logs.Error(err))
 	}
 }
 
+// teardownNetworking removes WireGuard tunnels, the cn bridge, and the
+// masquerade rule, logging each failure instead of stopping at the first.
 func teardownNetworking(logger *logs.Logger) {
 	// Clean up wireguard tunnels.
 	err := cn.TeardownAllTunnels(logger)
@@ -328,6 +334,8 @@ func teardownNetworking(logger *logs.Logger) {
 	}
 }
 
+// setupNetwork creates the cn bridge for nodeIndex, which also installs
+// the masquerade rule for the overlay subnet.
 func setupNetwork(ctx context.Context, nodeIndex int) error {
 	// Create the bridge, which also sets up the masquerade rule for the
 	// 10.0.0.0/16 overlay subnet. The single SetupMasquerade call inside
@@ -464,6 +472,9 @@ func startWorkloadInfrastructure(
 	return ocireg, nil
 }
 
+// startWorkloadAndNetwork resolves the node subnet index, sets up the
+// overlay network, starts workload infrastructure, and launches the
+// WireGuard tunnel manager loop.
 func startWorkloadAndNetwork(
 	ctx context.Context,
 	nodeID uuid.UUID,
@@ -528,6 +539,9 @@ func startWorkloadAndNetwork(
 	return ocireg, nil
 }
 
+// nodeIndex returns this node's deterministic subnet index from the
+// sorted memberlist, failing when the node is absent instead of
+// silently sharing another node's subnet.
 func nodeIndex(
 	ctx context.Context,
 	nodeID uuid.UUID,
@@ -555,6 +569,8 @@ func nodeIndex(
 	return idx, nil
 }
 
+// startTransport starts the Noise sync transport server for this node's
+// parcel and returns the client peersync dials through.
 func startTransport(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -674,6 +690,7 @@ func prepareNoiseIdentity(nodeConfig node.NodeConfig) (transport.StaticKey, peer
 	return static, identity, nil
 }
 
+// closeStores closes the kv store and the journal store, logging each failure.
 func closeStores(logger *logs.Logger, st *stores) {
 	err := st.kv.Close()
 	if err != nil {
@@ -685,6 +702,7 @@ func closeStores(logger *logs.Logger, st *stores) {
 	}
 }
 
+// shutdownPeerService shuts down the memberlist peer service, logging failure.
 func shutdownPeerService(
 	logger *logs.Logger,
 	ps *peerdiscovery.MemberService,
@@ -698,6 +716,8 @@ func shutdownPeerService(
 	}
 }
 
+// shutdownIPCServer gracefully shuts down the IPC server under a bounded
+// context detached from the cancelled run context, logging failure.
 func shutdownIPCServer(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -714,6 +734,8 @@ func shutdownIPCServer(
 	}
 }
 
+// setupViews builds the journal materialized views over the kv store
+// and rebuilds them by replaying the journal.
 func setupViews(
 	ctx context.Context,
 	kv *kvstore.KVStore,
@@ -771,11 +793,13 @@ func runDiscoveryLoop(
 
 // refreshAnchors reloads the anchor list from node config for this
 // discovery round, so reprovisioned anchors take effect without a
-// restart. Load failures fall back to the boot list. Position no longer
-// reloads here: live fixes arrive over IPC (SetPosition), persist to
-// config for the next boot, and the file is never polled.
+// restart. Load failures fall back to the boot list. Load-only: a missing
+// or damaged file must never mint or repair identity from a poll loop.
+// Position no longer reloads here: live fixes arrive over IPC
+// (SetPosition), persist to config for the next boot, and the file is
+// never polled for position.
 func refreshAnchors(logger *logs.Logger, fallbackAnchors []node.AnchorEntry) []node.AnchorEntry {
-	config, err := node.LoadOrCreateNodeConfig()
+	config, err := node.LoadNodeConfig()
 	if err != nil {
 		logger.Warn("reload node config for anchors", logs.Error(err))
 		return fallbackAnchors
@@ -878,7 +902,8 @@ func discoverAndJoin(
 	// never used past the first round's fallback.
 	liveAnchors := refreshAnchors(logger, anchors)
 	pos := sampler.LastPosition()
-	if err := peerService.Publish(); err != nil {
+	err := peerService.Publish()
+	if err != nil {
 		logger.Debug("publish metadata", logs.Error(err))
 	}
 
@@ -943,7 +968,8 @@ func dedupeAddrs(addrs []netip.AddrPort) []netip.AddrPort {
 	seen := make(map[netip.AddrPort]struct{}, len(addrs))
 	out := make([]netip.AddrPort, 0, len(addrs))
 	for _, addr := range addrs {
-		if _, ok := seen[addr]; ok {
+		_, ok := seen[addr]
+		if ok {
 			continue
 		}
 		seen[addr] = struct{}{}
@@ -983,6 +1009,8 @@ func filterJoinCandidates(
 	return out
 }
 
+// startMDNSAdvertise starts mDNS advertisement for this node and returns
+// the stop function that shuts it down.
 func startMDNSAdvertise(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -1007,6 +1035,8 @@ func startMDNSAdvertise(
 	}, nil
 }
 
+// startOCIRegistry creates the embedded OCI registry, installs the peer
+// registry token when one is present, and starts serving it.
 func startOCIRegistry(
 	ctx context.Context,
 	nodeID uuid.UUID,
@@ -1018,7 +1048,8 @@ func startOCIRegistry(
 	if err != nil {
 		return nil, fmt.Errorf("oci registry new: %w", err)
 	}
-	if token := peerService.RegistryToken(); len(token) > 0 {
+	token := peerService.RegistryToken()
+	if len(token) > 0 {
 		ocireg.SetAuthToken(token)
 	}
 	err = ocireg.Start(ctx, peerService, logger, bg)
@@ -1031,6 +1062,8 @@ func startOCIRegistry(
 	return ocireg, nil
 }
 
+// startPeerService starts the memberlist peer service for this node and
+// verifies its local address before returning it.
 func startPeerService(
 	logger *logs.Logger,
 	nodeConfig *node.NodeConfig,
