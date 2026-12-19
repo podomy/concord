@@ -116,11 +116,15 @@ endpoint shapes live in docs/ipc.md.
 Size, secrets, garbage: documented, not solved
 
 - Size. Capped per layer, not unbounded: one blob upload caps at
-  32 GiB on the wire and streams to disk in the daemon; bytes held
-  fully in RAM cap at 32 MiB (raw reads), so large files sync as
-  chunks and never sit resident; staged files cap at 32 GiB total
-  per workload. The journal stays pointers-only either way. Store
-  growth inside those caps is disk planning. The distribution
+  32 GiB on the wire and streams to disk in the daemon; daemon raw
+  reads held fully in RAM cap at 32 MiB, so sync and stage move
+  large files as chunks instead of holding them resident in the
+  daemon. The pushing client is the exception: the CLI reads the
+  whole --file into memory before Push, so pusher RAM grows with
+  the file and stays the operator's sizing problem. Staged files
+  cap at 32 GiB total per workload. The journal stays
+  pointers-only either way. Store growth inside those caps is disk
+  planning. The distribution
   doctrine still applies to large models: stage at the depot, pre-warm
   while charging, stagger rollouts (docs/deployment.md).
 - Secrets. Blobs replicate in plaintext to every node over peer
