@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -177,7 +178,8 @@ func probeDimension(ctx context.Context, withNet bool) ([]string, error) {
 	if err == nil {
 		return nil, nil
 	}
-	if hostErr, ok := errors.AsType[*HostError](err); ok {
+	hostErr, isHostErr := errors.AsType[*HostError](err)
+	if isHostErr {
 		return hostErr.Lacking, nil
 	}
 	return nil, err
@@ -216,18 +218,33 @@ func probeCloneCached(ctx context.Context, withNet bool) error {
 	return err
 }
 
+// probeTimeout bounds every probe exec (clone probes and the
+// systemctl delegation query) regardless of the caller's deadline:
+// a wedged probe child must not hold a probe lock or a Start caller
+// indefinitely. It always derives from the caller's context, so an
+// earlier caller deadline still wins.
+const probeTimeout = 5 * time.Second
+
+// probeContext derives a short-timeout context for one probe exec.
+func probeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, probeTimeout)
+}
+
 // probeCloneOnce execs a probe child under the candidate clone flags.
 // The child exits 0 from the re-exec init before doing any work, so
 // this tests clone, id mapping, and self-exec only.
 func probeCloneOnce(ctx context.Context, withNet bool) (error, bool) {
-	cmd := exec.CommandContext(ctx, "/proc/self/exe")
+	probeCtx, cancel := probeContext(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, "/proc/self/exe")
 	cmd.Env = []string{markerInit + "=1", markerProbe + "=1"}
 	cmd.SysProcAttr = cloneAttr(withNet)
 	err := cmd.Run()
 	if err == nil {
 		return nil, true
 	}
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+	exitErr, isExitErr := errors.AsType[*exec.ExitError](err)
+	if isExitErr {
 		return fmt.Errorf("sandbox: probe child exited with %d (init contract breach): %w", exitErr.ExitCode(), err), false
 	}
 	name := "namespaces"
@@ -444,7 +461,8 @@ func (s *impl) prepareLaunch(ctx context.Context) (string, bool, *cgroupLease, a
 	s.mu.Unlock()
 	if s.startAborted() {
 		if lease != nil {
-			if derr := lease.delete(); derr == nil {
+			derr := lease.delete()
+			if derr == nil {
 				s.mu.Lock()
 				s.lease = nil
 				s.mu.Unlock()
@@ -467,6 +485,13 @@ func (s *impl) buildInitConfig(rootAbs string, stageRoot bool, mode accountingMo
 		StageRoot:   stageRoot,
 		DenyNetwork: !s.spec.Network,
 		LastCap:     probeLastCap(),
+	}
+	// Record this process's network namespace so the init child can
+	// prove a DenyNetwork launch really left it (see
+	// validateDenyNetwork). Zero on stat failure fails closed there.
+	hostNetNS, inoErr := netNSInode()
+	if inoErr == nil {
+		cfg.HostNetNSInode = hostNetNS
 	}
 	if mode == accountingRlimits && s.spec.MemoryBytes > 0 {
 		cfg.LateRlimits = []rlimitValue{{Resource: int(syscall.RLIMIT_AS), Cur: s.spec.MemoryBytes, Max: s.spec.MemoryBytes}}
@@ -541,14 +566,19 @@ func (s *impl) launchInit(ctx context.Context, cmd *exec.Cmd, cfg initConfig, le
 	s.cmd = cmd
 	s.mu.Unlock()
 
+	// claim arbitrates the cancel-vs-launched race: exactly one side
+	// wins the pending-to-terminal CAS. The watcher claims aborted
+	// before killing; exchangeConfig claims launched the moment the
+	// payload exec is proven. A plain bool load/store race let a
+	// cancel that passed the load check kill a payload Start was
+	// about to report as running.
+	var claim launchClaim
 	stopWatch := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			select {
-			case <-stopWatch:
+			if !claim.claimAborted() {
 				return
-			default:
 			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill() //nolint:errcheck // aborting the in-flight start only; watcher stops at launch return
@@ -558,21 +588,50 @@ func (s *impl) launchInit(ctx context.Context, cmd *exec.Cmd, cfg initConfig, le
 	}()
 	defer close(stopWatch)
 
-	err = s.migrateLease(cmd, lease, cfgW, statusR)
+	err = s.migrateLease(cmd, lease, cfgW, statusR, &claim)
 	if err != nil {
 		return err
 	}
-	return s.exchangeConfig(ctx, cmd, cfg, cfgW, statusR)
+	err = s.exchangeConfig(ctx, cmd, cfg, cfgW, statusR, &claim)
+	return err
+}
+
+// Launch claim states: pending wins exactly one transition.
+const (
+	launchPending int32 = iota
+	launchLaunched
+	launchAborted
+)
+
+// launchClaim is the CAS state machine arbitrating the launch watcher
+// against exchangeConfig.
+type launchClaim struct {
+	state atomic.Int32
+}
+
+// claimLaunched transitions pending to launched, reporting whether
+// this caller won the claim.
+func (c *launchClaim) claimLaunched() bool {
+	return c.state.CompareAndSwap(launchPending, launchLaunched)
+}
+
+// claimAborted transitions pending to aborted, reporting whether
+// this caller won the claim.
+func (c *launchClaim) claimAborted() bool {
+	return c.state.CompareAndSwap(launchPending, launchAborted)
 }
 
 // migrateLease moves the init child into its cgroup lease when the
-// lease did not clone it in. On failure it kills and reaps the init.
-func (s *impl) migrateLease(cmd *exec.Cmd, lease *cgroupLease, cfgW, statusR *os.File) error {
+// lease did not clone it in. On failure it claims aborted, then kills
+// and reaps the init (the watcher may already have claimed aborted
+// and killed; this path remains the sole reaper).
+func (s *impl) migrateLease(cmd *exec.Cmd, lease *cgroupLease, cfgW, statusR *os.File, claim *launchClaim) error {
 	if lease == nil || lease.useCgroupFD() {
 		return nil
 	}
 	err := lease.migrate(cmd.Process.Pid)
 	if err != nil {
+		claim.claimAborted()
 		s.killAndReapInit(cmd)
 		closeIgnoredFile(cfgW)
 		closeIgnoredFile(statusR)
@@ -582,9 +641,12 @@ func (s *impl) migrateLease(cmd *exec.Cmd, lease *cgroupLease, cfgW, statusR *os
 }
 
 // exchangeConfig streams the JSON config while draining the status
-// pipe, then classifies the outcome. On failure the caller kills
-// and reaps through killAndReapInit.
-func (s *impl) exchangeConfig(ctx context.Context, cmd *exec.Cmd, cfg initConfig, cfgW, statusR *os.File) error {
+// pipe, then classifies the outcome. On proven payload exec it claims
+// launched before returning; losing that claim to the watcher means
+// the payload was aborted under it, so it kills/reaps and returns the
+// context error instead of reporting a running payload. On failure
+// it claims aborted and kills/reaps through killAndReapInit.
+func (s *impl) exchangeConfig(ctx context.Context, cmd *exec.Cmd, cfg initConfig, cfgW, statusR *os.File, claim *launchClaim) error {
 	writeDone := make(chan error, 1)
 	go func() {
 		encErr := json.NewEncoder(cfgW).Encode(cfg)
@@ -600,8 +662,17 @@ func (s *impl) exchangeConfig(ctx context.Context, cmd *exec.Cmd, cfg initConfig
 
 	err := classifyInitStatus(status, readErr, encErr, ctx.Err())
 	if err == nil {
-		return nil
+		if claim.claimLaunched() {
+			return nil
+		}
+		s.killAndReapInit(cmd)
+		ctxErr := ctx.Err()
+		if ctxErr != nil {
+			return fmt.Errorf("sandbox: init interrupted: %w", ctxErr)
+		}
+		return fmt.Errorf("sandbox: launch aborted: %w", context.Canceled)
 	}
+	claim.claimAborted()
 	s.killAndReapInit(cmd)
 	if errors.Is(err, errInitDied) && s.startAborted() {
 		return errStartAborted //nolint:wrapcheck // plain sentinel, no wrap target
@@ -668,7 +739,8 @@ func (s *impl) reap(cmd *exec.Cmd) (ExitStatus, error) {
 	if err == nil {
 		return ExitStatus{Code: 0}, nil
 	}
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+	exitErr, isExitErr := errors.AsType[*exec.ExitError](err)
+	if isExitErr {
 		ws, ok := exitErr.Sys().(syscall.WaitStatus)
 		if ok && ws.Signaled() {
 			return ExitStatus{Code: 128 + int(ws.Signal()), Signaled: true, Signal: ws.Signal()}, nil
@@ -717,10 +789,12 @@ func (s *impl) Wait() (ExitStatus, error) {
 		stats.MemoryKills = kills
 	}
 	if lease != nil {
+		// The payload outcome above is never masked by lease cleanup:
+		// a leaf that refuses removal (processes still draining) keeps
+		// s.lease set so a later Destroy retries the delete, while
+		// Wait reports the reap itself. Converting a clean exit into
+		// an error here made callers retry or misreport dead payloads.
 		derr := lease.delete()
-		if derr != nil && err == nil {
-			err = derr
-		}
 		if derr == nil {
 			s.mu.Lock()
 			s.lease = nil

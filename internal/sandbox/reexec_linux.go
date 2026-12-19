@@ -54,17 +54,21 @@ type rlimitValue struct {
 // initConfig is the JSON document streamed to the init child on the
 // config pipe. Field set is the whole launch contract.
 type initConfig struct {
-	WorkDir     string        `json:"workdir"`
-	Cmd         string        `json:"cmd"`
-	Args        []string      `json:"args"`
-	Env         []string      `json:"env"`
-	Root        string        `json:"root"`
-	StageRoot   bool          `json:"stage_root"`
-	DenyNetwork bool          `json:"deny_network"`
-	LateRlimits []rlimitValue `json:"late_rlimits,omitempty"`
-	PidsMaxFile string        `json:"pids_max_file,omitempty"`
-	PidsMax     int           `json:"pids_max,omitempty"`
-	LastCap     int           `json:"last_cap"`
+	WorkDir     string   `json:"workdir"`
+	Cmd         string   `json:"cmd"`
+	Args        []string `json:"args"`
+	Env         []string `json:"env"`
+	Root        string   `json:"root"`
+	StageRoot   bool     `json:"stage_root"`
+	DenyNetwork bool     `json:"deny_network"`
+	// HostNetNSInode is the parent process network namespace inode
+	// from /proc/self/ns/net, so the init child can fail closed when
+	// a DenyNetwork launch still shares the host namespace.
+	HostNetNSInode uint64        `json:"host_netns_inode,omitempty"`
+	LateRlimits    []rlimitValue `json:"late_rlimits,omitempty"`
+	PidsMaxFile    string        `json:"pids_max_file,omitempty"`
+	PidsMax        int           `json:"pids_max,omitempty"`
+	LastCap        int           `json:"last_cap"`
 }
 
 // init is the re-exec takeover. When the marker env is present this
@@ -96,7 +100,8 @@ func runInit() {
 	err = composeInit(cfg)
 	if err != nil {
 		class := statusFailedText
-		if refusal, ok := errors.AsType[*composeRefusalError](err); ok && refusal != nil {
+		refusal, isRefusal := errors.AsType[*composeRefusalError](err)
+		if isRefusal && refusal != nil {
 			class = statusRefusedText
 		}
 		reportInitFailure(statusFD, statusOK, class, err)
