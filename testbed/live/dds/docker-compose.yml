@@ -1,0 +1,29 @@
+# Best-effort foreign CycloneDDS peer for the DDS live gate.
+#
+# There is no maintained eclipse-cyclonedds image (pull returns
+# repository-does-not-exist), so this reuses the ROS Jazzy desktop
+# image the weld testbed works from. Those images ship without the
+# python cyclonedds module (verified: import fails), so the command
+# pip-installs it on start and needs network access. Host networking
+# is required: SPDP multicast cannot cross a bridged network.
+#
+#   docker compose -f testbed/live/dds/docker-compose.yml --profile cyclone up -d
+#   CONCORD_TESTBED_DDS=1 go test -count=1 -timeout 10m ./testbed/live/dds/
+#
+# Unverified end to end at commit time; see package doc.
+services:
+  cyclone-peer:
+    image: osrf/ros:jazzy-desktop-full
+    container_name: concord-cyclone
+    network_mode: host
+    profiles: ["cyclone"]
+    volumes:
+      - ./cyclone_peer.py:/testbed/cyclone_peer.py:ro
+    command:
+      - sh
+      - -c
+      - >-
+        python3 -c 'import cyclonedds' ||
+        pip install --quiet cyclonedds;
+        exec python3 /testbed/cyclone_peer.py
+        --mode spdp --domain 93 --duration 3600s
