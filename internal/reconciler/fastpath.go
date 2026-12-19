@@ -25,9 +25,9 @@ import (
 	"github.com/podomy/concord/internal/workload"
 )
 
-// fastTickInterval is the local health beat. It runs an order of magnitude
-// faster than the 5s reconcile tick because dead processes and failed health
-// checks need millisecond-to-second reactions, not convergent ones. The fast
+// fastTickInterval is the local health beat. It runs faster than the 1s
+// reconcile tick because dead processes and failed health checks need
+// millisecond-to-second reactions, not convergent ones. The fast
 // beat reads local state only and never schedules, places, or syncs.
 const fastTickInterval = 500 * time.Millisecond
 

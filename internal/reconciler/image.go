@@ -88,18 +88,54 @@ func startImageProcess(
 	views []journalview.View,
 	sampler *node.Sampler,
 ) bool {
+	// The ignored-files warning lives in stageImageWorkload (the
+	// single choke point both this wrapper and the tick prefetch
+	// path call), so it emits exactly once here.
+	rootfs, imgCfg, _, ok := stageImageWorkload(ctx, logger, spec, stageDir)
+	if !ok {
+		return false
+	}
+	return launchStagedImage(ctx, logger, j, nodeID, spec, rootfs, imgCfg, running, exitEvents, peerService, views, sampler)
+}
+
+// stageImageWorkload stages one image spec into stageDir (or reuses
+// the per-digest cache) and reports the rootfs, the image config,
+// and whether the rootfs came from cache. Stage failures log exactly
+// as the old inline path did: refusals as errors, fetch and assemble
+// misses at Debug so the next tick retries. The bool reports ok.
+func stageImageWorkload(ctx context.Context, logger *logs.Logger, spec workload.Spec, stageDir string) (string, blob.ImageConfig, bool, bool) {
 	if len(spec.Files) > 0 {
 		logger.Warn("image workload ignores staged files", logs.String("id", spec.ID.String()), logs.Int("file_count", len(spec.Files)))
 	}
-	rootfs, imgCfg, err := stageImageRootfs(ctx, logger, spec, stageDir)
+	rootfs, imgCfg, cached, err := stageImageRootfsCached(ctx, logger, spec, stageDir)
 	if err != nil {
 		if isImageRefusal(err) {
 			logger.Error("image config refused", logs.String("id", spec.ID.String()), logs.Error(err))
 		} else {
 			logger.Debug("stage image, retrying next tick", logs.String("id", spec.ID.String()), logs.Error(err))
 		}
-		return false
+		return "", blob.ImageConfig{}, false, false
 	}
+	return rootfs, imgCfg, cached, true
+}
+
+// launchStagedImage builds the sandboxed start config from a staged
+// rootfs and image config, then launches through the shared tail. It
+// reports whether a process launched, for failed-start backoff.
+func launchStagedImage(
+	ctx context.Context,
+	logger *logs.Logger,
+	j journal.Journal,
+	nodeID uuid.UUID,
+	spec workload.Spec,
+	rootfs string,
+	imgCfg blob.ImageConfig,
+	running map[uuid.UUID]*WorkloadEntry,
+	exitEvents chan<- ExitEvent,
+	peerService *peerdiscovery.MemberService,
+	views []journalview.View,
+	sampler *node.Sampler,
+) bool {
 	cfg, err := buildImageStartConfig(spec, imgCfg, sampler)
 	if err != nil {
 		logger.Error("image start config", logs.Error(err), logs.String("id", spec.ID.String()))
@@ -243,13 +279,24 @@ func ensureImageWorkDir(rootfs, workdir string) error {
 // marked as refusals; a fetch or assemble miss nudges the blob syncer
 // with the digests known so far.
 func stageImageRootfs(ctx context.Context, logger *logs.Logger, spec workload.Spec, stageDir string) (string, blob.ImageConfig, error) {
+	rootfs, imgCfg, _, err := stageImageRootfsCached(ctx, logger, spec, stageDir)
+	return rootfs, imgCfg, err
+}
+
+// stageImageRootfsCached is stageImageRootfs plus a report of whether
+// the returned rootfs came from the per-digest cache instead of a
+// fresh assembly under stageDir. Manifest and config still fetch and
+// validate on every call; only the layer fetch and extract are
+// skipped on a cache hit. See assembleImageLayersCached for why
+// sharing one assembled tree across specs is safe.
+func stageImageRootfsCached(ctx context.Context, logger *logs.Logger, spec workload.Spec, stageDir string) (string, blob.ImageConfig, bool, error) {
 	err := refuseImageExecProbe(spec)
 	if err != nil {
-		return "", blob.ImageConfig{}, refuseImage(err)
+		return "", blob.ImageConfig{}, false, refuseImage(err)
 	}
 	err = os.MkdirAll(stageDir, 0o700)
 	if err != nil {
-		return "", blob.ImageConfig{}, fmt.Errorf("image stage dir: %w", err)
+		return "", blob.ImageConfig{}, false, fmt.Errorf("image stage dir: %w", err)
 	}
 	// A failed stage must not leave a half-built tree: the next tick
 	// retries from a clean stage dir, and stale content would pile up
@@ -265,55 +312,78 @@ func stageImageRootfs(ctx context.Context, logger *logs.Logger, spec workload.Sp
 		if !isImageRefusal(err) {
 			ensureWantedImageBlobs(ctx, logger, spec.ID, []string{spec.Image})
 		}
-		return "", blob.ImageConfig{}, err
+		return "", blob.ImageConfig{}, false, err
 	}
 	if isFileArtifactManifest(manifest) {
-		return "", blob.ImageConfig{}, refuseImage(fmt.Errorf("image manifest %s: file digest, not image manifest", spec.Image))
+		return "", blob.ImageConfig{}, false, refuseImage(fmt.Errorf("image manifest %s: file digest, not image manifest", spec.Image))
 	}
 	imgCfg, configRaw, err := fetchImageConfig(ctx, manifest, stageDir)
 	if err != nil {
 		if !isImageRefusal(err) {
 			ensureWantedImageBlobs(ctx, logger, spec.ID, []string{spec.Image, manifest.Config.Digest})
 		}
-		return "", blob.ImageConfig{}, err
+		return "", blob.ImageConfig{}, false, err
 	}
-	rootfs, err := finishImageStage(ctx, logger, spec, manifest, imgCfg, configRaw, stageDir)
+	rootfs, cached, err := finishImageStage(ctx, logger, spec, manifest, imgCfg, configRaw, stageDir)
 	if err != nil {
-		return "", blob.ImageConfig{}, err
+		if cached {
+			evictCorruptedImageCache(logger, spec, stageDir)
+		}
+		return "", blob.ImageConfig{}, false, err
 	}
 	failed = false
-	return rootfs, imgCfg, nil
+	return rootfs, imgCfg, cached, nil
+}
+
+// evictCorruptedImageCache removes the published cache entry for
+// spec's digest. A cache hit that fails post-assembly checks
+// (entrypoint or workdir) is a corrupted tree: evicting it makes
+// the next retry reassemble fresh instead of refusing the same
+// broken tree forever. Best-effort: a failed eviction only delays
+// the heal to a later tick.
+func evictCorruptedImageCache(logger *logs.Logger, spec workload.Spec, stageDir string) {
+	cacheDir, _, cacheOK := imageCachePaths(spec.Image, stageDir)
+	if !cacheOK {
+		return
+	}
+	removeErr := os.RemoveAll(cacheDir)
+	if removeErr != nil {
+		logger.Debug("evict corrupted image cache", logs.String("id", spec.ID.String()), logs.Error(removeErr))
+	}
 }
 
 // finishImageStage checks runtime policy, resolves the entrypoint,
-// assembles layers, and verifies the staged entrypoint exists. Layer
-// misses nudge the blob syncer; refusals are marked permanent.
-func finishImageStage(ctx context.Context, logger *logs.Logger, spec workload.Spec, manifest blob.ImageManifest, imgCfg blob.ImageConfig, configRaw []byte, stageDir string) (string, error) {
+// assembles layers (or reuses the digest cache), and verifies the
+// staged entrypoint exists. Layer misses nudge the blob syncer;
+// refusals are marked permanent. The bool reports a cache hit and
+// is preserved on post-assembly failures so the caller can evict a
+// corrupted cache tree (see stageImageRootfsCached).
+func finishImageStage(ctx context.Context, logger *logs.Logger, spec workload.Spec, manifest blob.ImageManifest, imgCfg blob.ImageConfig, configRaw []byte, stageDir string) (string, bool, error) {
 	err := checkImageRuntimePolicy(imgCfg)
 	if err != nil {
-		return "", refuseImage(err)
+		return "", false, refuseImage(err)
 	}
 	argv, err := proc.ResolveImageCommand(spec.Command, imgCfg.Config.Entrypoint, imgCfg.Config.Cmd)
 	if err != nil {
-		return "", refuseImage(fmt.Errorf("image entrypoint: %w", err))
+		return "", false, refuseImage(fmt.Errorf("image entrypoint: %w", err))
 	}
-	rootfs, err := assembleImageLayers(ctx, manifest, configRaw, stageDir)
+	rootfs, cached, err := assembleImageLayersCached(ctx, manifest, configRaw, stageDir, spec.Image)
 	if err != nil {
 		if errors.Is(err, proc.ErrBundleInvalid) {
-			return "", refuseImage(err)
+			return "", false, refuseImage(err)
 		}
 		ensureWantedImageBlobs(ctx, logger, spec.ID, imageMissDigests(spec, manifest))
-		return "", err
+		return "", false, err
 	}
 	err = ensureImageWorkDir(rootfs, imgCfg.Config.WorkingDir)
 	if err != nil {
-		return "", refuseImage(err)
+		return "", cached, refuseImage(err)
 	}
 	err = checkImageEntrypointExists(rootfs, argv)
 	if err != nil {
-		return "", refuseImage(err)
+		return "", cached, refuseImage(err)
 	}
-	return rootfs, nil
+	return rootfs, cached, nil
 }
 
 // refuseImageExecProbe fails closed on exec probes for image workloads.
@@ -746,6 +816,162 @@ func assembleImageLayers(ctx context.Context, manifest blob.ImageManifest, confi
 		return "", fmt.Errorf("assemble image rootfs: %w", err)
 	}
 	return out, nil
+}
+
+// imageCacheDirName holds assembled rootfs trees keyed by manifest
+// digest under the stages parent dir. imageCacheCompleteName marks a
+// fully published cache entry: the marker lands in the temp dir
+// before the rename that publishes the entry, so a hit never serves
+// a half-assembled tree.
+//
+// Entries are retained per digest for the node lifetime, and the
+// operator reclaims space by cleaning the stages dir. Hit
+// detection is presence-only (marker plus rootfs dir), so
+// corruption inside a published tree surfaces only at the
+// post-assembly entrypoint check, which evicts the entry for a
+// fresh reassembly (see stageImageRootfsCached).
+const (
+	imageCacheDirName      = "image-cache"
+	imageCacheCompleteName = ".complete"
+)
+
+// imageCachePaths returns the cache dir and cached rootfs path for
+// one manifest digest, or ok false when the digest does not validate
+// (callers then stage per-spec exactly as before). The cache parent
+// is the stage dir's parent, which in production is the shared
+// stages dir and in tests the per-test temp root.
+func imageCachePaths(specImage, stageDir string) (string, string, bool) {
+	hex, err := blob.VerifyDigest(specImage)
+	if err != nil {
+		return "", "", false
+	}
+	cacheDir := filepath.Join(filepath.Dir(stageDir), imageCacheDirName, hex)
+	return cacheDir, filepath.Join(cacheDir, imageRootfsName), true
+}
+
+// imageCacheHit reports whether the cache entry at cacheDir is
+// complete: marker file present and the rootfs dir in place. Both
+// arrive together through the publish rename, so any other state
+// (crash mid-assembly, losing publish race) reads as a miss.
+func imageCacheHit(cacheDir, rootfs string) bool {
+	fi, err := os.Stat(filepath.Join(cacheDir, imageCacheCompleteName))
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	fi, err = os.Stat(rootfs)
+	return err == nil && fi.IsDir()
+}
+
+// imageCacheTempMaxAge bounds how long a "<hex>.tmp-*" assembly
+// temp may sit in the cache parent before a later assemble sweeps
+// it. A crash mid-assembly leaks the temp (the deferred cleanup
+// never runs); ten minutes is far past any legitimate publish,
+// while concurrent publishers younger than the bound stay
+// untouched. A var so tests can shrink it without Chtimes tricks
+// where needed; production keeps the 10m bound.
+var imageCacheTempMaxAge = 10 * time.Minute
+
+// sweepStaleImageCacheTemps removes stale "<hex>.tmp-*" assembly
+// temps (any digest's temp names) from cacheParent, best-effort.
+// Fresh temps are untouched, so a concurrent publisher still
+// assembling is never swept. Every failure (unreadable parent,
+// vanished entry, failed removal) is ignored: the sweep is
+// hygiene, never a reason to fail a stage.
+func sweepStaleImageCacheTemps(cacheParent string) {
+	entries, err := os.ReadDir(cacheParent)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-imageCacheTempMaxAge)
+	for _, entry := range entries {
+		if !strings.Contains(entry.Name(), ".tmp-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(cacheParent, entry.Name())) //nolint:errcheck // best-effort stale temp sweep
+	}
+}
+
+// assembleImageLayersCached assembles manifest layers into the
+// per-digest cache on first use and reuses the published tree after
+// that. Sharing one tree across specs is safe because the sandbox
+// never writes it: the init child overmounts the root with a tmpfs
+// when staging is needed and remounts every bind read-only after
+// the pivot (see internal/sandbox compose), so payload writes land
+// nowhere on the host tree. Host-side, the reconciler only stats the
+// tree and ensures the workdir exists, both idempotent. The bool
+// reports a cache hit.
+//
+// Cache trouble never fails a start: an unusable cache parent falls
+// back to the per-spec assembly under stageDir. Concurrent misses
+// for one digest assemble into distinct temp dirs and publish by
+// rename; the loser discards its temp and reuses the winner tree.
+// Entries are retained for the node lifetime (one per digest), so a
+// resubmitted digest hits even after its specs are removed.
+func assembleImageLayersCached(ctx context.Context, manifest blob.ImageManifest, configRaw []byte, stageDir, specImage string) (string, bool, error) {
+	cacheDir, cachedRootfs, cacheOK := imageCachePaths(specImage, stageDir)
+	if !cacheOK {
+		rootfs, err := assembleImageLayers(ctx, manifest, configRaw, stageDir)
+		return rootfs, false, err
+	}
+	cacheParent := filepath.Dir(cacheDir)
+	if imageCacheHit(cacheDir, cachedRootfs) {
+		sweepStaleImageCacheTemps(cacheParent)
+		return cachedRootfs, true, nil
+	}
+	err := os.MkdirAll(cacheParent, 0o700)
+	if err != nil {
+		rootfs, aerr := assembleImageLayers(ctx, manifest, configRaw, stageDir)
+		return rootfs, false, aerr
+	}
+	sweepStaleImageCacheTemps(cacheParent)
+	tmpDir, err := os.MkdirTemp(cacheParent, filepath.Base(cacheDir)+".tmp-*")
+	if err != nil {
+		rootfs, aerr := assembleImageLayers(ctx, manifest, configRaw, stageDir)
+		return rootfs, false, aerr
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(tmpDir) //nolint:errcheck // best-effort cleanup of a losing or failed cache temp
+		}
+	}()
+	_, err = assembleImageLayers(ctx, manifest, configRaw, tmpDir)
+	if err != nil {
+		return "", false, err
+	}
+	marker := filepath.Join(tmpDir, imageCacheCompleteName)
+	err = os.WriteFile(marker, []byte("ok\n"), 0o600)
+	if err != nil {
+		return "", false, fmt.Errorf("image cache marker: %w", err)
+	}
+	err = os.Rename(tmpDir, cacheDir)
+	if err != nil {
+		if imageCacheHit(cacheDir, cachedRootfs) {
+			return cachedRootfs, true, nil
+		}
+		// Something occupies cacheDir but it is not a usable
+		// hit (a marker corrupted into a directory, a partial
+		// tree from a crashed publish): evict it and retry the
+		// rename once. A second failure falls through to the
+		// publish error below.
+		removeErr := os.RemoveAll(cacheDir)
+		if removeErr != nil {
+			return "", false, fmt.Errorf("image cache publish: %w", err)
+		}
+		err = os.Rename(tmpDir, cacheDir)
+		if err != nil {
+			return "", false, fmt.Errorf("image cache publish: %w", err)
+		}
+	}
+	published = true
+	return cachedRootfs, false, nil
 }
 
 // toBundleLayers converts manifest descriptors to bundle layers.

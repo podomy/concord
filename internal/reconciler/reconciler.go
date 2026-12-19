@@ -23,12 +23,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/blob"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord-sdk/fileart"
@@ -203,6 +205,17 @@ func wantedFileDigests(spec workload.Spec) []string {
 // keeps the 5s bound.
 var shutdownDrainBound = 5 * time.Second
 
+// slowTickInterval is the reconcile tick: it bounds assignment and
+// start quantization, because scheduleWorkloads (leader only) and
+// reconcileTick both run only on this tick (hints wake peersync pulls,
+// but starts still wait for the next tick). At 1s the bound is 1s
+// instead of the old 5s. Schedule and reconcile are in-memory scans
+// over local views, cheap at bench scale (3 nodes, tens of workloads);
+// in production with large views the fivefold tick rate costs real CPU
+// (one full scan per second per node), so a larger fleet may want a
+// longer interval or event-driven wakeups instead.
+const slowTickInterval = 1 * time.Second
+
 // loopDoneKey carries the RunLoop lifetime channel in the loop
 // context. It closes only when RunLoop returns, after the shutdown
 // drain, which is strictly later than ctx cancellation: monitors
@@ -261,7 +274,7 @@ func RunLoop(
 	// mismatch warns once per index pair, not once per tick.
 	driftState := &subnetDriftState{}
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(slowTickInterval)
 	defer ticker.Stop()
 
 	// The fast beat checks local health; the slow beat converges the world.
@@ -532,13 +545,271 @@ func reconcileTick(
 		return
 	}
 
-	specs := specsByID(workloadSpecs)
+	// Plan phase (sequential): every non-start decision runs here in
+	// list order, exactly as the old interleaved loop did, except the
+	// starts themselves. starting records specs already planned this
+	// tick so a duplicate list entry never dispatches twice and a
+	// dependent sees its dependency as running. See planWorkloadSpec.
+	byID := specsByID(workloadSpecs)
+	starting := make(map[uuid.UUID]bool)
+	var toStart []workload.Spec
 	for _, spec := range workloadSpecs {
-		reconcileWorkloadSpec(ctx, logger, nodeID, launcher, j, spec, running, blocked, exitEvents, peerService, views, sampler, specs)
+		if starting[spec.ID] {
+			continue
+		}
+		if planWorkloadSpec(ctx, logger, nodeID, j, spec, running, blocked, peerService, views, byID, starting) {
+			toStart = append(toStart, spec)
+			starting[spec.ID] = true
+		}
 	}
 	pruneBlocked(blocked, workloadSpecs)
 
+	// Stage phase (parallel): fetch and assemble every planned spec
+	// before any start. This is a batch barrier: the slowest stage
+	// delays every launch this tick, even though staging itself runs
+	// concurrently. Shutdown bounds the barrier by
+	// prefetchShutdownGrace on the ctx-done path only (see
+	// prefetchStages). Failures stay per-spec: the sequential start
+	// phase records the failed-start placeholder and the next tick
+	// retries.
+	staged := prefetchStages(ctx, logger, toStart)
+
+	// Start phase (sequential): launches run one at a time in plan
+	// order over the prefetched results. Parallel launches were
+	// tried and reverted in the vendored tree: concurrent sandbox
+	// starts share cgroup lease and probe machinery whose contention
+	// is not proven by bench evidence, and one sandbox start is
+	// mount-and-clone bound at a few tens of milliseconds, so staging
+	// parallelism (the fetch and extract bulk) carries the win
+	// without it.
+	// failedLaunches records specs that did not launch this tick
+	// (stage failure, launch failure, stale planned spec, or a
+	// dependent suppressed behind one of those). A dependent planned
+	// behind a failed dependency must not launch this tick: its
+	// dependency gate passed on starting-set intent, not on launch
+	// success. Suppressed dependents get no placeholder here; the
+	// next tick's plan sees the dependency's placeholder (or live
+	// entry, if it recovered) and gates normally.
+	failedLaunches := make(map[uuid.UUID]bool)
+	for _, one := range staged {
+		if ctx.Err() != nil {
+			// Cancelled mid-tick: stop launching further this tick.
+			// Staged dirs stay on disk and the next tick reuses
+			// them. No placeholder is recorded for specs never
+			// attempted, but a placeholder may record for the
+			// spec whose launchStaged was in flight when cancel
+			// landed (its failure path runs after the ctx check);
+			// that is harmless at shutdown.
+			logger.Debug("stopping launches, tick context done", logs.String("id", one.spec.ID.String()))
+			break
+		}
+		if dependsOnFailedLaunch(one.spec, failedLaunches) {
+			failedLaunches[one.spec.ID] = true
+			logger.Debug("skipping launch, dependency failed this tick", logs.String("id", one.spec.ID.String()))
+			continue
+		}
+		if !plannedSpecStillCurrent(ctx, logger, workloadsView, nodeID, one.spec) {
+			// Stale plan (removed, reassigned, or drifted during
+			// prefetch): launch nothing and record no placeholder.
+			// The staged dir stays for the next tick to restage
+			// (overwrite); removal cleanup owns dirs for removed
+			// specs, and deleting here could race a next-tick
+			// restage of the same spec id.
+			failedLaunches[one.spec.ID] = true
+			continue
+		}
+		if !launchStaged(ctx, logger, launcher, j, nodeID, one, running, exitEvents, peerService, views, sampler) {
+			failedLaunches[one.spec.ID] = true
+			noteFailedStart(running, one.spec)
+		}
+	}
+
 	reapDisplaced(ctx, logger, nodeID, workloadsView, running, peerService)
+}
+
+// stageStartConcurrency caps the prefetch worker pool in one tick.
+// Staging is fetch and extract bound, so four workers overlap the
+// waits without flooding the loopback registry.
+const stageStartConcurrency = 4
+
+// stagedWorkload is the outcome of staging one spec for a tick: the
+// binary path for a file spec, or the rootfs plus image config for an
+// image spec. ok false means staging failed (or the tick context was
+// done before a worker could start); the start phase records the
+// failed-start placeholder for a real stage failure, and the next
+// tick retries from a clean stage.
+type stagedWorkload struct {
+	spec    workload.Spec
+	binPath string
+	rootfs  string
+	imgCfg  blob.ImageConfig
+	ok      bool
+}
+
+// prefetchShutdownGrace bounds how long prefetchStages waits for
+// wedged workers after ctx is done. It applies only on the ctx-done
+// path: while ctx is alive the barrier waits for every worker (see
+// prefetchStages). A var so unit tests shrink it; production keeps
+// the 5s bound.
+var prefetchShutdownGrace = 5 * time.Second
+
+// prefetchStages stages every spec concurrently (bounded by
+// stageStartConcurrency) and returns one result per spec in input
+// order. Workers write distinct preallocated result slots (under
+// a mutex that only arbitrates the shutdown-abandon path below)
+// and stage into per-spec directories; the blob fetch client is
+// built per fetch and the sync nudge (blobEnsurer.Ensure) is mutex
+// guarded in the syncer. Workers must never touch the running map,
+// the blocked tracker, the journal, or any launcher: staging only,
+// plus the logger. One goroutine per spec is launched even for
+// huge spec lists; the goroutines beyond the cap block on the
+// semaphore (or ctx.Done), so stage bodies stay bounded at
+// stageStartConcurrency while blocked goroutines are not.
+//
+// The batch is a barrier: every launch this tick waits for the
+// slowest stage, so one slow blob delays all starts behind it even
+// though staging overlaps. While ctx is alive that wait is
+// unbounded (a ctx-ignoring fetch wedges the tick, as in the old
+// sequential path; no watchdog is interposed, see startProcess).
+// Only the ctx-done path is bounded: once ctx is done, prefetch
+// waits at most prefetchShutdownGrace for workers to finish, then
+// returns with unfinished slots marked not-ok (their preallocated
+// values) and sealed: abandoned workers finishing later drop
+// their result instead of writing the returned slice. The launch
+// loop's ctx check breaks before launching any of them.
+func prefetchStages(ctx context.Context, logger *logs.Logger, specs []workload.Spec) []stagedWorkload {
+	results := make([]stagedWorkload, len(specs))
+	for i, spec := range specs {
+		results[i] = stagedWorkload{spec: spec}
+	}
+	var mu sync.Mutex
+	abandoned := false
+	writeResult := func(i int, one stagedWorkload) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !abandoned {
+			results[i] = one
+		}
+	}
+	sem := make(chan struct{}, stageStartConcurrency)
+	var wg sync.WaitGroup
+	for i, spec := range specs {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				writeResult(i, stagedWorkload{spec: spec})
+				return
+			}
+			defer func() { <-sem }()
+			writeResult(i, stageOneSpec(ctx, logger, spec))
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return results
+	case <-ctx.Done():
+	}
+	grace := time.NewTimer(prefetchShutdownGrace)
+	defer grace.Stop()
+	select {
+	case <-done:
+	case <-grace.C:
+		// Seal the results: unfinished slots keep their
+		// preallocated not-ok values, and late workers drop
+		// theirs. The launch loop observes ctx done and
+		// launches none.
+		mu.Lock()
+		abandoned = true
+		mu.Unlock()
+	}
+	return results
+}
+
+// launchStaged starts one prefetched spec: image specs launch from
+// the staged rootfs and config, file specs from the staged binary.
+// It reports whether a process launched so the caller can record
+// failed-start backoff on failure; a failed stage reports false
+// without launching.
+func launchStaged(
+	ctx context.Context,
+	logger *logs.Logger,
+	launcher proc.Launcher,
+	j journal.Journal,
+	nodeID uuid.UUID,
+	one stagedWorkload,
+	running map[uuid.UUID]*WorkloadEntry,
+	exitEvents chan<- ExitEvent,
+	peerService *peerdiscovery.MemberService,
+	views []journalview.View,
+	sampler *node.Sampler,
+) bool {
+	if !one.ok {
+		return false
+	}
+	if proc.IsImageDigest(one.spec.Image) {
+		return launchStagedImage(ctx, logger, j, nodeID, one.spec, one.rootfs, one.imgCfg, running, exitEvents, peerService, views, sampler)
+	}
+	return launchWorkloadProcess(ctx, logger, launcher, j, nodeID, one.spec, one.binPath, running, exitEvents, peerService, views, sampler)
+}
+
+// dependsOnFailedLaunch reports whether any same-tick dependency of
+// spec is recorded in failedLaunches. A self-dependency never gates.
+func dependsOnFailedLaunch(spec workload.Spec, failedLaunches map[uuid.UUID]bool) bool {
+	for _, dep := range spec.DependsOn {
+		if dep == spec.ID {
+			continue
+		}
+		if failedLaunches[dep] {
+			return true
+		}
+	}
+	return false
+}
+
+// plannedSpecStillCurrent revalidates one planned spec against the
+// workloads view the tick's list came from, before its prefetched
+// stage launches. Prefetch runs concurrently with peersync and
+// journal applies, so the spec may have been removed, reassigned,
+// or edited (drifted) since the plan snapshot. It reports false
+// (logging the reason at Debug) when the current spec is missing
+// or tombstoned, is assigned to another node, or its
+// start-relevant fingerprint differs from the planned spec's.
+// Lookup failures also report false: launching on uncertain
+// freshness would resurrect a stale plan. A nil view cannot happen
+// on the tick path (the list already came from it) and skips the
+// check defensively.
+func plannedSpecStillCurrent(ctx context.Context, logger *logs.Logger, workloadsView *journalview.Workloads, nodeID uuid.UUID, planned workload.Spec) bool {
+	if workloadsView == nil {
+		return true
+	}
+	current, err := workloadsView.Get(ctx, planned.ID)
+	if err != nil {
+		logger.Debug("skipping launch, planned spec lookup failed", logs.String("id", planned.ID.String()), logs.String("reason", "lookup failed"), logs.Error(err))
+		return false
+	}
+	if current == nil {
+		logger.Debug("skipping launch, planned spec no longer current", logs.String("id", planned.ID.String()), logs.String("reason", "not found"))
+		return false
+	}
+	if current.Removed {
+		logger.Debug("skipping launch, planned spec no longer current", logs.String("id", planned.ID.String()), logs.String("reason", "removed"))
+		return false
+	}
+	if current.AssignedNodeID != nodeID {
+		logger.Debug("skipping launch, planned spec no longer current", logs.String("id", planned.ID.String()), logs.String("reason", "assigned elsewhere"))
+		return false
+	}
+	if specFingerprint(*current) != specFingerprint(planned) {
+		logger.Debug("skipping launch, planned spec no longer current", logs.String("id", planned.ID.String()), logs.String("reason", "drifted"))
+		return false
+	}
+	return true
 }
 
 // reapDisplaced stops running processes whose live spec no longer points
@@ -595,8 +866,9 @@ func specsByID(specs []workload.Spec) map[uuid.UUID]workload.Spec {
 // the stall. The wait never auto-breaks: placement correctness outranks
 // liveness, and an operator must resolve the cycle. CheckNoCycle stays
 // submit-path only; stored or remote specs bypass it, so a hand-written
-// cycle stalls here forever by design, loudly.
-const blockedTickStallThreshold = 12
+// cycle stalls here forever by design, loudly. Sixty ticks at the 1s slow
+// tick preserve the old wall time (12 ticks at 5s, 60s).
+const blockedTickStallThreshold = 60
 
 // blockedTracker counts consecutive dependency-wait ticks per workload
 // and remembers which workloads already recorded their stall edge, so a
@@ -723,15 +995,34 @@ func workloadIDStrings(ids []uuid.UUID) []string {
 	return out
 }
 
-// depsReady reports whether spec's same-node dependencies are running. A
-// dependency gates only when it is live and assigned to this node:
-// unknown, removed, unassigned, elsewhere-assigned, exited, or stopping
-// IDs are ignored or waited on accordingly, never waited on forever by
-// mistake, and the spec itself is skipped so a hand-written cycle
-// cannot stall it forever. A stopping dependency is going away, so it
-// is not ready. Health is not consulted: flapping health must not stall
-// dependents in sympathy.
+// depsReady reports whether spec's same-node dependencies are running,
+// with no specs starting this tick. It is the single-spec gate used by
+// direct callers; the tick path uses depsReadyForDispatch.
 func depsReady(running map[uuid.UUID]*WorkloadEntry, specs map[uuid.UUID]workload.Spec, nodeID uuid.UUID, spec workload.Spec) bool {
+	return depsReadyForDispatch(running, specs, nodeID, spec, nil)
+}
+
+// depsReadyForDispatch reports whether spec's same-node dependencies
+// are running. A dependency gates only when it is live and assigned
+// to this node: unknown, removed, unassigned, or elsewhere-assigned
+// IDs are ignored, never waited on, and the spec itself is skipped
+// so a hand-written cycle cannot stall it forever. Health is not
+// consulted: flapping health must not stall dependents in sympathy.
+// The starting set adds specs planned earlier this tick: a dependency
+// planned earlier in the same tick counts as running even though its
+// insert into the running map lands in the sequential start phase.
+// The set records intent, not launch success, so the launch loop
+// re-checks outcomes: a dependent whose dependency's stage or start
+// fails this tick is suppressed without a placeholder (see
+// failedLaunches in reconcileTick), and the next tick's plan sees
+// the dependency placeholder's exited entry and gates normally. A
+// stopping dependency is going away, so it is not
+// ready even when it also appears in starting: the explicit Stopping
+// check on the running entry runs before the starting shortcut. (A
+// stopping entry is never planned into starting, because its plan
+// returns false as already running, so the shortcut alone would also
+// be safe; the guard keeps the running-entry path authoritative.)
+func depsReadyForDispatch(running map[uuid.UUID]*WorkloadEntry, specs map[uuid.UUID]workload.Spec, nodeID uuid.UUID, spec workload.Spec, starting map[uuid.UUID]bool) bool {
 	for _, dep := range spec.DependsOn {
 		if dep == spec.ID {
 			continue
@@ -740,12 +1031,26 @@ func depsReady(running map[uuid.UUID]*WorkloadEntry, specs map[uuid.UUID]workloa
 		if !ok || depSpec.Removed || depSpec.AssignedNodeID != nodeID {
 			continue
 		}
+		if depEntryStopping(running, dep) {
+			return false
+		}
+		if starting[dep] {
+			continue
+		}
 		entry, ok := running[dep]
-		if !ok || entry == nil || entry.ExitStatus != nil || entry.Stopping {
+		if !ok || entry == nil || entry.ExitStatus != nil {
 			return false
 		}
 	}
 	return true
+}
+
+// depEntryStopping reports whether running holds a stopping entry for
+// dep. A missing or nil entry is not stopping; the caller's normal
+// readiness check reports those.
+func depEntryStopping(running map[uuid.UUID]*WorkloadEntry, dep uuid.UUID) bool {
+	entry, ok := running[dep]
+	return ok && entry != nil && entry.Stopping
 }
 
 // reconcileRemovedSpec handles cleanup for specs that have been marked as removed.
@@ -792,6 +1097,16 @@ func removeStageDir(logger *logs.Logger, spec workload.Spec) {
 }
 
 // reconcileWorkloadSpec checks a single workload spec and drives process creation, restart, or removal.
+//
+// It is the single-spec wrapper over the tick's three phases: plan
+// the spec, then stage and launch it synchronously on this goroutine.
+// The tick path (reconcileTick) plans every spec first, prefetches
+// stages in parallel, and launches sequentially, recording
+// failed-start backoff in the launch loop; this wrapper preserves
+// the same plan, stage, launch, and backoff behavior for direct
+// callers (tests, one-off reconciles).
+//
+//nolint:unparam // wrapper shape pinned by existing tests and direct callers; the tick path plans via planWorkloadSpec and stages in parallel.
 func reconcileWorkloadSpec(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -807,6 +1122,40 @@ func reconcileWorkloadSpec(
 	sampler *node.Sampler,
 	specs map[uuid.UUID]workload.Spec,
 ) {
+	if planWorkloadSpec(ctx, logger, nodeID, j, spec, running, blocked, peerService, views, specs, nil) {
+		started := startProcess(ctx, logger, launcher, j, nodeID, spec, running, exitEvents, peerService, views, sampler)
+		if !started {
+			noteFailedStart(running, spec)
+		}
+	}
+}
+
+// planWorkloadSpec runs every sequential decision for one spec:
+// removal cleanup, drift stop, running and exited checks, failed-start
+// backoff gating (via handleExitedEntry), and the dependency gate. It
+// reports whether the spec should start this tick; staging and
+// launching happen later (prefetchStages plus the launch loop in
+// reconcileTick, startProcess in the single-spec wrapper above).
+// starting carries specs already planned this tick for the dependency
+// gate; nil means no same-tick starts.
+//
+// All decision logic stays sequential here, in the same order the
+// old interleaved loop ran it, so plan-phase side effects (tombstone
+// cleanup, drift stops, blocked-tracker updates, exited-entry
+// handling) land before any launch this tick, exactly as before.
+func planWorkloadSpec(
+	ctx context.Context,
+	logger *logs.Logger,
+	nodeID uuid.UUID,
+	j journal.Journal,
+	spec workload.Spec,
+	running map[uuid.UUID]*WorkloadEntry,
+	blocked *blockedTracker,
+	peerService *peerdiscovery.MemberService,
+	views []journalview.View,
+	specs map[uuid.UUID]workload.Spec,
+	starting map[uuid.UUID]bool,
+) bool {
 	entry, exists := running[spec.ID]
 
 	// 1. Spec was removed -> stop process if running, or purge entry if exited.
@@ -816,11 +1165,11 @@ func reconcileWorkloadSpec(
 	if spec.Removed {
 		resetBlocked(blocked, spec.ID)
 		reconcileRemovedSpec(logger, spec, running, entry, peerService)
-		return
+		return false
 	}
 
 	if spec.AssignedNodeID != nodeID {
-		return
+		return false
 	}
 
 	// 2. Spec drift on a running process -> stop it; the exited
@@ -831,52 +1180,29 @@ func reconcileWorkloadSpec(
 	// a same-image port or resource edit converges instead of sticking
 	// on the old process.
 	if stopOnDrift(logger, spec, entry, exists, running) {
-		return
+		return false
 	}
 
 	// 3. Workload is actively running -> nothing to do.
 	if exists && (entry == nil || entry.ExitStatus == nil) {
-		return
+		return false
 	}
 
 	// 4. Workload previously exited -> restart, update, or wait.
 	if exists && entry != nil && entry.ExitStatus != nil {
 		if !handleExitedEntry(entry, spec, running, peerService) {
-			return
+			return false
 		}
 	}
 
 	// 5. Start new process instance, gated on same-node dependencies.
-	startGatedProcess(ctx, logger, nodeID, launcher, j, spec, running, blocked, exitEvents, peerService, views, sampler, specs)
-}
-
-// startGatedProcess starts one new process instance when dependencies
-// are ready, recording failed-start backoff on failure.
-func startGatedProcess(
-	ctx context.Context,
-	logger *logs.Logger,
-	nodeID uuid.UUID,
-	launcher proc.Launcher,
-	j journal.Journal,
-	spec workload.Spec,
-	running map[uuid.UUID]*WorkloadEntry,
-	blocked *blockedTracker,
-	exitEvents chan<- ExitEvent,
-	peerService *peerdiscovery.MemberService,
-	views []journalview.View,
-	sampler *node.Sampler,
-	specs map[uuid.UUID]workload.Spec,
-) {
-	if !depsReady(running, specs, nodeID, spec) {
+	if !depsReadyForDispatch(running, specs, nodeID, spec, starting) {
 		noteBlockedTick(ctx, logger, j, views, nodeID, spec, blocked)
 		logger.Debug("waiting on dependencies", logs.String("id", spec.ID.String()))
-		return
+		return false
 	}
 	resetBlocked(blocked, spec.ID)
-	started := startProcess(ctx, logger, launcher, j, nodeID, spec, running, exitEvents, peerService, views, sampler)
-	if !started {
-		noteFailedStart(running, spec)
-	}
+	return true
 }
 
 // errStartFailed marks a placeholder entry's exit status: no process
@@ -1198,14 +1524,18 @@ func launchWorkloadProcess(ctx context.Context, logger *logs.Logger, launcher pr
 // so tracking, monitoring, and instance events stay identical. It
 // reports whether a process launched. The fresh entry starts with a
 // clear health-stop intent and failed-start marker: only the restart
-// streak carries over from the exited predecessor.
+// streak carries over from the exited predecessor. Successful starts
+// log start_ms at Debug, paired with the stage_ms line from staging,
+// so per-workload stage and start costs stay separable.
 func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.Launcher, j journal.Journal, nodeID uuid.UUID, spec workload.Spec, cfg proc.StartConfig, running map[uuid.UUID]*WorkloadEntry, exitEvents chan<- ExitEvent, peerService *peerdiscovery.MemberService, views []journalview.View) bool {
 	logger.Info("start workload process", logs.String("workload_id", spec.ID.String()), logs.Strings("args", cfg.Args), logs.Int("mem_mb", int(spec.Resources.MemoryMB)))
+	startedLaunch := time.Now()
 	handle, err := launcher.Start(ctx, cfg)
 	if err != nil {
 		logger.Error("start process", logs.Error(err), logs.String("workload_id", spec.ID.String()))
 		return false
 	}
+	logger.Debug("started workload process", logs.String("id", spec.ID.String()), logs.Uint64("start_ms", uint64(time.Since(startedLaunch).Milliseconds()))) //nolint:gosec // elapsed since launch start is never negative
 
 	entry := WorkloadEntry{
 		Handle:    handle,
@@ -1234,6 +1564,43 @@ func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.La
 	return true
 }
 
+// stageOneSpec stages one spec into its per-spec stage dir and
+// reports the result for the start phase. Image specs assemble (or
+// reuse the digest cache) a rootfs; every other spec stages files.
+// A malformed sha256-prefixed image name keeps the old binary-path
+// warning so the misroute stays visible. Successful stages log
+// stage_ms at Debug: per-workload stage time is the evidence that
+// separates fetch and extract cost from sandbox start cost. This
+// runs on prefetch worker goroutines in the tick path, so it must
+// only touch staging state and the logger (see prefetchStages).
+func stageOneSpec(ctx context.Context, logger *logs.Logger, spec workload.Spec) stagedWorkload {
+	startedStage := time.Now()
+	stageDir, err := stageDirPath(spec.ID)
+	if err != nil {
+		logger.Error("stage dir for workload", logs.Error(err), logs.String("id", spec.ID.String()))
+		return stagedWorkload{spec: spec}
+	}
+
+	if proc.IsImageDigest(spec.Image) {
+		rootfs, imgCfg, cached, ok := stageImageWorkload(ctx, logger, spec, stageDir)
+		if !ok {
+			return stagedWorkload{spec: spec}
+		}
+		logger.Debug("staged workload", logs.String("id", spec.ID.String()), logs.Uint64("stage_ms", uint64(time.Since(startedStage).Milliseconds())), logs.Bool("cached", cached)) //nolint:gosec // elapsed since stage start is never negative
+		return stagedWorkload{spec: spec, rootfs: rootfs, imgCfg: imgCfg, ok: true}
+	}
+	if strings.HasPrefix(strings.ToLower(spec.Image), "sha256:") {
+		logger.Error("malformed image digest, running binary path", logs.String("id", spec.ID.String()), logs.String("image", spec.Image))
+	}
+
+	binPath, ok := stageWorkloadBinary(ctx, logger, spec, stageDir)
+	if !ok {
+		return stagedWorkload{spec: spec}
+	}
+	logger.Debug("staged workload", logs.String("id", spec.ID.String()), logs.Uint64("stage_ms", uint64(time.Since(startedStage).Milliseconds()))) //nolint:gosec // elapsed since stage start is never negative
+	return stagedWorkload{spec: spec, binPath: binPath, ok: true}
+}
+
 // startProcess stages the spec and starts it on the host. Image specs
 // (Image as a manifest digest) assemble a rootfs and start sandboxed;
 // every other spec stages files and starts the binary bare. Files
@@ -1243,18 +1610,28 @@ func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.La
 // arrives blocks this workload forever by design; it must not start
 // without its files. It reports whether a process launched.
 //
-// Residual risk, acknowledged: staging runs synchronously on the
-// RunLoop goroutine, so a slow or wedged stage fetch blocks every
-// other workload's reconcile tick and fast beat, exit handling, and
-// the shutdown entry (stopAllProcesses/drain) until the fetch returns
-// or ctx cancellation propagates into it. The tracked follow-up is an
-// async staging worker feeding completions back into the loop; until
-// then no stage-fetch watchdog is interposed: a total timeout could
-// abort a legitimate large pull, and a no-progress timeout cannot
-// tell wedged from merely slow (the SDK pulls to a temp file and the
-// destination appears only at the final rename, so a flat destination
-// size is not evidence of no progress; see waitStageFetch). The
-// failed-start backoff bounds retry rate, not a single wedged fetch.
+// The tick path does not call this directly: reconcileTick plans
+// every spec, prefetches stages in parallel (prefetchStages), then
+// launches sequentially via launchStaged. This helper keeps the old
+// synchronous stage-then-launch shape for direct callers, staging
+// via stageOneSpec on the caller's goroutine. It never records the
+// failed-start placeholder itself; callers that drive ticks
+// (reconcileWorkloadSpec, the reconcileTick launch loop) note the
+// failure so backoff stays on the RunLoop goroutine.
+//
+// Residual risk, acknowledged: staging a single spec here runs
+// synchronously on the caller's goroutine. In the tick path the
+// prefetch pool waits for every worker before launching, so a slow
+// or wedged stage fetch still delays that tick's launches (and the
+// RunLoop goroutine behind them) until the fetch returns or ctx
+// cancellation propagates into it, though it no longer delays the
+// other specs' staging. No stage-fetch watchdog is interposed: a
+// total timeout could abort a legitimate large pull, and a
+// no-progress timeout cannot tell wedged from merely slow (the SDK
+// pulls to a temp file and the destination appears only at the
+// final rename, so a flat destination size is not evidence of no
+// progress; see waitStageFetch). The failed-start backoff bounds
+// retry rate, not a single wedged fetch.
 func startProcess(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -1268,25 +1645,8 @@ func startProcess(
 	views []journalview.View,
 	sampler *node.Sampler,
 ) bool {
-	stageDir, err := stageDirPath(spec.ID)
-	if err != nil {
-		logger.Error("stage dir for workload", logs.Error(err), logs.String("id", spec.ID.String()))
-		return false
-	}
-
-	if proc.IsImageDigest(spec.Image) {
-		return startImageProcess(ctx, logger, j, nodeID, spec, stageDir, running, exitEvents, peerService, views, sampler)
-	}
-	if strings.HasPrefix(strings.ToLower(spec.Image), "sha256:") {
-		logger.Error("malformed image digest, running binary path", logs.String("id", spec.ID.String()), logs.String("image", spec.Image))
-	}
-
-	binPath, ok := stageWorkloadBinary(ctx, logger, spec, stageDir)
-	if !ok {
-		return false
-	}
-
-	return launchWorkloadProcess(ctx, logger, launcher, j, nodeID, spec, binPath, running, exitEvents, peerService, views, sampler)
+	one := stageOneSpec(ctx, logger, spec)
+	return launchStaged(ctx, logger, launcher, j, nodeID, one, running, exitEvents, peerService, views, sampler)
 }
 
 // monitorProcessExit is the sole receiver on the handle's one-value
