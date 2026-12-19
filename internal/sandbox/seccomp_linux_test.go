@@ -78,7 +78,7 @@ func TestUnescapeMountField(t *testing.T) {
 func TestPlanBoundsAccountingMode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	lease, mode, err := planBounds(ctx, 256<<20, 0)
+	lease, mode, err := planBounds(ctx, 256<<20, 0, "", 0, nil)
 	if err != nil {
 		t.Fatalf("planBounds: %v", err)
 	}
@@ -149,7 +149,7 @@ func assertClassifyCase(t *testing.T, name, status string, encErr, ctxErr, senti
 func TestPlanBoundsPidsRequiresCgroup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	lease, mode, err := planBounds(ctx, 0, 16)
+	lease, mode, err := planBounds(ctx, 0, 16, "", 0, nil)
 	if mode == accountingCgroups {
 		if lease == nil {
 			t.Fatal("cgroup mode with nil lease")

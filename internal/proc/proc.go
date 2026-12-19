@@ -48,8 +48,21 @@ type Handle interface {
 
 // StartConfig carries everything Launcher.Start needs for one run.
 type StartConfig struct {
-	// ID names the workload being started, for error context only.
+	// ID names the workload being started. The sandbox launcher
+	// carries it into the cgroup leaf name so the workload identity
+	// stays visible inside the payload, and always into the payload
+	// environment as CONCORD_WORKLOAD_ID (with CONCORD_ASSIGNMENT_EPOCH
+	// beside it) when ID is set: the named leaf is best-effort on hosts
+	// without cgroup delegation, and the environment is the identity
+	// channel that survives there. A nil ID means no identity. Every
+	// launcher also uses it for error context.
 	ID uuid.UUID
+	// Epoch is the workload assignment epoch. The sandbox launcher
+	// carries it into the cgroup leaf name next to ID so each
+	// reassignment lands on a fresh leaf path, and into
+	// CONCORD_ASSIGNMENT_EPOCH in the payload environment whenever ID
+	// is set. Launchers without a cgroup leaf ignore it.
+	Epoch uint64
 	// BinPath is the materialized executable path. It must exist and be
 	// executable; Start fails otherwise without spawning anything.
 	BinPath string
