@@ -94,6 +94,14 @@ type BlobSyncer struct {
 	logger  *logs.Logger
 	client  *transport.BlobClient
 	mu      sync.Mutex
+	// inflightMu guards inflight, the per-root ensure singleflight
+	// registry. Lock ordering: inflightMu and mu are never held at
+	// the same time. Claim and publish take inflightMu alone, the
+	// verified cleanup takes mu alone, and neither lock is held
+	// during a fetch dispatch, so a slow peer cannot block
+	// registration for other roots.
+	inflightMu sync.Mutex
+	inflight   map[string]*ensureCall
 	// verified caches roots proven complete by a full content
 	// verification in this process, keyed by digest. Entries expire
 	// after verifiedRootTTL, so same-size corruption after caching
@@ -321,6 +329,7 @@ func New(store blobIface, members *peerdiscovery.MemberService, logger *logs.Log
 		absent:   make(map[uuid.UUID]int),
 		verified: make(map[string]verifiedEntry),
 		rawFail:  make(map[string]*rawFailure),
+		inflight: make(map[string]*ensureCall),
 		chunkSem: make(chan struct{}, maxConcurrentChunkFetches),
 	}
 }
@@ -448,6 +457,16 @@ func (b *BlobSyncer) Run(ctx context.Context) {
 	}
 }
 
+// ensureCall is one in-flight per-root ensure dispatch. The leader
+// (first caller for the root) fills err and closes done under
+// inflightMu; waiters read err only after done closes, so the
+// channel close orders the write. err is the leader's per-root
+// failure (nil on success), shared verbatim with every waiter.
+type ensureCall struct {
+	done chan struct{}
+	err  error
+}
+
 // Ensure records digests as wanted and fetches them now from alive
 // peers. It returns nil only when every digest is locally complete, so
 // the reconciler path gates process start on it: a missing blob fails
@@ -455,7 +474,10 @@ func (b *BlobSyncer) Run(ctx context.Context) {
 // Blobs are repo-independent on the wire, so one fetch via the sync
 // repo reaches bytes pushed to either concord-blobs or concord-files.
 // Call with file digests from WantedFromSpecs plus image config and
-// layers via WantedWithImages when known.
+// layers via WantedWithImages when known. Concurrent Ensures for the
+// same root coalesce onto one dispatch (see ensureCoalesced): the
+// first caller leads, later callers wait for its result instead of
+// dispatching duplicate fetches against the same peers.
 func (b *BlobSyncer) Ensure(ctx context.Context, digests []string) error {
 	err := ctx.Err()
 	if err != nil {
@@ -476,15 +498,20 @@ func (b *BlobSyncer) Ensure(ctx context.Context, digests []string) error {
 	if err != nil {
 		return err
 	}
-	failed := b.fetchWantedRoots(ctx, clean, peers)
+	failed, waitErr := b.ensureCoalesced(ctx, clean, peers, nil)
+	if len(failed) > 0 {
+		b.mu.Lock()
+		for digest := range failed {
+			delete(b.verified, digest)
+		}
+		b.mu.Unlock()
+	}
+	if waitErr != nil {
+		return waitErr
+	}
 	if len(failed) == 0 {
 		return nil
 	}
-	b.mu.Lock()
-	for digest := range failed {
-		delete(b.verified, digest)
-	}
-	b.mu.Unlock()
 	return fmt.Errorf("blob sync: %d of %d digests still missing: %s", len(failed), len(clean), missingSummary(failed))
 }
 
@@ -493,6 +520,9 @@ func (b *BlobSyncer) Ensure(ctx context.Context, digests []string) error {
 // file and image artifacts converge even when only one repo publishes.
 // Fetch uses the repo-independent blob namespace, so one fetch path
 // serves both. It returns the roots still incomplete with last errors.
+// Roots already in flight coalesce onto the running dispatch (see
+// ensureCoalesced), so a repo pass overlapping an Ensure for the same
+// root does not fetch it twice.
 func (b *BlobSyncer) EnsureRepoDigests(ctx context.Context, peers []blobPeer) map[string]error {
 	failed := make(map[string]error)
 	err := ctx.Err()
@@ -513,7 +543,234 @@ func (b *BlobSyncer) EnsureRepoDigests(ctx context.Context, peers []blobPeer) ma
 	for _, root := range clean {
 		rawCaps[root] = maxDiscoveredRawBytes
 	}
-	return b.fetchWantedRootsMode(ctx, clean, peers, rawCaps)
+	failed, waitErr := b.ensureCoalesced(ctx, clean, peers, rawCaps)
+	if waitErr != nil {
+		// ensureCoalesced already recorded a per-root context error
+		// in failed for every unproven root; the map is this entry
+		// point's whole error contract.
+		b.logger.Debug("blob repo ensure cancelled while waiting", logs.Error(waitErr))
+	}
+	return failed
+}
+
+// ensureCoalesced fetches roots with per-root singleflight so
+// concurrent Ensure and EnsureRepoDigests callers for overlapping
+// roots share one dispatch per root instead of each spawning its own
+// fetch pool. Registration is atomic for the whole root set: roots
+// with no in-flight call become this caller's led roots (registered
+// before any dispatch), roots already in flight become waits. The
+// caller first dispatches its led roots once via
+// fetchWantedRootsMode, then waits for the rest, so a caller that
+// both leads and waits never delays its own lead behind another
+// caller's fetch and no wait cycle can form (only the first
+// registrant for a root leads it). The leader's context, peer list,
+// and rawCaps govern the shared dispatch; a waiter whose own context
+// ends while waiting returns that context error (and per-root
+// context errors in the failed map), while the leader keeps running
+// for the remaining waiters. A leader failure is shared verbatim
+// with every waiter; nothing is cached in the registry, so the next
+// call retries as a fresh leader. A waiter that hears success
+// re-checks local completeness before trusting it (mirroring the
+// transport session singleflight): a root deleted in between loops
+// back through registration instead of being reported present. A
+// nil rawCaps map allows the full raw cap per root, matching
+// fetchWantedRootsMode. Lock ordering: inflightMu and mu are never
+// held together (see the inflightMu field comment), and no lock is
+// held during dispatch or waits.
+func (b *BlobSyncer) ensureCoalesced(ctx context.Context, roots []string, peers []blobPeer, rawCaps map[string]int64) (map[string]error, error) {
+	failed := make(map[string]error)
+	pending := dedupeRoots(roots)
+	for len(pending) > 0 {
+		err := ctx.Err()
+		if err != nil {
+			markPendingCancelled(failed, pending, nil, err)
+			return failed, fmt.Errorf("context cancelled: %w", err)
+		}
+		led, wait := b.claimEnsureCalls(pending)
+		proven := make(map[string]struct{})
+		if len(led) > 0 {
+			b.dispatchEnsureLed(ctx, pending, led, peers, rawCaps, failed, proven)
+		}
+		retry, waitErr := b.waitEnsureCalls(ctx, pending, wait, failed, proven)
+		if waitErr != nil {
+			markPendingCancelled(failed, pending, proven, ctx.Err())
+			return failed, waitErr
+		}
+		if len(retry) == 0 {
+			break
+		}
+		pending = retry
+	}
+	return failed, nil
+}
+
+// dedupeRoots drops duplicate roots preserving first-seen order.
+// Callers dedupe already (cleanDigests, tag compaction), but a
+// duplicate here would register the same root twice in one claim.
+func dedupeRoots(roots []string) []string {
+	seen := make(map[string]struct{}, len(roots))
+	out := make([]string, 0, len(roots))
+	for _, root := range roots {
+		_, ok := seen[root]
+		if ok {
+			continue
+		}
+		seen[root] = struct{}{}
+		out = append(out, root)
+	}
+	return out
+}
+
+// claimEnsureCalls splits roots into this caller's led roots (newly
+// registered in-flight calls) and waits (calls a concurrent caller
+// is already leading). The whole set registers under one inflightMu
+// hold so overlapping callers cannot both lead the same root.
+func (b *BlobSyncer) claimEnsureCalls(roots []string) (map[string]*ensureCall, map[string]*ensureCall) {
+	led := make(map[string]*ensureCall)
+	wait := make(map[string]*ensureCall)
+	b.inflightMu.Lock()
+	defer b.inflightMu.Unlock()
+	if b.inflight == nil {
+		b.inflight = make(map[string]*ensureCall)
+	}
+	for _, root := range roots {
+		call, ok := b.inflight[root]
+		if ok {
+			wait[root] = call
+			continue
+		}
+		call = &ensureCall{done: make(chan struct{})}
+		b.inflight[root] = call
+		led[root] = call
+	}
+	return led, wait
+}
+
+// publishEnsureCalls settles led calls with their per-root errors
+// (a root absent from errs succeeded). Each call leaves the registry
+// and its done channel closes under the same inflightMu hold, so a
+// new claim for the root cannot race the close.
+func (b *BlobSyncer) publishEnsureCalls(led map[string]*ensureCall, errs map[string]error) {
+	b.inflightMu.Lock()
+	defer b.inflightMu.Unlock()
+	for root, call := range led {
+		current, ok := b.inflight[root]
+		if ok && current == call {
+			delete(b.inflight, root)
+		}
+		call.err = errs[root]
+		close(call.done)
+	}
+}
+
+// dispatchEnsureLed runs the one dispatch for this caller's led
+// roots and publishes every led call, updating failed and proven.
+// Failed roots lose any verified entry before waiters wake, so a
+// waiter never re-checks a stale success for a root the leader
+// could not fetch.
+func (b *BlobSyncer) dispatchEnsureLed(ctx context.Context, pending []string, led map[string]*ensureCall, peers []blobPeer, rawCaps map[string]int64, failed map[string]error, proven map[string]struct{}) {
+	ledRoots := make([]string, 0, len(led))
+	for _, root := range pending {
+		_, ok := led[root]
+		if ok {
+			ledRoots = append(ledRoots, root)
+		}
+	}
+	dispatchFailed := b.fetchWantedRootsMode(ctx, ledRoots, peers, rawCaps)
+	b.mu.Lock()
+	for root := range dispatchFailed {
+		delete(b.verified, root)
+	}
+	b.mu.Unlock()
+	b.publishEnsureCalls(led, dispatchFailed)
+	for _, root := range ledRoots {
+		ferr, ok := dispatchFailed[root]
+		if ok {
+			failed[root] = ferr
+			continue
+		}
+		delete(failed, root)
+		proven[root] = struct{}{}
+	}
+}
+
+// waitEnsureCalls waits for every waited root in pending order,
+// recording shared leader failures in failed, proven successes in
+// proven, and roots whose success did not survive the completeness
+// re-check in the returned retry list. A context end while waiting
+// stops the waits and returns the context error; the caller marks
+// the still-unproven roots cancelled.
+func (b *BlobSyncer) waitEnsureCalls(ctx context.Context, pending []string, wait map[string]*ensureCall, failed map[string]error, proven map[string]struct{}) ([]string, error) {
+	var retry []string
+	for _, root := range pending {
+		call, ok := wait[root]
+		if !ok {
+			continue
+		}
+		complete, rootErr, ctxErr := b.waitEnsureResult(ctx, root, call)
+		if ctxErr != nil {
+			return retry, ctxErr
+		}
+		if rootErr != nil {
+			failed[root] = rootErr
+			continue
+		}
+		if complete {
+			delete(failed, root)
+			proven[root] = struct{}{}
+			continue
+		}
+		retry = append(retry, root)
+	}
+	return retry, nil
+}
+
+// waitEnsureResult waits for one led call or the caller's context.
+// It returns the post-success completeness verdict, the leader's
+// shared per-root error, or a context error when the caller's own
+// context ends first (the leader keeps running for other waiters).
+// The leader error is reported verbatim, so every waiter sees the
+// same failure. Success does not itself prove the root is still
+// present, hence the isComplete re-check on the caller's context.
+func (b *BlobSyncer) waitEnsureResult(ctx context.Context, root string, call *ensureCall) (bool, error, error) {
+	err := ctx.Err()
+	if err != nil {
+		return false, nil, fmt.Errorf("context cancelled: %w", err)
+	}
+	select {
+	case <-ctx.Done():
+		return false, nil, fmt.Errorf("context cancelled: %w", ctx.Err())
+	case <-call.done:
+	}
+	if call.err != nil {
+		return false, call.err, nil
+	}
+	complete, err := b.isComplete(ctx, root)
+	if err != nil {
+		cerr := ctx.Err()
+		if cerr != nil {
+			return false, nil, fmt.Errorf("context cancelled: %w", cerr)
+		}
+		return false, err, nil
+	}
+	return complete, nil, nil
+}
+
+// markPendingCancelled records a context failure for every pending
+// root that is neither proven nor already failed this call, mirroring
+// markCancelledMissing for a cancelled dispatch. A nil proven map
+// reads as empty.
+func markPendingCancelled(failed map[string]error, pending []string, proven map[string]struct{}, ctxErr error) {
+	for _, root := range pending {
+		_, ok := proven[root]
+		if ok {
+			continue
+		}
+		_, ok = failed[root]
+		if !ok {
+			failed[root] = fmt.Errorf("blob %s: %w", root, ctxErr)
+		}
+	}
 }
 
 // collectRepoTags lists tags from both sync repos across peers. Each

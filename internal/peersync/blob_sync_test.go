@@ -1149,3 +1149,316 @@ func TestBlobStageOrphanSweepAtStartup(t *testing.T) {
 		t.Fatalf("startup sweep left orphan %q (stat err %v)", orphan, err)
 	}
 }
+
+// coalesceRegistry wraps the chunked test registry, counting manifest
+// and blob requests apart and holding manifest answers at a gate so
+// tests can pile concurrent callers onto one in-flight dispatch
+// before releasing it. A closed gate never blocks later requests.
+type coalesceRegistry struct {
+	inner        *blobTestRegistry
+	gate         chan struct{}
+	started      chan struct{}
+	manifestHits atomic.Int32
+	blobHits     atomic.Int32
+}
+
+// ServeHTTP counts and gates manifest requests, counts blob
+// requests, and delegates everything to the inner registry.
+func (c *coalesceRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.Contains(r.URL.Path, "/manifests/") {
+		c.manifestHits.Add(1)
+		select {
+		case c.started <- struct{}{}:
+		default:
+		}
+		if c.gate != nil {
+			select {
+			case <-c.gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}
+	if strings.Contains(r.URL.Path, "/blobs/") {
+		c.blobHits.Add(1)
+	}
+	c.inner.ServeHTTP(w, r)
+}
+
+// coalescePeer serves store through a gated counting registry as one
+// sync peer.
+func coalescePeer(t *testing.T, store *blob.Store, gate chan struct{}) (blobPeer, *coalesceRegistry) {
+	t.Helper()
+	registry := &coalesceRegistry{
+		inner:   &blobTestRegistry{store: store},
+		gate:    gate,
+		started: make(chan struct{}, 16),
+	}
+	srv := httptest.NewServer(registry)
+	t.Cleanup(srv.Close)
+	return blobPeer{id: uuid.New(), base: srv.URL + "/v2"}, registry
+}
+
+// awaitManifestStart waits for the first manifest request to reach
+// the gated registry, which proves the leader is inside its dispatch.
+func awaitManifestStart(t *testing.T, registry *coalesceRegistry) {
+	t.Helper()
+	select {
+	case <-registry.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader never reached the manifest handler")
+	}
+}
+
+// waitManifestHits polls until the manifest count reaches want or the
+// deadline passes. The gate holds every manifest answer, so counts
+// only move when a dispatch actually starts.
+func waitManifestHits(t *testing.T, registry *coalesceRegistry, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if registry.manifestHits.Load() >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("manifest hits = %d, want at least %d", registry.manifestHits.Load(), want)
+}
+
+// ensureOutcome carries one ensureCoalesced result across a goroutine.
+type ensureOutcome struct {
+	failed map[string]error
+	err    error
+}
+
+// ensureAsync runs ensureCoalesced in a goroutine and reports its
+// result on the returned channel. Tests drive ensureCoalesced (the
+// peer-taking core of Ensure, mirroring tickBlobsPeers) because
+// Ensure collects peers through the concrete member service.
+func ensureAsync(syncer *BlobSyncer, ctx context.Context, roots []string, peers []blobPeer) <-chan ensureOutcome {
+	out := make(chan ensureOutcome, 1)
+	go func() {
+		failed, err := syncer.ensureCoalesced(ctx, roots, peers, nil)
+		out <- ensureOutcome{failed: failed, err: err}
+	}()
+	return out
+}
+
+// sharedRootErr fails the test unless got carries a per-root failure
+// for root with no outer error, and returns that shared error.
+func sharedRootErr(t *testing.T, got ensureOutcome, root, what string) error {
+	t.Helper()
+	if got.err != nil {
+		t.Fatalf("%s err = %v, want nil with a per-root failure", what, got.err)
+	}
+	rootErr, ok := got.failed[root]
+	if !ok || rootErr == nil {
+		t.Fatalf("%s failed = %v, want root %s present with an error", what, got.failed, root)
+	}
+	return rootErr
+}
+
+// awaitEnsure collects one ensure outcome or fails on timeout.
+func awaitEnsure(t *testing.T, out <-chan ensureOutcome, what string) ensureOutcome {
+	t.Helper()
+	select {
+	case got := <-out:
+		return got
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+		return ensureOutcome{}
+	}
+}
+
+// Concurrent Ensures for one root share a single dispatch: the
+// leader fetches manifest plus chunks once and every waiter reports
+// the root complete from that one fetch.
+func TestBlobEnsureCoalescesConcurrentSameRoot(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	data := testBlobData(600*1024 + 123)
+	root := publishChunked(t, storeA, data)
+	gate := make(chan struct{})
+	peer, registry := coalescePeer(t, storeA, gate)
+	syncer := New(storeB, nil, nil)
+
+	leader := ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer})
+	awaitManifestStart(t, registry)
+	waiters := make([]<-chan ensureOutcome, 0, 3)
+	for range 3 {
+		waiters = append(waiters, ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer}))
+	}
+	// Give the waiters time to park on the in-flight call before the
+	// gate opens; the handler blocks either way.
+	time.Sleep(250 * time.Millisecond)
+	close(gate)
+
+	first := awaitEnsure(t, leader, "leader")
+	if first.err != nil || len(first.failed) != 0 {
+		t.Fatalf("leader = %+v, want success", first)
+	}
+	for i, waiter := range waiters {
+		got := awaitEnsure(t, waiter, fmt.Sprintf("waiter %d", i))
+		if got.err != nil || len(got.failed) != 0 {
+			t.Fatalf("waiter %d = %+v, want success", i, got)
+		}
+	}
+	if got := registry.manifestHits.Load(); got != 1 {
+		t.Fatalf("manifest hits = %d, want 1 shared dispatch", got)
+	}
+	if got := registry.blobHits.Load(); got != 3 {
+		t.Fatalf("blob hits = %d, want 3 chunks fetched once", got)
+	}
+	assertBlobComplete(t, syncer, ctx, root)
+}
+
+// A failing leader shares its per-root error with every waiter, the
+// in-flight registry clears, and the next call retries as a fresh
+// dispatch instead of replaying the cached failure.
+func TestBlobEnsureLeaderFailureSharedAndRetry(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	sum := sha256.Sum256(testBlobData(12345))
+	root := "sha256:" + hex.EncodeToString(sum[:])
+	gate := make(chan struct{})
+	peer, registry := coalescePeer(t, storeA, gate)
+	syncer := New(storeB, nil, nil)
+
+	leader := ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer})
+	awaitManifestStart(t, registry)
+	waiters := make([]<-chan ensureOutcome, 0, 3)
+	for range 3 {
+		waiters = append(waiters, ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer}))
+	}
+	time.Sleep(250 * time.Millisecond)
+	close(gate)
+
+	first := awaitEnsure(t, leader, "leader")
+	leaderErr := sharedRootErr(t, first, root, "leader")
+	for i, waiter := range waiters {
+		got := awaitEnsure(t, waiter, fmt.Sprintf("waiter %d", i))
+		waiterErr := sharedRootErr(t, got, root, fmt.Sprintf("waiter %d", i))
+		if waiterErr.Error() != leaderErr.Error() {
+			t.Fatalf("waiter %d err = %v, want the leader's %v shared verbatim", i, waiterErr, leaderErr)
+		}
+	}
+	if got := registry.manifestHits.Load(); got != 1 {
+		t.Fatalf("manifest hits = %d, want 1 shared dispatch", got)
+	}
+	syncer.inflightMu.Lock()
+	inflight := len(syncer.inflight)
+	syncer.inflightMu.Unlock()
+	if inflight != 0 {
+		t.Fatalf("inflight = %d entries after failure, want cleared", inflight)
+	}
+
+	// Not poisoned: a later call dispatches again and fails on its
+	// own merits against the same empty peer.
+	retry := awaitEnsure(t, ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer}), "retry")
+	if retry.err != nil {
+		t.Fatalf("retry err = %v, want a fresh dispatch failure", retry.err)
+	}
+	if _, ok := retry.failed[root]; !ok {
+		t.Fatalf("retry failed = %v, want the root failed again", retry.failed)
+	}
+	if got := registry.manifestHits.Load(); got != 2 {
+		t.Fatalf("manifest hits after retry = %d, want 2 (one fresh dispatch)", got)
+	}
+}
+
+// A waiter whose context ends returns its own context error while
+// the leader keeps fetching for the remaining callers.
+func TestBlobEnsureWaiterCtxCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	root := publishChunked(t, storeA, testBlobData(600*1024+123))
+	gate := make(chan struct{})
+	peer, registry := coalescePeer(t, storeA, gate)
+	syncer := New(storeB, nil, nil)
+
+	leader := ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer})
+	awaitManifestStart(t, registry)
+
+	waiterCtx, cancel := context.WithCancel(ctx)
+	waiter := ensureAsync(syncer, waiterCtx, []string{root}, []blobPeer{peer})
+	time.Sleep(250 * time.Millisecond)
+	cancel()
+
+	gotWaiter := awaitEnsure(t, waiter, "cancelled waiter")
+	if !errors.Is(gotWaiter.err, context.Canceled) {
+		t.Fatalf("waiter err = %v, want context.Canceled", gotWaiter.err)
+	}
+	select {
+	case got := <-leader:
+		t.Fatalf("leader returned %+v while still gated behind the cancelled waiter", got)
+	default:
+	}
+	close(gate)
+
+	first := awaitEnsure(t, leader, "leader")
+	if first.err != nil || len(first.failed) != 0 {
+		t.Fatalf("leader = %+v, want success after the waiter bailed", first)
+	}
+	if got := registry.manifestHits.Load(); got != 1 {
+		t.Fatalf("manifest hits = %d, want 1 shared dispatch", got)
+	}
+	assertBlobComplete(t, syncer, ctx, root)
+}
+
+// An EnsureRepoDigests pass overlapping a single-root Ensure leads
+// only the roots nobody is fetching: the shared root dispatches
+// once, the extra root dispatches once, and both callers succeed
+// with a complete store.
+func TestBlobEnsureRepoDigestsCoalescesOverlap(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	rootA := publishChunked(t, storeA, testBlobData(600*1024+123))
+	rootB := publishChunked(t, storeA, testBlobData(300*1024+7))
+	gate := make(chan struct{})
+	peer, registry := coalescePeer(t, storeA, gate)
+	syncer := New(storeB, nil, nil)
+
+	single := ensureAsync(syncer, ctx, []string{rootA}, []blobPeer{peer})
+	awaitManifestStart(t, registry)
+
+	repoOut := make(chan map[string]error, 1)
+	go func() {
+		repoOut <- syncer.EnsureRepoDigests(ctx, []blobPeer{peer})
+	}()
+	// One manifest hit for the single-root leader, one for the repo
+	// pass leading the second root. The shared root must not appear
+	// twice.
+	waitManifestHits(t, registry, 2)
+	time.Sleep(250 * time.Millisecond)
+	close(gate)
+
+	first := awaitEnsure(t, single, "single root ensure")
+	if first.err != nil || len(first.failed) != 0 {
+		t.Fatalf("single = %+v, want success", first)
+	}
+	select {
+	case failed := <-repoOut:
+		if len(failed) != 0 {
+			t.Fatalf("repo digests failed = %v, want none", failed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("repo digests did not return")
+	}
+	if got := registry.manifestHits.Load(); got != 2 {
+		t.Fatalf("manifest hits = %d, want 2 (one per distinct root)", got)
+	}
+	assertBlobComplete(t, syncer, ctx, rootA)
+	assertBlobComplete(t, syncer, ctx, rootB)
+}
