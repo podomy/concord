@@ -62,7 +62,7 @@ Data Flow Diagrams
        │
        ├──► MQTT Announcements (/concord/discovery, broker only)
        │         │
-       └──► SWIM Gossip (UDP :17946)
+       └──► SWIM Gossip (UDP :7946)
                  │
                  ▼
        Peer Memberlist
@@ -416,6 +416,8 @@ return. Appends serialize on a mutex and open with O_APPEND, so
 concurrent writers never interleave mid-line and every recorded byte
 offset stays a line boundary for the life of the file. Readers open
 separate read-only handles; the serving index seeks them by offset.
+
+At open the journal truncates any unterminated torn tail past the last newline (fsynced) before seeding its in-memory dedup set. That set holds one entry per event ID in the file, so memory is O(events) in journal size; exact dedup needs every ID, so no probabilistic filter is used. Archiving or rotating journal.jsonl is operator-owned (see docs/trail.md) and resets the set on the next open.
 
 That encoding is more than enough and stays that way on purpose.
 Coordination events are small and infrequent, so parse cost and verbosity

@@ -185,7 +185,7 @@ Memberlist view with gossiped metadata. Empty list (not 503) when the
 peer service is missing:
 
   {"nodes": [{
-    "id": "a1b2c3d4-...", "address": "192.168.1.10:17946", "state": "alive",
+    "id": "a1b2c3d4-...", "address": "192.168.1.10:7946", "state": "alive",
     "wireguard_public_key": "+abc123xyz...",
     "cpu_percent": 10, "mem_percent": 20, "disk_percent": 30,
     "lat": 47.6, "lon": 8.9, "anchor": true

@@ -6,7 +6,7 @@ Prerequisites: Go 1.26.3 or later, CGO off (pure Go, no C toolchain).
 
 From a checkout:
 
-  go build -trimpath -ldflags="-s -w" -o concord ./cmd/concord
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o concord ./cmd/concord
 
 For another target:
 
