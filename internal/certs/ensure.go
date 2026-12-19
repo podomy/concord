@@ -102,7 +102,8 @@ func ensure() (Paths, *x509.Certificate, error) {
 		return Paths{}, nil, err
 	}
 
-	if err := requireCA(paths); err != nil {
+	err = requireCA(paths)
+	if err != nil {
 		return Paths{}, nil, err
 	}
 
@@ -110,7 +111,8 @@ func ensure() (Paths, *x509.Certificate, error) {
 	if err != nil {
 		return Paths{}, nil, err
 	}
-	if err := validateCA(caCert, caKey, clock.Now()); err != nil {
+	err = validateCA(caCert, caKey, clock.Now())
+	if err != nil {
 		return Paths{}, nil, err
 	}
 
@@ -121,7 +123,8 @@ func ensure() (Paths, *x509.Certificate, error) {
 // and that ca.key is mode 0600 or stricter. Fail closed on group or other
 // access, matching gossip key handling in peerdiscovery.
 func requireCA(paths Paths) error {
-	if _, err := os.Stat(paths.CA); err != nil {
+	_, err := os.Stat(paths.CA)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("CA not provisioned: missing %s (place ca.crt and ca.key under the certs directory)", paths.CA)
 		}
@@ -134,7 +137,8 @@ func requireCA(paths Paths) error {
 		}
 		return fmt.Errorf("stat %s: %w", paths.CAKey, err)
 	}
-	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+	perm := info.Mode().Perm()
+	if perm&0o077 != 0 {
 		return fmt.Errorf(
 			"refusing ca key %s with mode %04o: want 0600 (group and others must have no access)",
 			paths.CAKey,
@@ -144,10 +148,26 @@ func requireCA(paths Paths) error {
 	return nil
 }
 
-// validateCA fails closed when the CA certificate is outside its validity
-// window at now or the private key does not match the certificate public
-// key. Transport must never start on an expired or mismatched anchor.
+// MinCAKeyBits is the smallest RSA size accepted for the fleet CA.
+// Exported so transport shares one floor with certs instead of
+// hardcoding a second 2048.
+const MinCAKeyBits = 2048
+
+// validateCA fails closed when the CA certificate is not a CA, lacks
+// valid basic constraints or the cert-signing usage, carries a weak
+// RSA key, is outside its validity window at now, or the private key
+// does not match the certificate public key. Transport must never
+// start on an expired, non-CA, weak, or mismatched anchor.
 func validateCA(caCert *x509.Certificate, caKey *rsa.PrivateKey, now time.Time) error {
+	if !caCert.IsCA {
+		return fmt.Errorf("ca certificate is not a CA") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	if !caCert.BasicConstraintsValid {
+		return fmt.Errorf("ca certificate basic constraints invalid") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	if caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("ca certificate lacks cert-sign key usage") //nolint:perfsprint // plain sentinel, no wrap target
+	}
 	if now.Before(caCert.NotBefore) {
 		return fmt.Errorf(
 			"ca certificate not valid before %s (now %s)",
@@ -165,6 +185,9 @@ func validateCA(caCert *x509.Certificate, caKey *rsa.PrivateKey, now time.Time) 
 	rsaPub, ok := caCert.PublicKey.(*rsa.PublicKey)
 	if !ok {
 		return fmt.Errorf("ca certificate key is %T, want *rsa.PublicKey", caCert.PublicKey)
+	}
+	if rsaPub.N.BitLen() < MinCAKeyBits {
+		return fmt.Errorf("ca certificate key is %d bits, want at least %d", rsaPub.N.BitLen(), MinCAKeyBits)
 	}
 	if caKey.N.Cmp(rsaPub.N) != 0 || caKey.E != rsaPub.E {
 		return fmt.Errorf("ca key does not match ca certificate") //nolint:perfsprint // plain sentinel, no wrap target
