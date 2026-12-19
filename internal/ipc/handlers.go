@@ -147,12 +147,15 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 	defer s.submitMu.Unlock()
 	if input.ID == uuid.Nil {
 		input.ID = uuid.New()
-	} else if existing, err := s.workloads.Get(r.Context(), input.ID); err != nil {
-		writeInternal(w, s.logger, err, "failed to check workload id")
-		return
-	} else if existing != nil {
-		writeError(w, http.StatusConflict, "workload id already exists")
-		return
+	} else {
+		existing, err := s.workloads.Get(r.Context(), input.ID)
+		if err != nil {
+			writeInternal(w, s.logger, err, "failed to check workload id")
+			return
+		} else if existing != nil {
+			writeError(w, http.StatusConflict, "workload id already exists")
+			return
+		}
 	}
 
 	spec := sdkToInternalWorkload(input)
@@ -167,7 +170,8 @@ func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, s.logger, err, "failed to check dependencies")
 		return
 	}
-	if err := workload.CheckNoCycle(live, spec); err != nil {
+	err = workload.CheckNoCycle(live, spec)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "dependency cycle: "+err.Error())
 		return
 	}
@@ -314,7 +318,8 @@ func (s *Server) handleWorkloadLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if tailStr := r.URL.Query().Get("tail"); tailStr != "" {
+	tailStr := r.URL.Query().Get("tail")
+	if tailStr != "" {
 		tail, err := strconv.Atoi(tailStr)
 		if err != nil || tail < 0 {
 			writeError(w, http.StatusBadRequest, "invalid tail parameter: must be a non-negative integer")
@@ -366,7 +371,8 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := spec.Validate(); err != nil {
+	err = spec.Validate()
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "stored workload spec is invalid: "+err.Error())
 		return
 	}
@@ -378,7 +384,8 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated.AssignmentEpoch++
-	if err := updated.Validate(); err != nil {
+	err = updated.Validate()
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid workload: "+err.Error())
 		return
 	}
@@ -488,14 +495,16 @@ func (s *Server) handleSetPosition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := node.PersistPosition(pos.Lat, pos.Lon); err != nil {
+	err := node.PersistPosition(pos.Lat, pos.Lon)
+	if err != nil {
 		writeInternal(w, s.logger, err, "persist position")
 		return
 	}
 
 	s.peerService.SetPosition(pos.Lat, pos.Lon)
 	s.sampler.RecordPosition(pos)
-	if err := s.peerService.Publish(); err != nil {
+	err = s.peerService.Publish()
+	if err != nil {
 		s.logger.Debug("publish position", logs.Error(err))
 	}
 

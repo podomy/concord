@@ -604,6 +604,174 @@ func TestIPCServerRestartAfterShutdown(t *testing.T) {
 	}
 }
 
+// Cancelling the first run's context after a restart must not kill the
+// second run: the watcher is generation-scoped.
+func TestIPCServerStaleWatcherDoesNotKillRestart(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	socketPath := filepath.Join(tempDir, "gen.sock")
+	dbPath := filepath.Join(tempDir, "test.db")
+	journalPath := filepath.Join(tempDir, "journal.jsonl")
+
+	kv, err := kvstore.OpenDBPath(dbPath)
+	if err != nil {
+		t.Fatalf("open kv store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kv.Close() //nolint:errcheck // best-effort test cleanup
+	})
+	j, err := journal.OpenJSONLPath(journalPath)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = j.Close() //nolint:errcheck // best-effort test cleanup
+	})
+	workloads := journalview.NewWorkloads(kv)
+	views := []journalview.View{workloads}
+	server := ipc.NewServer(uuid.New(), j, views, workloads, nil, logs.NewNop(), nil)
+
+	oldCtx, cancelOld := context.WithCancel(context.Background())
+	if err := server.Start(oldCtx, socketPath); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	if err := server.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if err := server.Start(context.Background(), socketPath); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	defer func() {
+		_ = server.Shutdown(context.Background()) //nolint:errcheck // best-effort test cleanup
+	}()
+
+	cancelOld()
+
+	// Poll for liveness until the deadline: a stale watcher that fires
+	// late kills the restarted server inside this window, and the next
+	// poll fails instead of passing on one lucky early check.
+	deadline := time.Now().Add(time.Second)
+	for {
+		client, err := sdk.Dial(socketPath)
+		if err != nil {
+			t.Fatalf("dial after stale cancel (server was killed): %v", err)
+		}
+		_, err = client.List(context.Background())
+		closeErr := client.Close()
+		if closeErr != nil {
+			t.Fatalf("close probe client: %v", closeErr)
+		}
+		if err != nil {
+			t.Fatalf("list after stale cancel: %v", err)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Start must not unlink a live server's socket: a second server on the
+// same path fails, and the first keeps serving. A stale socket file with
+// no listener is removed and rebound.
+func TestIPCServerStartRefusesLiveSocketAndRebindsStale(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	socketPath := filepath.Join(tempDir, "live.sock")
+	dbPath := filepath.Join(tempDir, "test.db")
+	journalPath := filepath.Join(tempDir, "journal.jsonl")
+
+	kv, err := kvstore.OpenDBPath(dbPath)
+	if err != nil {
+		t.Fatalf("open kv store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kv.Close() //nolint:errcheck // best-effort test cleanup
+	})
+	j, err := journal.OpenJSONLPath(journalPath)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = j.Close() //nolint:errcheck // best-effort test cleanup
+	})
+	workloads := journalview.NewWorkloads(kv)
+	views := []journalview.View{workloads}
+
+	first := ipc.NewServer(uuid.New(), j, views, workloads, nil, logs.NewNop(), nil)
+	if err := first.Start(context.Background(), socketPath); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	defer func() {
+		_ = first.Shutdown(context.Background()) //nolint:errcheck // best-effort test cleanup
+	}()
+
+	second := ipc.NewServer(uuid.New(), j, views, workloads, nil, logs.NewNop(), nil)
+	err = second.Start(context.Background(), socketPath)
+	if !errors.Is(err, ipc.ErrAlreadyRunning) {
+		t.Fatalf("second start on live socket = %v, want ErrAlreadyRunning", err)
+	}
+
+	// The first server still owns the socket and serves.
+	client, err := sdk.Dial(socketPath)
+	if err != nil {
+		t.Fatalf("dial first server after rejected steal: %v", err)
+	}
+	defer func() {
+		_ = client.Close() //nolint:errcheck // best-effort test cleanup
+	}()
+	if _, err := client.List(context.Background()); err != nil {
+		t.Fatalf("list from first server: %v", err)
+	}
+
+	// Shutdown unlinks; a fresh listener that dies leaves a stale file,
+	// which the next Start removes and rebinds.
+	if err := first.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown first: %v", err)
+	}
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(context.Background(), "unix", socketPath)
+	if err != nil {
+		t.Fatalf("plant stale listener: %v", err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close stale listener: %v", err)
+	}
+	third := ipc.NewServer(uuid.New(), j, views, workloads, nil, logs.NewNop(), nil)
+	if err := third.Start(context.Background(), socketPath); err != nil {
+		t.Fatalf("start over stale socket: %v", err)
+	}
+	defer func() {
+		_ = third.Shutdown(context.Background()) //nolint:errcheck // best-effort test cleanup
+	}()
+}
+
+// A Start on a cancelled context fails with the context error and
+// leaves the live server's socket file and listener untouched: the
+// probe proved nothing, so nothing may be unlinked.
+func TestIPCServerStartCancelledCtxPreservesLiveSocket(t *testing.T) {
+	h := setupTestServer(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	second := ipc.NewServer(uuid.New(), h.journal, nil, h.workloads, nil, logs.NewNop(), nil)
+	err := second.Start(ctx, h.socketPath)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("start with cancelled ctx = %v, want context.Canceled", err)
+	}
+
+	_, err = os.Stat(h.socketPath)
+	if err != nil {
+		t.Fatalf("live socket file gone after cancelled start: %v", err)
+	}
+	if _, err := h.client.List(context.Background()); err != nil {
+		t.Fatalf("first server no longer serving after cancelled start: %v", err)
+	}
+}
+
 // A resubmission closing a dependency loop is rejected: cycles would
 // stall every member of the loop forever.
 func TestIPCSubmitRejectsDependencyCycle(t *testing.T) {
