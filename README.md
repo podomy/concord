@@ -47,7 +47,7 @@ Compile-tested on Linux for amd64, arm64, armv7, armv6, and riscv64. The idle da
 
 ## Docs and SDK
 
-Full docs live in [docs/](/docs).
+Full docs live in [docs/](/docs). DDS and MQTT conformance claims and their test evidence are defined in [docs/conformance.md](/docs/conformance.md).
 
 The SDK lives in [podomy/concord-sdk](https://github.com/podomy/concord-sdk), licensed separately under Apache License 2.0; client reference and examples live there.
 
