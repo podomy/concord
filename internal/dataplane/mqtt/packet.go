@@ -287,29 +287,77 @@ func appendConnectCredentials(body []byte, opts ConnectOptions) ([]byte, error) 
 	return body, nil
 }
 
+// connackProps carries the CONNACK property values the client acts
+// on. ReceiveMaximum and MaximumPacketSize of zero are protocol
+// errors (their defaults are unbounded), so zero keeps doubling as
+// the absent marker for those two. ServerKeepAlive is different:
+// zero is a real override that disables keepalive (MQTT-5 section
+// 3.2.2.3), so serverKeepAliveSet carries presence separately and
+// only an absent property leaves the client's own keepalive in
+// force. TopicAliasMaximum is parsed for validation but recorded
+// nowhere: the client sends full topic names and never aliases.
+// Session Expiry Interval is likewise accepted on CONNACK (MQTT-5
+// section 3.2.2.3.2) but parsed, skipped, and recorded nowhere:
+// concord proposes no session expiry in CONNECT and keeps no
+// persistent session to apply the server value to.
+type connackProps struct {
+	// serverKeepAlive is the ServerKeepAlive override, seconds.
+	// Meaningful only when serverKeepAliveSet is true; zero then
+	// disables the keepalive watchdog and ping cadence.
+	serverKeepAlive uint16
+	// serverKeepAliveSet reports whether the property appeared at
+	// all, including with value zero.
+	serverKeepAliveSet bool
+	// receiveMaximum caps concurrent unacked QoS 1 and QoS 2 publishes.
+	receiveMaximum uint16
+	// maximumPacketSize caps one outbound packet in bytes.
+	maximumPacketSize uint32
+}
+
 // DecodeConnAck validates one CONNACK packet and reports the reason code.
 //
 // Version selects the framing: v5 carries session present plus reason
 // plus properties, 3.1.1 carries session present plus return code only.
 // Reason 0 accepts on both; anything else fails the dial. Fixed header
 // flags must be zero and the session present byte must be 0 or 1 with
-// reserved bits clear on both versions.
+// reserved bits clear on both versions. The v5 property section is
+// parsed: malformed values, duplicate session properties, unknown
+// identifiers, and zero ReceiveMaximum or MaximumPacketSize fail
+// loudly instead of being silently skipped, because the handshake
+// acts on the session properties (see decodeConnAckFull).
 func DecodeConnAck(version Version, packet []byte) (byte, error) {
-	body, err := decodeConnAckBody(version, packet)
+	reason, _, err := decodeConnAckFull(version, packet)
 	if err != nil {
 		return 0, err
+	}
+
+	return reason, nil
+}
+
+// decodeConnAckFull validates one CONNACK and reports reason plus the
+// session properties the handshake applies.
+//
+// The exported DecodeConnAck keeps returning only the reason byte;
+// Dial uses this full form so CONNACK ServerKeepAlive, ReceiveMaximum,
+// and MaximumPacketSize take effect on the live session.
+func decodeConnAckFull(version Version, packet []byte) (byte, connackProps, error) {
+	var props connackProps
+
+	body, err := decodeConnAckBody(version, packet)
+	if err != nil {
+		return 0, props, err
 	}
 
 	if version == Version311 {
-		return body[1], nil
+		return body[1], props, nil
 	}
 
-	err = checkConnAckProps(body)
+	props, err = parseConnAckProps(body)
 	if err != nil {
-		return 0, err
+		return 0, connackProps{}, err
 	}
 
-	return body[1], nil
+	return body[1], props, nil
 }
 
 // decodeConnAckBody validates framing and returns the CONNACK body.
@@ -360,26 +408,167 @@ func decodeConnAckBody(version Version, packet []byte) ([]byte, error) {
 	return body, nil
 }
 
-// checkConnAckProps validates the v5 CONNACK property section.
+// parseConnAckProps parses the v5 CONNACK property section.
 //
-// Only framing is checked: concord acts on nothing inside CONNACK
-// properties, so unknown identifiers are skipped rather than
-// rejected. A malformed length still fails loudly.
-func checkConnAckProps(body []byte) error {
+// The section length framing is checked first, then each property is
+// walked. Every known singleton property (all of them except User
+// Property, the one repeatable CONNACK property) rejects duplicates
+// per MQTT-5 section 2.2.2; the four session properties are tracked
+// individually as well because their values need stricter checks
+// (zero ReceiveMaximum or MaximumPacketSize are protocol errors),
+// and ServerKeepAlive records presence separately so a present zero
+// disables keepalive instead of reading as absent. An identifier
+// that may not appear on CONNACK (MQTT-5 section 3.2.2.3, see
+// isConnAckProp) fails loudly instead of being skipped by shape:
+// a known identifier valid only on another packet is just as much
+// a protocol error as an unknown one. Remaining allowed
+// identifiers are skipped by their known value shape.
+// TopicAliasMaximum is validated and dropped: the client sends full
+// topic names and records no alias state.
+func parseConnAckProps(body []byte) (connackProps, error) {
+	var props connackProps
+
 	if len(body) < 3 {
-		return fmt.Errorf("mqtt: v5 connack body %d shorter than flags plus reason plus properties", len(body))
+		return props, fmt.Errorf("mqtt: v5 connack body %d shorter than flags plus reason plus properties", len(body))
 	}
 
 	propsLen, propsUsed, err := decodeVarint(body[2:])
 	if err != nil {
-		return err
+		return props, err
 	}
 
 	if 2+propsUsed+int(propsLen) != len(body) {
-		return fmt.Errorf("mqtt: v5 connack properties %d mismatch body %d", propsLen, len(body))
+		return props, fmt.Errorf("mqtt: v5 connack properties %d mismatch body %d", propsLen, len(body))
 	}
 
-	return nil
+	rest := body[2+propsUsed:]
+
+	var seenKeepAlive, seenReceive, seenAlias, seenPacketSize bool
+
+	seenSingleton := make(map[uint32]bool)
+
+	for len(rest) > 0 {
+		id, used, err := decodeVarint(rest)
+		if err != nil {
+			return connackProps{}, err
+		}
+
+		rest = rest[used:]
+
+		if !isConnAckProp(id) {
+			return connackProps{}, fmt.Errorf("mqtt: connack property %d not allowed on connack", id)
+		}
+
+		if id != propUserProperty {
+			if seenSingleton[id] {
+				return connackProps{}, fmt.Errorf("mqtt: connack property %d duplicated", id)
+			}
+
+			seenSingleton[id] = true
+		}
+		rest, err = applyConnAckProp(id, rest, &props, &seenKeepAlive, &seenReceive, &seenAlias, &seenPacketSize)
+		if err != nil {
+			return connackProps{}, err
+		}
+	}
+
+	return props, nil
+}
+
+// applyConnAckProp consumes one CONNACK property value from rest,
+// recording the session properties into props and marking duplicates
+// in the seen flags. It returns the remaining bytes past the value.
+func applyConnAckProp(id uint32, rest []byte, props *connackProps, seenKeepAlive, seenReceive, seenAlias, seenPacketSize *bool) ([]byte, error) {
+	switch id {
+	case propServerKeepAlive:
+		rest, err := applyConnAckTwoByte(id, rest, seenKeepAlive, &props.serverKeepAlive)
+		if err != nil {
+			return nil, err
+		}
+
+		// Present zero is a real override (keepalive disabled), so
+		// presence rides in its own flag instead of the value.
+		props.serverKeepAliveSet = true
+
+		return rest, nil
+	case propReceiveMaximum:
+		rest, err := applyConnAckTwoByte(id, rest, seenReceive, &props.receiveMaximum)
+		if err != nil {
+			return nil, err
+		}
+
+		if props.receiveMaximum == 0 {
+			return nil, errors.New("mqtt: connack receive maximum is zero") //nolint:wrapcheck // new error, nothing to wrap
+		}
+
+		return rest, nil
+	case propTopicAliasMaximum:
+		// Validated, then dropped: the client keeps no alias state.
+		var sink uint16
+
+		return applyConnAckTwoByte(id, rest, seenAlias, &sink)
+	case propMaximumPacketSize:
+		return applyConnAckPacketSize(id, rest, seenPacketSize, &props.maximumPacketSize)
+	default:
+		consumed, err := skipPropValue(id, rest)
+		if err != nil {
+			return nil, err
+		}
+
+		return rest[consumed:], nil
+	}
+}
+
+// applyConnAckTwoByte consumes one two byte CONNACK property:
+// duplicate identifiers fail, truncated values fail, and the value
+// lands in out. It returns the bytes past the value.
+func applyConnAckTwoByte(id uint32, rest []byte, seen *bool, out *uint16) ([]byte, error) {
+	if *seen {
+		return nil, fmt.Errorf("mqtt: connack property %d duplicated", id)
+	}
+	*seen = true
+
+	value, err := connAckTwoByteValue(id, rest)
+	if err != nil {
+		return nil, err
+	}
+
+	*out = value
+
+	return rest[2:], nil
+}
+
+// applyConnAckPacketSize consumes the four byte MaximumPacketSize
+// CONNACK property: duplicates, truncation, and a zero value (the
+// unlimited marker is absence, not zero) all fail.
+func applyConnAckPacketSize(id uint32, rest []byte, seen *bool, out *uint32) ([]byte, error) {
+	if *seen {
+		return nil, fmt.Errorf("mqtt: connack property %d duplicated", id)
+	}
+	*seen = true
+
+	if len(rest) < 4 {
+		return nil, fmt.Errorf("mqtt: connack property %d truncated", id)
+	}
+
+	value := uint32(rest[0])<<24 | uint32(rest[1])<<16 | uint32(rest[2])<<8 | uint32(rest[3])
+
+	if value == 0 {
+		return nil, errors.New("mqtt: connack maximum packet size is zero") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	*out = value
+
+	return rest[4:], nil
+}
+
+// connAckTwoByteValue reads one two byte CONNACK property value.
+func connAckTwoByteValue(id uint32, rest []byte) (uint16, error) {
+	if len(rest) < 2 {
+		return 0, fmt.Errorf("mqtt: connack property %d truncated", id)
+	}
+
+	return uint16(rest[0])<<8 | uint16(rest[1]), nil
 }
 
 // EncodePublish renders one MQTT PUBLISH packet with user properties.
@@ -807,39 +996,18 @@ func checkPubCompResult(version Version, body []byte) error {
 
 // checkSubAckGrants validates one SUBACK granted list.
 //
-// The v5 property section is framing-checked and skipped: concord acts
-// on nothing inside it, so unknown identifiers are skipped rather
-// than rejected. Grant count is not tied to the filter count because
-// concord only ever sends single-filter subscribes.
+// The v5 property section is validated like every other ack here:
+// only Reason String and User Property may appear (MQTT-5 section
+// 3.9.2.1, see isSubAckProp), each singleton at most once. Grant
+// count is not tied to the filter count because concord only ever
+// sends single-filter subscribes.
 func checkSubAckGrants(version Version, body []byte) error {
-	if len(body) < 2 {
-		return fmt.Errorf("mqtt: suback body shorter than packet id: %d", len(body))
+	grants, err := decodeSubAckGrants(version, body)
+	if err != nil {
+		return err
 	}
 
-	if body[0] == 0 && body[1] == 0 {
-		return errors.New("mqtt: ack carries zero packet id") //nolint:wrapcheck // new error, nothing to wrap
-	}
-
-	rest := body[2:]
-
-	if version == Version5 {
-		propsLen, used, err := decodeVarint(rest)
-		if err != nil {
-			return err
-		}
-
-		if len(rest)-used < int(propsLen) {
-			return errors.New("mqtt: suback properties exceed body") //nolint:wrapcheck // new error, nothing to wrap
-		}
-
-		rest = rest[used+int(propsLen):]
-	}
-
-	if len(rest) == 0 {
-		return errors.New("mqtt: suback carries no granted code") //nolint:wrapcheck // new error, nothing to wrap
-	}
-
-	for _, granted := range rest {
+	for _, granted := range grants {
 		if granted >= 0x80 {
 			return fmt.Errorf("mqtt: subscription refused by broker with reason %#02x", granted)
 		}
@@ -850,6 +1018,80 @@ func checkSubAckGrants(version Version, body []byte) error {
 	}
 
 	return nil
+}
+
+// decodeSubAckGrants splits one SUBACK body into packet id plus the
+// granted code list, validating the v5 property section.
+//
+// The returned codes alias body; callers copy what they keep.
+func decodeSubAckGrants(version Version, body []byte) ([]byte, error) {
+	if len(body) < 2 {
+		return nil, fmt.Errorf("mqtt: suback body shorter than packet id: %d", len(body))
+	}
+
+	if body[0] == 0 && body[1] == 0 {
+		return nil, errors.New("mqtt: ack carries zero packet id") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	rest := body[2:]
+
+	if version == Version5 {
+		stripped, err := stripSubAckProps(rest)
+		if err != nil {
+			return nil, err
+		}
+
+		rest = stripped
+	}
+
+	if len(rest) == 0 {
+		return nil, errors.New("mqtt: suback carries no granted code") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	return rest, nil
+}
+
+// stripSubAckProps validates the v5 SUBACK property section at the
+// head of rest and returns the granted-code bytes after it. Only
+// Reason String and User Property may appear (see isSubAckProp),
+// each singleton at most once.
+func stripSubAckProps(rest []byte) ([]byte, error) {
+	propsLen, used, err := decodeVarint(rest)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(rest)-used < int(propsLen) {
+		return nil, errors.New("mqtt: suback properties exceed body") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	if propsLen > 0 {
+		props := rest[used : used+int(propsLen)]
+
+		err = checkPropsAllowed(packetSubAck, props)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return rest[used+int(propsLen):], nil
+}
+
+// subAckGrantedCodes decodes the granted list of one SUBACK packet.
+//
+// Non-SUBACK packets fail loudly. The returned codes alias packet;
+// callers copy what they keep.
+func subAckGrantedCodes(version Version, packet []byte) ([]byte, error) {
+	body, err := decodeAckBody(packet)
+	if err != nil {
+		return nil, err
+	}
+
+	if packet[0]>>4 != packetSubAck {
+		return nil, fmt.Errorf("mqtt: ack type %d is not %d", packet[0]>>4, packetSubAck)
+	}
+
+	return decodeSubAckGrants(version, body)
 }
 
 // stripUnsubAckProps validates the v5 property section and
@@ -875,7 +1117,13 @@ func stripUnsubAckProps(rest []byte) ([]byte, error) {
 	return rest[used+int(propsLen):], nil
 }
 
-// checkUnsubAckGrants validates one UNSUBACK single code.
+// checkUnsubAckGrants validates one UNSUBACK body.
+//
+// MQTT 3.1.1 section 3.11.2.1: the body is the packet identifier
+// only (Remaining Length 2), with no reason code, so v3 accepts
+// exactly the bare form and rejects any trailing byte. Version 5
+// section 3.11.2 carries one reason code after the property
+// section; 0x00 and 0x11 are the only success codes.
 func checkUnsubAckGrants(version Version, body []byte) error {
 	if len(body) < 2 {
 		return fmt.Errorf("mqtt: unsuback body shorter than packet id: %d", len(body))
@@ -887,15 +1135,29 @@ func checkUnsubAckGrants(version Version, body []byte) error {
 
 	rest := body[2:]
 
-	if version == Version5 {
+	switch version {
+	case Version311:
+		if len(rest) != 0 {
+			return fmt.Errorf("mqtt: v3 unsuback carries %d extra bytes, want bare packet id", len(rest))
+		}
+
+		return nil
+	case Version5:
 		stripped, err := stripUnsubAckProps(rest)
 		if err != nil {
 			return err
 		}
 
-		rest = stripped
+		return checkUnsubAckCode(stripped)
+	default:
+		return fmt.Errorf("mqtt: unsuback version %d unknown", int(version))
 	}
+}
 
+// checkUnsubAckCode validates the single v5 UNSUBACK reason code
+// left after the property section: 0x00 and 0x11 succeed, codes at
+// or above 0x80 refuse the unsubscribe, anything else is unknown.
+func checkUnsubAckCode(rest []byte) error {
 	if len(rest) != 1 {
 		return fmt.Errorf("mqtt: unsuback carries %d codes, want 1", len(rest))
 	}
@@ -1227,9 +1489,13 @@ func DecodeUnsubscribe(version Version, packet []byte) (uint16, string, error) {
 	return id, filter, nil
 }
 
-// EncodeUnsubAck renders one UNSUBACK with a single result code.
+// EncodeUnsubAck renders one UNSUBACK.
 //
-// Version311 omits the property section.
+// Version 5 (section 3.11.2) carries packet identifier plus
+// property length plus one reason code. MQTT 3.1.1 section
+// 3.11.2.1 carries the packet identifier only (Remaining Length
+// 2) with no reason code at all, so the v3 form emits the bare
+// identifier and the reason rides nowhere on the wire.
 func EncodeUnsubAck(version Version, packetID uint16, reason byte) ([]byte, error) {
 	if packetID == 0 {
 		return nil, errors.New("mqtt: unsuback carries zero packet id") //nolint:wrapcheck // new error, nothing to wrap
@@ -1250,9 +1516,8 @@ func EncodeUnsubAck(version Version, packetID uint16, reason byte) ([]byte, erro
 		}
 
 		body = append(body, props...)
+		body = append(body, reason)
 	}
-
-	body = append(body, reason)
 
 	header, err := encodeFixedHeader(packetUnsubAck, 0, len(body))
 	if err != nil {
@@ -1334,6 +1599,91 @@ func DecodeAuth(version Version, packet []byte) (byte, error) {
 // EncodePingReq renders one PINGREQ packet.
 func EncodePingReq() []byte {
 	return []byte{packetPingReq << 4, 0x00}
+}
+
+// decodeDisconnectReason reports the reason code of one DISCONNECT.
+//
+// Version311 carries no body and reports reason zero. Version5
+// carries a reason byte plus an optional property section: an empty
+// body reports zero, and a property section is framing-checked
+// (length must match the remaining body) without interpreting its
+// contents. Fixed header flags must be zero and the packet type must
+// be DISCONNECT; anything else fails loudly.
+func decodeDisconnectReason(version Version, packet []byte) (byte, error) {
+	body, err := decodeDisconnectBody(version, packet)
+	if err != nil {
+		return 0, err
+	}
+
+	if version == Version311 || len(body) == 0 {
+		return 0, nil
+	}
+
+	err = checkDisconnectProps(body)
+	if err != nil {
+		return 0, err
+	}
+
+	return body[0], nil
+}
+
+// decodeDisconnectBody validates DISCONNECT framing and returns the
+// body: packet type, zero flags, a known version, a remaining
+// length that matches the packet, and (3.1.1 only) an empty body.
+func decodeDisconnectBody(version Version, packet []byte) ([]byte, error) {
+	if len(packet) < 2 {
+		return nil, fmt.Errorf("mqtt: disconnect shorter than header: %d", len(packet))
+	}
+
+	if packet[0]>>4 != packetDisconnect {
+		return nil, fmt.Errorf("mqtt: disconnect type %d is not %d", packet[0]>>4, packetDisconnect)
+	}
+
+	if packet[0]&0x0F != 0 {
+		return nil, fmt.Errorf("mqtt: disconnect flags %#02x must be zero", packet[0]&0x0F)
+	}
+
+	switch version {
+	case Version5, Version311:
+	default:
+		return nil, fmt.Errorf("mqtt: disconnect version %d unknown", int(version))
+	}
+
+	length, used, err := decodeVarint(packet[1:])
+	if err != nil {
+		return nil, err
+	}
+
+	body := packet[1+used:]
+
+	if len(body) != int(length) {
+		return nil, fmt.Errorf("mqtt: disconnect length %d mismatches %d", length, len(body))
+	}
+
+	if version == Version311 && len(body) != 0 {
+		return nil, fmt.Errorf("mqtt: v3 disconnect length %d must be 0", len(body))
+	}
+
+	return body, nil
+}
+
+// checkDisconnectProps framing-checks the optional v5 DISCONNECT
+// property section after the reason byte.
+func checkDisconnectProps(body []byte) error {
+	if len(body) <= 1 {
+		return nil
+	}
+
+	propsLen, propsUsed, err := decodeVarint(body[1:])
+	if err != nil {
+		return err
+	}
+
+	if 1+propsUsed+int(propsLen) != len(body) {
+		return fmt.Errorf("mqtt: disconnect properties %d mismatch body %d", propsLen, len(body))
+	}
+
+	return nil
 }
 
 // EncodeDisconnect renders one DISCONNECT.

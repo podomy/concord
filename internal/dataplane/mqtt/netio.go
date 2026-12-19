@@ -74,6 +74,17 @@ func writePacketPartial(conn net.Conn, packet []byte) (int, error) {
 // 32 MiB payload plus a 64 KiB topic plus 32 max-size user properties
 // (about 38 MiB all told), with headroom. Anything larger is a
 // corrupt or hostile peer and fails loudly here.
+//
+// This is a Concord-local inbound limit, not a negotiated one.
+// The CONNACK MaximumPacketSize property caps only what the client
+// sends to the broker (MQTT-5 section 3.2.2.3, enforced outbound
+// in checkOutboundSize); the inbound direction is whatever the
+// client advertises in CONNECT (section 3.1.2.11), and concord
+// advertises none, which per spec means no limit. The local
+// 40 MiB cap therefore stands in as concord's own inbound bound:
+// an oversize frame header fails the read, the read loop drops
+// the socket and reconnects (pinned black-box in
+// conformance/session).
 const maxInboundPacket = 40 << 20
 
 // readPacket reads one framed packet from the socket.
@@ -255,7 +266,9 @@ func (c *netConn) pushPublish(packet PublishPacket) {
 }
 
 // Dropped returns the count of evicted receive samples plus best-effort
-// ack write failures after the first per connection (see noteAckDrop).
+// ack write failures after the first per connection (see noteAckDrop)
+// plus outbound samples dropped at replay as undeliverable under the
+// current broker MaximumPacketSize (see dropInflightUndeliverable).
 func (c *netConn) Dropped() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -403,7 +416,10 @@ func (c *netConn) readOne(ctx context.Context) bool {
 
 	c.dispatchPacket(ctx, packet)
 
-	return true
+	// A fatal broker DISCONNECT ends the session: handleDisconnect
+	// marked it fatal and closed the socket, so the read loop exits
+	// here instead of reading (or reconnecting) again.
+	return c.fatalError() == nil
 }
 
 // handleReadError reconnects after a socket drop.
@@ -411,6 +427,10 @@ func (c *netConn) readOne(ctx context.Context) bool {
 // Stale readers yield when another path already resumed, and a closed
 // connection ends the loop.
 func (c *netConn) handleReadError(ctx context.Context, failed net.Conn) bool {
+	if c.fatalError() != nil {
+		return false
+	}
+
 	if c.snapshotClosed() {
 		return false
 	}
@@ -427,9 +447,11 @@ func (c *netConn) handleReadError(ctx context.Context, failed net.Conn) bool {
 // dispatchPacket routes one decoded packet to its handler.
 //
 // Only broker-to-client packets arrive here (PUBLISH, the ack family,
-// PINGRESP, DISCONNECT). There are no decoders for CONNECT, SUBSCRIBE,
-// PINGREQ, or client-sent AUTH by design: concord is the client and never
-// receives them. Unknown types are ignored without effect.
+// PINGRESP, DISCONNECT). Wrong-direction packets (CONNECT, SUBSCRIBE,
+// PINGREQ, AUTH) fall into the default branch and are ignored without
+// effect: concord is the client and never acts on them, and a stray
+// one mid-session must not disturb the live session. Unknown types
+// are ignored the same way.
 func (c *netConn) dispatchPacket(ctx context.Context, packet []byte) {
 	switch packet[0] >> 4 {
 	case packetPublish:
@@ -442,11 +464,7 @@ func (c *netConn) dispatchPacket(ctx context.Context, packet []byte) {
 		// No-op: noteRecv already stamped this packet before dispatch,
 		// which is all the keepalive needs.
 	case packetDisconnect:
-		// A broker DISCONNECT carries no state concord keeps, so any
-		// reason triggers the same reconnect as a socket drop. Only
-		// framing was validated on the way in; the reason code and
-		// properties are intentionally not inspected.
-		c.handleDisconnect(ctx)
+		c.handleDisconnect(ctx, packet)
 	default:
 	}
 }
@@ -547,21 +565,101 @@ func (c *netConn) dispatchAck(packet []byte) {
 		c.ackPubComp(id, result)
 	case packetPubRec:
 		c.handlePubRec(id, result)
+	case packetSubAck:
+		// Record the granted QoS before completing the waiter so
+		// the waiting subscribe stores the grant, not the request.
+		c.recordSubAckGrant(id, result, packet)
+		c.completeWaiter(id, result)
 	default:
 		c.completeWaiter(id, result)
 	}
 }
 
-// handleDisconnect reconnects on a broker sent disconnect.
-func (c *netConn) handleDisconnect(ctx context.Context) {
+// recordSubAckGrant stores the first granted code of one accepted
+// SUBACK for its waiting subscribe.
+//
+// Concord only ever sends single-filter subscribes, so the first
+// code is the grant. A refused or malformed SUBACK records nothing:
+// its waiter fails from the validation result instead.
+func (c *netConn) recordSubAckGrant(id uint16, result error, packet []byte) {
+	if result != nil {
+		return
+	}
+
+	grants, err := subAckGrantedCodes(c.version, packet)
+	if err != nil || len(grants) == 0 {
+		return
+	}
+
+	c.recordSubGrant(id, grants[0])
+}
+
+// handleDisconnect acts on one broker sent DISCONNECT.
+//
+// A v5 reason at or above 0x80 is fatal: the broker is ending the
+// session on purpose (not authorized, session taken over, server
+// shutting down), so the client closes the network connection, fails
+// every waiter and receiver with the reason, and never reconnects.
+// Any lower reason, and every 3.1.1 DISCONNECT (which carries no
+// reason), keeps the socket-drop behavior: redial and resume. A
+// malformed DISCONNECT is dropped and counted without touching the
+// session, matching the other malformed inbound paths.
+func (c *netConn) handleDisconnect(ctx context.Context, packet []byte) {
 	if c.snapshotClosed() {
 		return
 	}
 
+	reason, err := decodeDisconnectReason(c.version, packet)
+	if err != nil {
+		c.noteMalformedDrop("disconnect", err)
+
+		return
+	}
+
+	if c.version == Version5 && reason >= 0x80 {
+		c.markFatal(fmt.Errorf("mqtt: broker disconnect reason %#02x: %w", reason, errBrokerDisconnect))
+
+		return
+	}
+
+	c.broadcast()
+	c.reconnect(ctx)
+}
+
+// markFatal terminates the session on a fatal broker DISCONNECT.
+//
+// It records the terminal error for receivers and writers, fails
+// every blocked waiter, wakes resume- and slot-gated writers and
+// the ping loop so they recheck the fatal flag, then closes the
+// socket: the broker sees
+// the client hang up, and the read loop exits on the fatal check
+// instead of redialing. Only the first fatal error sticks; the
+// session is already terminal after that.
+func (c *netConn) markFatal(err error) {
+	c.mu.Lock()
+	if c.fatalErr == nil {
+		c.fatalErr = err
+		c.readErr = err
+	}
+	c.failWaitersLocked(c.fatalErr)
+	// Wake a ping loop parked on the keepalive broadcast (the
+	// disabled-keepalive park selects only on that channel and
+	// pingStop): it rechecks the fatal flag at the loop top and
+	// exits instead of parking until Close.
+	c.signalKeepAliveLocked()
+	c.mu.Unlock()
+
+	c.setResuming(false)
 	c.broadcast()
 
-	if !c.reconnect(ctx) {
+	raw := c.currentConn()
+	if raw == nil {
 		return
+	}
+
+	cerr := raw.Close()
+	if cerr != nil {
+		log.Printf("mqtt: close socket after broker disconnect: %v", cerr)
 	}
 }
 
@@ -583,9 +681,13 @@ func (c *netConn) ackPublish(id uint16, result error) {
 	}
 
 	delete(c.inflight, id)
+	c.signalInflightLocked()
 	c.mu.Unlock()
 
 	c.completeWaiter(id, result)
+	// The freed slot may release a replay deferred by a shrunken
+	// ReceiveMaximum (see flushDeferredReplays).
+	c.flushDeferredReplays()
 }
 
 // ackPubComp completes one QoS 2 sample on its PUBCOMP.
@@ -604,9 +706,11 @@ func (c *netConn) ackPubComp(id uint16, result error) {
 	}
 
 	delete(c.inflight, id)
+	c.signalInflightLocked()
 	c.mu.Unlock()
 
 	c.completeWaiter(id, result)
+	c.flushDeferredReplays()
 }
 
 // handlePubRec advances one QoS 2 sample past its PUBREC.
@@ -628,8 +732,10 @@ func (c *netConn) handlePubRec(id uint16, result error) {
 
 	if result != nil {
 		delete(c.inflight, id)
+		c.signalInflightLocked()
 		c.mu.Unlock()
 		c.completeWaiter(id, result)
+		c.flushDeferredReplays()
 
 		return
 	}
@@ -651,40 +757,168 @@ func (c *netConn) handlePubRec(id uint16, result error) {
 // write never ends the loop; the watchdog or the read loop owns
 // recovery so a transient write error cannot permanently disable
 // keepalive after a successful redial.
-func (c *netConn) pingLoop(interval time.Duration) {
-	if interval <= 0 {
-		interval = DefaultKeepAliveSecs * time.Second / 2
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
+//
+// A CONNACK ServerKeepAlive of zero disables keepalive for the
+// session: the loop then parks on the keepalive-change broadcast
+// (re-armed by the next handshake apply) instead of probing or
+// watching, until a redial CONNACK re-enables an interval or Close
+// stops the loop.
+func (c *netConn) pingLoop() {
 	for {
-		select {
-		case <-c.pingStop:
+		if c.fatalError() != nil {
 			return
-		case <-ticker.C:
-			if c.watchdogFired() {
-				continue
-			}
+		}
 
-			err := c.writePacketLocked(EncodePingReq(), "ping")
-			if err != nil {
-				log.Printf("mqtt: ping write: %v", err)
-			}
+		wait := c.waitPingInterval()
+		if wait == pingWaitStop {
+			return
+		}
+
+		if wait == pingWaitRearm {
+			continue
+		}
+
+		if c.fatalError() != nil {
+			return
+		}
+
+		_, disabled := c.effectiveKeepAlive()
+		if disabled {
+			continue
+		}
+
+		if c.watchdogFired() {
+			continue
+		}
+
+		err := c.writePacketLocked(EncodePingReq(), "ping")
+		if err != nil {
+			log.Printf("mqtt: ping write: %v", err)
 		}
 	}
 }
 
+// pingWait reports how one ping-loop park ended.
+type pingWait int
+
+const (
+	// pingWaitDue means the half-interval timer fired: probe now.
+	pingWaitDue pingWait = iota
+	// pingWaitRearm means the effective keepalive changed: loop
+	// back and re-park on the new cadence (or the disabled park)
+	// instead of probing early. A CONNACK rewrite landing mid-
+	// resume must not turn into an immediate PINGREQ on the fresh
+	// socket ahead of the resume replay and flush writes.
+	pingWaitRearm
+	// pingWaitStop means Close stopped the loop.
+	pingWaitStop
+)
+
+// signalPingParked records one ping-loop park entry for tests.
+//
+// The send is non-blocking on a buffered-one channel: if a signal
+// is already pending, or the channel is nil (hand-built connections
+// that never install it), signalling is a no-op and never stalls
+// the ping loop.
+func (c *netConn) signalPingParked() {
+	select {
+	case c.pingParkedCh <- struct{}{}:
+	default:
+	}
+}
+
+// waitPingInterval parks the ping loop until the next probe is due,
+// the effective keepalive changes, or the loop is stopped.
+//
+// Disabled keepalive parks on the keepalive-change broadcast
+// instead of a timer; enabled keepalive races the half-interval
+// timer against the same broadcast so a CONNACK rewrite re-paces
+// the loop promptly (by re-arming, never by probing early).
+func (c *netConn) waitPingInterval() pingWait {
+	// Snapshot the effective keepalive and the broadcast channel
+	// under one mu hold (keepAliveSnapshot): separate reads let a
+	// disabled-to-enabled CONNACK rewrite land between them, so
+	// this park would select on the fresh channel and miss the
+	// enable until the next handshake.
+	keepAlive, disabled, changed := c.keepAliveSnapshot()
+
+	// Signal after the snapshot but before either park select:
+	// a test that wakes on this signal and then rewrites the
+	// keepalive (or latches fatal) closes the already-snapshotted
+	// changed channel, so the park below still observes the wake
+	// instead of missing it on a fresh channel.
+	c.signalPingParked()
+
+	if disabled {
+		select {
+		case <-c.pingStop:
+			return pingWaitStop
+		case <-changed:
+			return pingWaitRearm
+		}
+	}
+
+	timer := time.NewTimer(pingIntervalFor(keepAlive, disabled))
+
+	select {
+	case <-c.pingStop:
+		timer.Stop()
+
+		return pingWaitStop
+	case <-changed:
+		timer.Stop()
+
+		return pingWaitRearm
+	case <-timer.C:
+		return pingWaitDue
+	}
+}
+
+// pingInterval returns half the live keepalive, or zero when a
+// CONNACK ServerKeepAlive disabled keepalive for the session.
+//
+// The value is re-read every round because a CONNACK ServerKeepAlive
+// replaces the client interval for the session, and the watchdog
+// check rides this cadence: a frozen client interval would leave a
+// server-shortened watchdog unchecked until the client interval
+// elapsed. The zero-to-default fallback for hand-built connections
+// lives in effectiveKeepAlive and applies only to the
+// client-proposed value, never to a present server zero.
+func (c *netConn) pingInterval() time.Duration {
+	keepAlive, disabled := c.effectiveKeepAlive()
+
+	return pingIntervalFor(keepAlive, disabled)
+}
+
+// pingIntervalFor converts one effective keepalive snapshot to the
+// ping cadence: half the server-shortened interval, or zero when
+// keepalive is disabled for the session.
+func pingIntervalFor(keepAlive uint16, disabled bool) time.Duration {
+	if disabled {
+		return 0
+	}
+
+	interval := time.Duration(keepAlive) * time.Second / 2
+	if interval <= 0 {
+		interval = time.Second / 2
+	}
+
+	return interval
+}
+
 // watchdogFired closes a silent socket and reports whether it did.
+//
+// A session whose CONNACK ServerKeepAlive disabled keepalive never
+// trips the watchdog: silence is the broker's explicit choice then,
+// and only a real socket failure (read loop) recovers the session.
 func (c *netConn) watchdogFired() bool {
-	keepAlive := c.keepAlive
-	if keepAlive <= 0 {
-		// Hand-built connections bypassing Dial carry no keepalive;
-		// fall back to the default instead of disabling death
-		// detection while pingLoop still probes. Live sessions always
-		// set a nonzero keepalive via keepAliveOf.
-		keepAlive = DefaultKeepAliveSecs
+	if c.fatalError() != nil {
+		return false
+	}
+
+	keepAlive, disabled := c.effectiveKeepAlive()
+	if disabled {
+		return false
 	}
 
 	threshold := time.Duration(keepAlive) * 3 * time.Second / 2

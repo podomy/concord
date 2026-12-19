@@ -54,6 +54,32 @@ const reconnectMaxDelay = 5 * time.Second
 // stranding state the finished resume will never replay.
 var errResumeInProgress = errors.New("mqtt: reconnect resume in progress")
 
+// errInflightFull reports the effective unacked publish cap reached:
+// the local bound, or the broker ReceiveMaximum when it is smaller.
+// Publishers wait for a slot instead of failing (see
+// registerInflightWithResumeWait).
+var errInflightFull = errors.New("mqtt: too many unacked publishes")
+
+// errPacketTooLarge marks one encoded packet refused before any
+// bytes reach the wire because it exceeds the broker
+// MaximumPacketSize from CONNACK. Zero bytes on the wire is the
+// load-bearing part: callers treat it unlike a write failure (no
+// socket close, no QoS 2 keep-for-replay), and the resume replay
+// drops the entry instead of resending it into the same refusal.
+var errPacketTooLarge = errors.New("mqtt: packet above broker maximum packet size")
+
+// errBrokerDisconnect marks a fatal broker DISCONNECT (v5 reason at
+// or above 0x80): the session must not reconnect, and every later
+// operation fails with this error wrapped in the reason code.
+var errBrokerDisconnect = errors.New("mqtt: broker disconnect")
+
+// errSubAckGrantAboveRequested marks a SUBACK granting more QoS
+// than the SUBSCRIBE requested, which the SUBACK contract forbids
+// (MQTT-5 section 3.9). subscribeOnce surfaces it as a refusal;
+// the reconnect resubscribe path drops the offending filter and
+// resumes without it instead of storing the requested level.
+var errSubAckGrantAboveRequested = errors.New("mqtt: suback granted qos above requested")
+
 // brokerEndpoint splits one broker URL into address plus TLS selection.
 type brokerEndpoint struct {
 	// addr is the host plus port dial target.
@@ -80,6 +106,14 @@ type pendingPublish struct {
 	// phase tracks the QoS 2 handshake: PUBLISH sent or PUBREL sent.
 	// QoS 1 entries stay in phasePublishSent until their PUBACK.
 	phase byte
+	// deferredReplay marks an entry a resume replay held back
+	// because the broker ReceiveMaximum shrank below the retained
+	// inflight count (see republishPending). The entry stays
+	// inflight but was not sent on the current connection; an ack
+	// freeing a slot flushes it (see flushDeferredReplays). Fresh
+	// publishes and entries replayed on the current connection
+	// carry false.
+	deferredReplay bool
 }
 
 // QoS 2 sender phases for pendingPublish.
@@ -158,6 +192,12 @@ type netConn struct {
 	stop context.CancelFunc
 	// pingStop ends the keepalive loop.
 	pingStop chan struct{}
+	// pingParkedCh signals (buffered one, non-blocking send) that
+	// the ping loop is about to park in waitPingInterval. It is a
+	// test synchronization seam only; production code never reads
+	// it. Nil on hand-built connections that bypass Dial and the
+	// ping test constructor, where signalling is a no-op.
+	pingParkedCh chan struct{}
 	// pingOnce guards keepalive shutdown.
 	pingOnce sync.Once
 	// endpoint is the redial target.
@@ -166,8 +206,52 @@ type netConn struct {
 	tlsConfig *tls.Config
 	// connect carries the CONNECT parameters for redial.
 	connect ConnectOptions
-	// keepAlive paces keepalive in seconds.
+	// keepAlive paces keepalive in seconds from the client side:
+	// the CONNECT value (keepAliveOf applied), used when the session
+	// carries no ServerKeepAlive override. Dial always sets it
+	// nonzero; hand-built connections may leave it zero, which the
+	// effective-keepalive fallback maps to the default.
 	keepAlive uint16
+	// appliedKeepAlive is the CONNACK ServerKeepAlive override for
+	// the live session, valid only when appliedKeepAliveSet holds.
+	// A present zero disables keepalive entirely (no ping cadence,
+	// no watchdog); without the set bit the client keepAlive above
+	// applies instead. Guarded by mu like keepAlive.
+	appliedKeepAlive uint16
+	// appliedKeepAliveSet reports whether the current session's
+	// CONNACK carried ServerKeepAlive at all, including zero.
+	appliedKeepAliveSet bool
+	// keepAliveChanged broadcasts effective-keepalive rewrites: it
+	// is closed and replaced on every CONNACK apply, and the ping
+	// loop selects on the snapshot it grabbed under mu so a
+	// disabled-to-enabled flip after a redial wakes it promptly
+	// instead of sleeping out a disabled interval.
+	keepAliveChanged chan struct{}
+	// ackTimeout bounds ack waits and inflight-slot waits for
+	// caller contexts without a deadline. Zero means the
+	// ackWaitTimeout default (hand-built connections); Dial sets
+	// the default explicitly.
+	ackTimeout time.Duration
+	// receiveMaximum is the broker CONNACK ReceiveMaximum. Zero
+	// means absent (the spec default, far above the local cap).
+	receiveMaximum uint16
+	// maximumPacketSize is the broker CONNACK MaximumPacketSize in
+	// bytes. Zero means absent (unbounded by the broker).
+	maximumPacketSize uint32
+	// inflightChanged broadcasts unacked-publish removals: it is
+	// closed and replaced on every removal, and slot waiters select
+	// on the snapshot they grabbed under mu. Lazily created for
+	// hand-built connections.
+	inflightChanged chan struct{}
+	// subGrants records SUBACK granted QoS by packet id between the
+	// ack dispatcher and the waiting subscribe, so the granted level
+	// (not the requested one) lands in filters. Lazily created.
+	subGrants map[uint16]byte
+	// fatalErr holds the terminal broker DISCONNECT error once a v5
+	// DISCONNECT with reason at or above 0x80 arrives. Non-nil means
+	// closed for business: no reconnect, and Receive plus every
+	// writer fail with it.
+	fatalErr error
 }
 
 // keepAliveOf returns the effective keepalive, defaulting when zero.
@@ -332,16 +416,19 @@ func Dial(ctx context.Context, cfg MqttConfig) (*netConn, error) {
 	keepAlive := keepAliveOf(cfg)
 
 	conn := &netConn{
-		waiters:       make(map[uint16]chan error),
-		inflight:      make(map[uint16]pendingPublish),
-		qos2recv:      make(map[uint16]struct{}),
-		filters:       make(map[string]byte),
-		resumeChanged: make(chan struct{}),
-		pingStop:      make(chan struct{}),
-		endpoint:      endpoint,
-		tlsConfig:     tlsConfig,
-		keepAlive:     keepAlive,
-		version:       cfg.Version,
+		waiters:          make(map[uint16]chan error),
+		inflight:         make(map[uint16]pendingPublish),
+		qos2recv:         make(map[uint16]struct{}),
+		filters:          make(map[string]byte),
+		resumeChanged:    make(chan struct{}),
+		keepAliveChanged: make(chan struct{}),
+		ackTimeout:       ackWaitTimeout,
+		pingStop:         make(chan struct{}),
+		pingParkedCh:     make(chan struct{}, 1),
+		endpoint:         endpoint,
+		tlsConfig:        tlsConfig,
+		keepAlive:        keepAlive,
+		version:          cfg.Version,
 		connect: ConnectOptions{
 			Version:      cfg.Version,
 			ClientID:     cfg.ClientID,
@@ -384,7 +471,7 @@ func Dial(ctx context.Context, cfg MqttConfig) (*netConn, error) {
 	}
 
 	go conn.readLoop(life)
-	go conn.pingLoop(time.Duration(keepAlive) * time.Second / 2)
+	go conn.pingLoop()
 
 	return conn, nil
 }
@@ -468,7 +555,7 @@ func (c *netConn) handshake(ctx context.Context, raw net.Conn) error {
 		return fmt.Errorf("mqtt: read connack: %w", err)
 	}
 
-	reason, err := DecodeConnAck(c.version, rawPacket)
+	reason, props, err := decodeConnAckFull(c.version, rawPacket)
 	if err != nil {
 		return err
 	}
@@ -477,7 +564,39 @@ func (c *netConn) handshake(ctx context.Context, raw net.Conn) error {
 		return fmt.Errorf("mqtt: broker refused session with reason %d", reason)
 	}
 
+	c.applyConnAckProps(props)
+
 	return nil
+}
+
+// applyConnAckProps folds one accepted CONNACK property set into the
+// live session limits.
+//
+// A present ServerKeepAlive replaces the client keepalive for the
+// watchdog and ping cadence, including a present zero, which
+// disables keepalive for the session; its absence on a redial
+// restores the CONNECT value. ReceiveMaximum and MaximumPacketSize
+// replace the previous session values wholesale (zero means absent,
+// the unbounded default), so a redial CONNACK without them clears
+// the old session limits. TopicAliasMaximum is not recorded: the
+// client sends full topic names and keeps no alias state.
+//
+// Changing ReceiveMaximum wakes inflight slot waiters so they
+// re-evaluate the cap instead of sleeping until the next ack (or
+// their slot-wait bound) now that the cap moved. Changing the
+// effective keepalive wakes the ping loop the same way.
+func (c *netConn) applyConnAckProps(props connackProps) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.appliedKeepAlive = props.serverKeepAlive
+	c.appliedKeepAliveSet = props.serverKeepAliveSet
+
+	c.receiveMaximum = props.receiveMaximum
+	c.maximumPacketSize = props.maximumPacketSize
+
+	c.signalInflightLocked()
+	c.signalKeepAliveLocked()
 }
 
 // nextPacketID returns the next nonzero packet identifier not currently
@@ -523,6 +642,92 @@ func (c *netConn) failWaitersLocked(err error) {
 		default:
 		}
 	}
+
+	// Slot waiters are not in waiters; the broadcast wakes them to
+	// recheck the closed or fatal state.
+	c.signalInflightLocked()
+}
+
+// effectiveKeepAlive returns the live keepalive in seconds plus
+// whether keepalive is disabled for the session.
+//
+// A present CONNACK ServerKeepAlive wins wholesale: any nonzero
+// value replaces the client interval, and a present zero disables
+// keepalive (disabled=true, seconds=0) so neither the ping loop nor
+// the watchdog acts. Only with no server override does the
+// client-proposed value apply, and only there does the zero-to-
+// default fallback fire: a zero client value (hand-built conns that
+// bypass Dial) maps to DefaultKeepAliveSecs instead of disabling
+// death detection. The handshake rewrites the applied fields on
+// every CONNECT, so readers take mu instead of racing the swap.
+func (c *netConn) effectiveKeepAlive() (uint16, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.effectiveKeepAliveLocked()
+}
+
+// effectiveKeepAliveLocked returns the live keepalive like
+// effectiveKeepAlive but for a caller already holding mu.
+func (c *netConn) effectiveKeepAliveLocked() (uint16, bool) {
+	if c.appliedKeepAliveSet {
+		return c.appliedKeepAlive, c.appliedKeepAlive == 0
+	}
+
+	keepAlive := c.keepAlive
+	if keepAlive == 0 {
+		// Hand-built connections may carry the client value only in
+		// the CONNECT options; Dial sets both fields alike.
+		keepAlive = c.connect.KeepAlive
+	}
+
+	if keepAlive == 0 {
+		keepAlive = DefaultKeepAliveSecs
+	}
+
+	return keepAlive, false
+}
+
+// keepAliveSnapshot returns the effective keepalive, its disabled
+// bit, and the current keepalive-change broadcast channel under one
+// mu hold.
+//
+// The value and the channel it selects on must come from the same
+// hold: reading them under separate acquisitions lets a CONNACK
+// rewrite (a disabled-to-enabled flip on redial) land between the
+// reads, so the waiter parks on the fresh channel and misses the
+// wakeup that already fired on the old one. This mirrors the
+// waitResume and waitInflightSlot snapshot pattern.
+func (c *netConn) keepAliveSnapshot() (uint16, bool, chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.keepAliveChanged == nil {
+		c.keepAliveChanged = make(chan struct{})
+	}
+
+	keepAlive, disabled := c.effectiveKeepAliveLocked()
+
+	return keepAlive, disabled, c.keepAliveChanged
+}
+
+// signalKeepAliveLocked broadcasts one effective-keepalive rewrite
+// so the ping loop re-evaluates its cadence. The caller holds mu.
+func (c *netConn) signalKeepAliveLocked() {
+	if c.keepAliveChanged == nil {
+		c.keepAliveChanged = make(chan struct{})
+	}
+
+	close(c.keepAliveChanged)
+	c.keepAliveChanged = make(chan struct{})
+}
+
+// fatalError returns the terminal broker DISCONNECT error, if any.
+func (c *netConn) fatalError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.fatalErr
 }
 
 // snapshotClosed reports teardown without blocking writers.
@@ -574,6 +779,13 @@ func (c *netConn) waitResume(ctx context.Context, op string) error {
 		}
 
 		c.mu.Lock()
+		if c.fatalErr != nil {
+			fatal := c.fatalErr
+			c.mu.Unlock()
+
+			return fmt.Errorf("mqtt: %s after broker disconnect: %w", op, fatal)
+		}
+
 		if c.closed {
 			c.mu.Unlock()
 
@@ -672,17 +884,69 @@ const ackWaitTimeout = 30 * time.Second
 // ackWaitCtx returns ctx unchanged when it already carries a deadline,
 // else a derived context that times out after ackWaitTimeout.
 func ackWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return ackWaitCtxWithTimeout(ctx, ackWaitTimeout)
+}
+
+// ackWaitCtx returns the session-bounded variant of ackWaitCtx.
+//
+// The per-connection ackTimeout (Dial sets ackWaitTimeout; zero on
+// hand-built connections falls back to it) is the injectable seam
+// tests shorten, and the inflight-slot wait derives its bound from
+// the same value so a deadline-less publish cannot park forever
+// behind a full ReceiveMaximum cap either. A caller deadline
+// always wins unchanged.
+func (c *netConn) ackWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := c.ackTimeout
+	if timeout <= 0 {
+		timeout = ackWaitTimeout
+	}
+
+	return ackWaitCtxWithTimeout(ctx, timeout)
+}
+
+// ackWaitCtxWithTimeout returns ctx unchanged when it already
+// carries a deadline, else a derived context that times out after
+// timeout.
+func ackWaitCtxWithTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	_, ok := ctx.Deadline()
 	if ok {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, ackWaitTimeout)
+	return context.WithTimeout(ctx, timeout)
+}
+
+// checkOutboundSize rejects one encoded packet above the broker
+// MaximumPacketSize from CONNACK.
+//
+// The sender must never put a packet larger than the broker limit on
+// the wire, so the refusal happens here with the packet still in
+// memory and wraps errPacketTooLarge. Zero means the broker set no
+// limit. Publish paths call this before inflight registration so a
+// fresh oversize sample fails before occupying a slot; the central
+// recheck in writePacketLocked closes the gap for every other write
+// path and for a limit that shrank between the early check and the
+// write.
+func (c *netConn) checkOutboundSize(packet []byte) error {
+	c.mu.Lock()
+	maximum := c.maximumPacketSize
+	c.mu.Unlock()
+
+	if maximum > 0 && uint64(len(packet)) > uint64(maximum) {
+		return fmt.Errorf("mqtt: packet %d bytes above broker maximum %d: %w", len(packet), maximum, errPacketTooLarge)
+	}
+
+	return nil
 }
 
 // publishQoS0 sends one fire-and-forget sample, waiting out a
 // resume that starts between the caller's check and the write.
 func (c *netConn) publishQoS0(ctx context.Context, topic string, retained bool, payload []byte, props Properties) error {
 	packet, err := EncodePublish(c.version, topic, 0, 0, retained, props, payload)
+	if err != nil {
+		return err
+	}
+
+	err = c.checkOutboundSize(packet)
 	if err != nil {
 		return err
 	}
@@ -732,6 +996,11 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
+	err = c.checkOutboundSize(packet)
+	if err != nil {
+		return err
+	}
+
 	ack, cleanup, err := c.registerInflightWithResumeWait(ctx, packetID, topic, qos, retained, payload, props)
 	if err != nil {
 		return err
@@ -742,13 +1011,21 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 	// No abandon on write failure: the entry stays for resume replay
 	// (see above). The waiter is already removed by the deferred
 	// cleanup; the phase stays phasePublishSent so the next resume
-	// replays PUBLISH with DUP set.
+	// replays PUBLISH with DUP set. The one exception is the central
+	// MaximumPacketSize refusal: zero bytes reached the wire, so the
+	// may-have-reached-the-broker rationale evaporates and the entry
+	// is abandoned like QoS 1 instead of stranding until a resume
+	// replay drops it.
 	err = c.writePacketLocked(packet, "publish")
 	if err != nil {
+		if errors.Is(err, errPacketTooLarge) {
+			c.abandonInflight(packetID, ack)
+		}
+
 		return err
 	}
 
-	waitCtx, cancel := ackWaitCtx(ctx)
+	waitCtx, cancel := c.ackWaitCtx(ctx)
 	defer cancel()
 	select {
 	case <-waitCtx.Done():
@@ -781,6 +1058,11 @@ func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
+	err = c.checkOutboundSize(packet)
+	if err != nil {
+		return err
+	}
+
 	ack, cleanup, err := c.registerInflightWithResumeWait(ctx, packetID, topic, qos, retained, payload, props)
 	if err != nil {
 		return err
@@ -795,7 +1077,7 @@ func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
-	waitCtx, cancel := ackWaitCtx(ctx)
+	waitCtx, cancel := c.ackWaitCtx(ctx)
 	defer cancel()
 	select {
 	case <-waitCtx.Done():
@@ -833,6 +1115,10 @@ func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained b
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.fatalErr != nil {
+		return nil, nil, fmt.Errorf("mqtt: publish after broker disconnect: %w", c.fatalErr)
+	}
+
 	if c.closed {
 		return nil, nil, fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
 	}
@@ -841,8 +1127,8 @@ func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained b
 		return nil, nil, fmt.Errorf("mqtt: publish while reconnect resume in progress: %w", errResumeInProgress)
 	}
 
-	if len(c.inflight) >= maxInflight {
-		return nil, nil, errors.New("mqtt: too many unacked publishes") //nolint:wrapcheck // new error, nothing to wrap
+	if len(c.inflight) >= c.inflightCapLocked() {
+		return nil, nil, fmt.Errorf("mqtt: too many unacked publishes: %w", errInflightFull)
 	}
 
 	_, ok := c.waiters[id]
@@ -875,16 +1161,124 @@ func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained b
 	}, nil
 }
 
+// inflightCapLocked returns the effective unacked publish cap.
+//
+// The broker ReceiveMaximum from CONNACK bounds concurrent unacked
+// QoS 1 and QoS 2 publishes; the local maxInflight bound stays as a
+// ceiling, so the effective cap is the smaller of the two. The
+// caller holds mu.
+func (c *netConn) inflightCapLocked() int {
+	capacity := maxInflight
+	if c.receiveMaximum > 0 && int(c.receiveMaximum) < capacity {
+		capacity = int(c.receiveMaximum)
+	}
+
+	return capacity
+}
+
+// signalInflightLocked broadcasts one unacked-publish removal so slot
+// waiters recheck the cap. The caller holds mu.
+func (c *netConn) signalInflightLocked() {
+	if c.inflightChanged == nil {
+		c.inflightChanged = make(chan struct{})
+	}
+
+	close(c.inflightChanged)
+	c.inflightChanged = make(chan struct{})
+}
+
+// waitInflightSlot blocks until an unacked-publish slot frees.
+//
+// The broker ReceiveMaximum forbids exceeding its count of unacked
+// QoS 1 and QoS 2 samples, so a publish at the cap waits for an ack
+// (or a removal) instead of putting bytes on the wire. The wait is
+// bounded per call like an ack wait: a caller context without a
+// deadline gets the session ack timeout, so a broker that never
+// acks fails this wait loudly instead of parking it forever, and a
+// caller deadline that is already shorter wins unchanged. The
+// bound covers this one call only; registerInflightWithResumeWait
+// retries registration (and this wait) in a loop, and each retry
+// derives a fresh bound, so the loop total is owned by the caller
+// context, not by any per-iteration timeout. Context
+// cancellation (including that derived bound), Close, and a fatal
+// broker DISCONNECT all end the wait before any registration
+// happens. A ReceiveMaximum change on (re)handshake broadcasts on
+// inflightChanged (see applyConnAckProps), so waiters re-evaluate
+// the cap promptly instead of only on the next ack removal.
+func (c *netConn) waitInflightSlot(ctx context.Context) error {
+	waitCtx, cancel := c.ackWaitCtx(ctx)
+	defer cancel()
+
+	for {
+		err := waitCtx.Err()
+		if err != nil {
+			return fmt.Errorf("mqtt: publish context: %w", err)
+		}
+
+		c.mu.Lock()
+		if c.fatalErr != nil {
+			fatal := c.fatalErr
+			c.mu.Unlock()
+
+			return fmt.Errorf("mqtt: publish after broker disconnect: %w", fatal)
+		}
+
+		if c.closed {
+			c.mu.Unlock()
+
+			return fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
+		}
+
+		if len(c.inflight) < c.inflightCapLocked() {
+			c.mu.Unlock()
+
+			return nil
+		}
+
+		if c.inflightChanged == nil {
+			c.inflightChanged = make(chan struct{})
+		}
+
+		changed := c.inflightChanged
+		c.mu.Unlock()
+
+		select {
+		case <-waitCtx.Done():
+			err := waitCtx.Err()
+
+			return fmt.Errorf("mqtt: publish context: %w", err)
+		case <-changed:
+		}
+	}
+}
+
 // registerInflightWithResumeWait registers one sample, waiting out
 // a resume that started between the caller's waitResume check and
-// registration and retrying once the resume ends. Other errors
-// return unchanged; ctx cancellation while waiting fails before
-// any registration.
+// registration and retrying once the resume ends. A full inflight
+// cap (the broker ReceiveMaximum or the local bound) waits for a
+// slot instead of failing, because the caller asked to publish and
+// the cap only forbids sending early. Other errors return
+// unchanged; ctx cancellation while waiting fails before any
+// registration. Each waitResume or slot-wait iteration is bounded
+// on its own (the slot wait by a freshly derived ack timeout, the
+// resume wait by ctx), but the retry loop as a whole has no total
+// bound of its own: the caller ctx owns the total, so a caller
+// context without a deadline can still park across many freed-but-
+// regrabbed slots until ctx ends.
 func (c *netConn) registerInflightWithResumeWait(ctx context.Context, id uint16, topic string, qos byte, retained bool, payload []byte, props Properties) (chan error, func(), error) {
 	for {
 		ack, cleanup, err := c.registerInflight(id, topic, qos, retained, payload, props)
 		if err == nil {
 			return ack, cleanup, nil
+		}
+
+		if errors.Is(err, errInflightFull) {
+			err = c.waitInflightSlot(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			continue
 		}
 
 		if !errors.Is(err, errResumeInProgress) {
@@ -898,26 +1292,47 @@ func (c *netConn) registerInflightWithResumeWait(ctx context.Context, id uint16,
 	}
 }
 
-// abandonInflight drops one unacked QoS 1 sample that will never be
+// abandonInflight drops one unacked sample that will never be
 // awaited again, such as after a caller context cancel or a failed
-// write where the caller owns the retry. QoS 2 never abandons: its
-// entry stays for resume replay on both cancel and write failure.
-// The drop is identity checked: if the id was already reused by a
-// newer publish, the newer sample is left alone. The waiter cleanup
-// runs through the registered closer.
+// write where the caller owns the retry. QoS 2 otherwise never
+// abandons: its entry stays for resume replay on both cancel and
+// write failure (the one exception is the pre-write
+// MaximumPacketSize refusal in publishQoS2, which reaches this
+// helper exactly because zero bytes hit the wire). The drop is
+// identity checked: if the id was already reused by a newer
+// publish, the newer sample is left alone. The waiter cleanup runs
+// through the registered closer. A real removal frees a
+// sent-on-this-connection slot, so deferred replays flush after
+// the drop (see flushDeferredReplays).
 func (c *netConn) abandonInflight(id uint16, ack chan error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	current, ok := c.waiters[id]
 	if !ok || current != ack {
+		c.mu.Unlock()
+
 		return
 	}
 
 	delete(c.inflight, id)
+	c.signalInflightLocked()
+	c.mu.Unlock()
+
+	c.flushDeferredReplays()
 }
 
 // writePacketLocked writes one packet with an operation label.
+//
+// Two refusals run before any bytes move. A latched fatal broker
+// DISCONNECT fails here so no write path (publish, ping, flush)
+// puts bytes on a session the broker already ended. The broker
+// MaximumPacketSize check is the central outbound bound: it covers
+// every writePacketLocked caller (publish, subscribe, discovery and
+// service publishes, deferred-replay flush) with the latest applied
+// limit, closing the window between a caller's early size check and
+// the write if the limit shrank on a redial in between. Both
+// refusals wrap their sentinel (the fatal error, errPacketTooLarge)
+// and touch no socket state.
 //
 // A failed write that may have put bytes on the wire is fatal for
 // the socket: the whole packet is never resent on the same socket,
@@ -932,6 +1347,16 @@ func (c *netConn) abandonInflight(id uint16, ack chan error) {
 func (c *netConn) writePacketLocked(packet []byte, op string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	fatal := c.fatalError()
+	if fatal != nil {
+		return fmt.Errorf("mqtt: %s after broker disconnect: %w", op, fatal)
+	}
+
+	err := c.checkOutboundSize(packet)
+	if err != nil {
+		return fmt.Errorf("mqtt: %s: %w", op, err)
+	}
 
 	if c.isResuming() {
 		return fmt.Errorf("mqtt: %s while reconnect resume in progress: %w", op, errResumeInProgress)
@@ -1048,11 +1473,49 @@ func (c *netConn) Subscribe(ctx context.Context, filter string, qos byte) error 
 		}
 	}
 
-	c.mu.Lock()
-	c.filters[filter] = qos
-	c.mu.Unlock()
-
 	return nil
+}
+
+// recordSubGrant stores one SUBACK granted QoS for its waiter.
+//
+// A grant recorded after the waiter already left (a cancelled
+// subscribe) is dropped instead of leaking: the dispatcher checks
+// waiter presence under the same mu before recording.
+func (c *netConn) recordSubGrant(id uint16, granted byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	_, waiting := c.waiters[id]
+	if !waiting {
+		return
+	}
+
+	if c.subGrants == nil {
+		c.subGrants = make(map[uint16]byte)
+	}
+
+	c.subGrants[id] = granted
+}
+
+// takeSubGrant returns and clears one recorded granted QoS.
+func (c *netConn) takeSubGrant(id uint16) (byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	granted, ok := c.subGrants[id]
+	if ok {
+		delete(c.subGrants, id)
+	}
+
+	return granted, ok
+}
+
+// dropSubGrant clears one recorded granted QoS without returning it.
+func (c *netConn) dropSubGrant(id uint16) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	delete(c.subGrants, id)
 }
 
 // registerWaiter registers one ack waiter under mu.
@@ -1064,6 +1527,10 @@ func (c *netConn) Subscribe(ctx context.Context, filter string, qos byte) error 
 func (c *netConn) registerWaiter(id uint16, ack chan error, op string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.fatalErr != nil {
+		return fmt.Errorf("mqtt: %s after broker disconnect: %w", op, c.fatalErr)
+	}
 
 	if c.closed {
 		return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
@@ -1105,6 +1572,13 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 		return err
 	}
 
+	// Size refusal before registration: no waiter is left behind
+	// and the filter is not stored, mirroring the refused path.
+	err = c.checkOutboundSize(packet)
+	if err != nil {
+		return err
+	}
+
 	ack := make(chan error, 1)
 
 	err = c.registerWaiter(id, ack, "subscribe")
@@ -1122,12 +1596,14 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 		}
 	}()
 
+	defer c.dropSubGrant(id)
+
 	err = c.writePacketLocked(packet, "subscribe")
 	if err != nil {
 		return err
 	}
 
-	waitCtx, cancel := ackWaitCtx(ctx)
+	waitCtx, cancel := c.ackWaitCtx(ctx)
 	defer cancel()
 	select {
 	case <-waitCtx.Done():
@@ -1138,9 +1614,37 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 		if err != nil {
 			return fmt.Errorf("mqtt: subscribe refused: %w", err)
 		}
-
-		return nil
 	}
+
+	return c.recordGrantedFilter(id, filter, qos)
+}
+
+// recordGrantedFilter stores the SUBACK granted QoS for one filter.
+//
+// The granted QoS is what the broker will deliver at (and what a
+// reconnect resubscribes), so it replaces the requested level. A
+// grant above the request violates the SUBACK contract and fails
+// without storing the filter. A missing grant record (the ack path
+// always records before completing the waiter) falls back to the
+// requested level.
+func (c *netConn) recordGrantedFilter(id uint16, filter string, qos byte) error {
+	granted, ok := c.takeSubGrant(id)
+	if !ok {
+		granted = qos
+	}
+
+	if granted > qos {
+		return fmt.Errorf("mqtt: suback granted qos %d above requested %d", granted, qos)
+	}
+
+	c.mu.Lock()
+	if c.filters == nil {
+		c.filters = make(map[string]byte)
+	}
+	c.filters[filter] = granted
+	c.mu.Unlock()
+
+	return nil
 }
 
 // Unsubscribe removes one topic filter from the broker.
@@ -1200,6 +1704,12 @@ func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 		return err
 	}
 
+	// Size refusal before registration, mirroring subscribeOnce.
+	err = c.checkOutboundSize(packet)
+	if err != nil {
+		return err
+	}
+
 	ack := make(chan error, 1)
 
 	err = c.registerWaiter(id, ack, "unsubscribe")
@@ -1222,7 +1732,7 @@ func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 		return err
 	}
 
-	waitCtx, cancel := ackWaitCtx(ctx)
+	waitCtx, cancel := c.ackWaitCtx(ctx)
 	defer cancel()
 	select {
 	case <-waitCtx.Done():
@@ -1344,7 +1854,13 @@ func (c *netConn) Close() error {
 	}
 	c.mu.Unlock()
 
-	c.sendGoodbye()
+	// A latched fatal broker DISCONNECT already ended the session
+	// from the broker side (and markFatal closed the socket): a
+	// goodbye DISCONNECT would be meaningless bytes on a dead
+	// session, so Close skips it and just releases the socket.
+	if c.fatalError() == nil {
+		c.sendGoodbye()
+	}
 
 	if c.conn == nil {
 		c.broadcast()
@@ -1355,6 +1871,12 @@ func (c *netConn) Close() error {
 	err := c.conn.Close()
 	if err != nil {
 		c.broadcast()
+
+		// A fatal broker DISCONNECT already closed the socket;
+		// the second close failing is expected, not a Close error.
+		if c.fatalError() != nil {
+			return nil
+		}
 
 		return fmt.Errorf("mqtt: close conn: %w", err)
 	}

@@ -275,12 +275,16 @@ func appendUserProperty(body []byte, key, value string) ([]byte, error) {
 	return body, nil
 }
 
-// decodeProperties parses the leading length varint plus user properties.
+// decodeProperties parses the leading length varint plus properties.
 //
-// Unknown property identifiers report an error so a broker or peer
-// sending a property the backend cannot interpret fails loudly instead
-// of silently dropping metadata. Duplicate type-hash keys keep the
-// first value.
+// User properties decode into the result. Other properties valid on
+// PUBLISH are parsed and skipped so broker-added metadata never drops
+// the sample (see decodePropertyPair). Unknown identifiers, topic
+// alias, malformed values, duplicate singleton properties (every
+// PUBLISH property except the repeatable User Property, MQTT-5
+// section 2.2.2), a zero Subscription Identifier, and a Payload
+// Format Indicator outside 0 or 1 report an error. Duplicate
+// type-hash keys keep the first value.
 func decodeProperties(buf []byte) (Properties, int, error) {
 	length, used, err := decodeVarint(buf)
 	if err != nil {
@@ -300,11 +304,13 @@ func decodeProperties(buf []byte) (Properties, int, error) {
 	body := rest[:length]
 	var props Properties
 
+	seenSingleton := make(map[uint32]bool)
+
 	for pairs := 0; len(body) > 0; pairs++ {
 		if pairs >= maxPropPairs {
 			return Properties{}, 0, fmt.Errorf("mqtt: properties exceed maximum %d pairs", maxPropPairs)
 		}
-		consumed, err := decodePropertyPair(body, &props)
+		consumed, err := decodePropertyPair(body, &props, seenSingleton)
 		if err != nil {
 			return Properties{}, 0, err
 		}
@@ -319,19 +325,99 @@ func decodeProperties(buf []byte) (Properties, int, error) {
 	return props, used + int(length), nil
 }
 
-// decodePropertyPair decodes one user property into props.
+// decodePropertyPair decodes one property into props.
 //
-// Unknown identifiers fail loudly instead of silently dropping
-// metadata. Duplicate type-hash keys keep the first value. It
-// returns the bytes consumed by the pair.
-func decodePropertyPair(body []byte, props *Properties) (int, error) {
-	id := body[0]
-	rest := body[1:]
+// User properties decode into props and are the one repeatable
+// PUBLISH property. Every other PUBLISH property defined by MQTT v5
+// section 2.2.2 (payload format indicator, message expiry interval,
+// content type, response topic, correlation data, and subscription
+// identifier) is a singleton: a second occurrence in the same packet
+// is a protocol error, tracked in seenSingleton by the caller. The
+// singleton values are still parsed and skipped (brokers and proxies
+// add them without concord acting on the values), with two value
+// rules enforced on decode: a Subscription Identifier of zero is
+// forbidden (section 3.3.2.3.8) and a Payload Format Indicator must
+// be 0 or 1 (section 3.3.2.3.1). Topic Alias is the exception to
+// skipping: concord never advertises a topic alias maximum in
+// CONNECT, so it holds no alias mapping and an aliased publish
+// cannot be resolved to a topic. Identifiers outside the PUBLISH
+// set fail loudly, because their value length is type dependent and
+// cannot be skipped safely. Duplicate type-hash keys keep the first
+// value. It returns the bytes consumed by the property.
+func decodePropertyPair(body []byte, props *Properties, seenSingleton map[uint32]bool) (int, error) {
+	id, used, err := decodeVarint(body)
+	if err != nil {
+		return 0, err
+	}
 
-	if !isPublishProp(uint32(id)) {
+	rest := body[used:]
+
+	if id == propUserProperty {
+		return decodeUserPropertyPair(body, rest, props)
+	}
+
+	if id == propTopicAlias {
+		return 0, errors.New("mqtt: topic alias property without advertised alias maximum") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	if !isPublishProp(id) {
 		return 0, fmt.Errorf("mqtt: unsupported property %d", id)
 	}
 
+	if seenSingleton[id] {
+		return 0, fmt.Errorf("mqtt: publish property %d duplicated", id)
+	}
+
+	seenSingleton[id] = true
+
+	err = checkPublishPropValue(id, rest)
+	if err != nil {
+		return 0, err
+	}
+
+	consumed, err := skipPropValue(id, rest)
+	if err != nil {
+		return 0, err
+	}
+
+	return used + consumed, nil
+}
+
+// checkPublishPropValue enforces the two PUBLISH singleton value
+// rules concord validates on decode: Subscription Identifier must
+// be nonzero, and Payload Format Indicator must be 0 or 1. Other
+// properties keep structure-only validation in skipPropValue, which
+// runs after this check and reports truncation.
+func checkPublishPropValue(id uint32, rest []byte) error {
+	switch id {
+	case propSubscriptionID:
+		value, _, err := decodeVarint(rest)
+		if err != nil {
+			return err
+		}
+
+		if value == 0 {
+			return errors.New("mqtt: subscription identifier is zero") //nolint:wrapcheck // new error, nothing to wrap
+		}
+	case propPayloadFormatIndicator:
+		if len(rest) < 1 {
+			return errors.New("mqtt: byte property truncated") //nolint:wrapcheck // new error, nothing to wrap
+		}
+
+		if rest[0] > 1 {
+			return fmt.Errorf("mqtt: payload format indicator %d above 1", rest[0])
+		}
+	}
+
+	return nil
+}
+
+// decodeUserPropertyPair decodes one user property value into props.
+//
+// The identifier is already consumed: rest holds the key and value
+// strings. Duplicate type-hash keys keep the first value. It returns
+// the bytes consumed by the whole property including the identifier.
+func decodeUserPropertyPair(body, rest []byte, props *Properties) (int, error) {
 	key, consumed, err := decodeString(rest)
 	if err != nil {
 		return 0, err
@@ -364,8 +450,21 @@ func decodePropertyPair(body []byte, props *Properties) (int, error) {
 }
 
 // isPublishProp reports whether id may appear on PUBLISH.
+//
+// The set follows the MQTT v5 section 2.2.2 property table. Concord
+// carries only the user property into Properties; the remaining
+// identifiers are tolerated on decode and skipped (see
+// decodePropertyPair), except Topic Alias, which decode rejects
+// because concord advertises no alias maximum and holds no mapping.
 func isPublishProp(id uint32) bool {
-	return id == propUserProperty
+	switch id {
+	case propPayloadFormatIndicator, propMessageExpiry, propContentType,
+		propResponseTopic, propCorrelationData, propSubscriptionID,
+		propTopicAlias, propUserProperty:
+		return true
+	default:
+		return false
+	}
 }
 
 // isPubAckProp reports whether id may appear on PUBACK family.
@@ -393,6 +492,38 @@ func isUnsubAckProp(id uint32) bool {
 	return id == propReasonString || id == propUserProperty
 }
 
+// isConnAckProp reports whether id may appear on CONNACK.
+//
+// The set follows MQTT-5 section 3.2.2.3 (CONNACK properties):
+// Assigned Client Identifier, Server Keep Alive, Authentication
+// Method and Data, Response Information, Server Reference, Reason
+// String, Receive Maximum, Topic Alias Maximum, Maximum QoS,
+// Retain Available, User Property, Maximum Packet Size, the three
+// subscription-availability bytes, and Session Expiry Interval.
+// Session Expiry Interval appears on both CONNECT (the client
+// proposal) and CONNACK (MQTT-5 section 3.2.2.3.2: the server
+// informs the client of the session expiry it applied; Table 2-4
+// lists both usages). Concord proposes none in CONNECT and records
+// the CONNACK value nowhere, so it is parsed and skipped here.
+// CONNECT-only properties (Will Delay Interval, Request Problem
+// Information, Request Response Information) and PUBLISH-only ones
+// (Message Expiry, Content Type, Topic Alias, Subscription
+// Identifier) are not valid here.
+func isConnAckProp(id uint32) bool {
+	switch id {
+	case propAssignedClientID, propServerKeepAlive,
+		propAuthMethod, propAuthData, propResponseInfo,
+		propServerReference, propReasonString, propReceiveMaximum,
+		propTopicAliasMaximum, propMaximumQoS, propRetainAvailable,
+		propUserProperty, propMaximumPacketSize, propSessionExpiry,
+		propWildcardSubAvailable, propSubIDAvailable,
+		propSharedSubAvailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // isAuthProp reports whether id may appear on AUTH.
 func isAuthProp(id uint32) bool {
 	return id == propAuthMethod || id == propAuthData ||
@@ -402,6 +533,8 @@ func isAuthProp(id uint32) bool {
 // isAllowedProp reports whether id may appear on packetType.
 func isAllowedProp(packetType byte, id uint32) bool {
 	switch packetType {
+	case packetConnAck:
+		return isConnAckProp(id)
 	case packetPublish:
 		return isPublishProp(id)
 	case packetPubAck, packetPubRec, packetPubRel, packetPubComp:
@@ -531,8 +664,14 @@ func skipPropValue(id uint32, buf []byte) (int, error) {
 }
 
 // checkPropsAllowed validates raw props bytes for packetType.
+//
+// Every identifier must be allowed on the packet (isAllowedProp),
+// and every singleton property may appear at most once per packet
+// (MQTT-5 section 2.2.2): User Property is the one repeatable
+// property and is exempt from the duplicate check.
 func checkPropsAllowed(packetType byte, props []byte) error {
 	rest := props
+	seenSingleton := make(map[uint32]bool)
 
 	for pairs := 0; len(rest) > 0; pairs++ {
 		if pairs >= maxPropPairs {
@@ -547,6 +686,14 @@ func checkPropsAllowed(packetType byte, props []byte) error {
 
 		if !isAllowedProp(packetType, id) {
 			return fmt.Errorf("mqtt: property %d not allowed on %d", id, packetType)
+		}
+
+		if id != propUserProperty {
+			if seenSingleton[id] {
+				return fmt.Errorf("mqtt: property %d duplicated on %d", id, packetType)
+			}
+
+			seenSingleton[id] = true
 		}
 
 		consumed, err := skipPropValue(id, rest)
