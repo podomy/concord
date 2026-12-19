@@ -164,7 +164,8 @@ func checkImageLayers(layers []Descriptor) error {
 		if err != nil {
 			return err
 		}
-		if _, ok := seen[l.Digest]; ok {
+		_, ok := seen[l.Digest]
+		if ok {
 			return fmt.Errorf("blob: duplicate layer digest %q", l.Digest)
 		}
 		seen[l.Digest] = struct{}{}

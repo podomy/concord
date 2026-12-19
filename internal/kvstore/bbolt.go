@@ -8,9 +8,20 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
+
+// openTimeout bounds how long bolt.Open waits for the file lock before
+// failing, so a second process holding the database fails this open in
+// seconds instead of blocking forever on the default no-timeout wait.
+const openTimeout = 10 * time.Second
+
+// boltOptions returns the shared open options for every bbolt open.
+func boltOptions() *bolt.Options {
+	return &bolt.Options{Timeout: openTimeout}
+}
 
 // KVStore wraps a bbolt database and provides access to the underlying DB.
 type KVStore struct {
@@ -32,11 +43,12 @@ func openDB() (*bolt.DB, error) {
 	}
 
 	appDir := filepath.Join(dir, "concord")
-	if err := os.MkdirAll(appDir, 0o700); err != nil {
+	err = os.MkdirAll(appDir, 0o700)
+	if err != nil {
 		return nil, fmt.Errorf("create config directory: %w", err)
 	}
 
-	db, err := bolt.Open(filepath.Join(appDir, "bbolt.db"), 0o600, nil)
+	db, err := bolt.Open(filepath.Join(appDir, "bbolt.db"), 0o600, boltOptions())
 	if err != nil {
 		return nil, fmt.Errorf("open state database: %w", err)
 	}
@@ -44,10 +56,16 @@ func openDB() (*bolt.DB, error) {
 	return db, nil
 }
 
-// OpenDBPath opens a bbolt database at the provided path.
+// OpenDBPath opens a bbolt database at the provided path, creating the
+// parent directory with mode 0700 when missing.
 // The caller is responsible for closing the returned store.
 func OpenDBPath(path string) (*KVStore, error) {
-	db, err := bolt.Open(path, 0o600, nil)
+	parent := filepath.Dir(path)
+	err := os.MkdirAll(parent, 0o700)
+	if err != nil {
+		return nil, fmt.Errorf("create database directory: %w", err)
+	}
+	db, err := bolt.Open(path, 0o600, boltOptions())
 	if err != nil {
 		return nil, fmt.Errorf("open state database: %w", err)
 	}
@@ -84,7 +102,8 @@ func (s *KVStore) Close() error {
 	}
 	var err error
 	s.closeOnce.Do(func() {
-		if cerr := s.db.Close(); cerr != nil {
+		cerr := s.db.Close()
+		if cerr != nil {
 			err = fmt.Errorf("close bbolt store: %w", cerr)
 		}
 		s.mu.Lock()
