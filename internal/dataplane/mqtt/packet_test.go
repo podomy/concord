@@ -518,7 +518,7 @@ func TestCheckAckResult(t *testing.T) {
 		{name: "v3 puback trailing", version: Version311, packet: []byte{packetPubAck << 4, 0x03, 0x00, 0x07, 0x00}, wantErr: true},
 		{name: "v5 suback ok", version: Version5, packet: []byte{packetSubAck << 4, 0x04, 0x00, 0x09, 0x00, 0x00}},
 		{name: "v5 suback refused", version: Version5, packet: []byte{packetSubAck << 4, 0x04, 0x00, 0x09, 0x00, 0x80}, wantErr: true},
-		{name: "v5 suback with props", version: Version5, packet: []byte{packetSubAck << 4, 0x06, 0x00, 0x09, 0x02, 0x26, 0x00, 0x00}},
+		{name: "v5 suback with props", version: Version5, packet: []byte{packetSubAck << 4, 0x09, 0x00, 0x09, 0x05, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00}},
 		{name: "v3 suback ok", version: Version311, packet: []byte{packetSubAck << 4, 0x03, 0x00, 0x09, 0x01}},
 		{name: "v3 suback refused", version: Version311, packet: []byte{packetSubAck << 4, 0x03, 0x00, 0x09, 0x80}, wantErr: true},
 		{name: "v3 suback no grant", version: Version311, packet: []byte{packetSubAck << 4, 0x02, 0x00, 0x09}, wantErr: true},
@@ -537,6 +537,79 @@ func TestCheckAckResult(t *testing.T) {
 
 	if err := checkAckResult(Version5, []byte{packetPublish << 4, 0x00}); err == nil {
 		t.Errorf("publish as ack succeeded, want error")
+	}
+}
+
+// TestSubAckDisallowedPropFailsProbe pins SUBACK property
+// strictness: a Content Type property (valid on PUBLISH, never on
+// SUBACK) fails the SUBACK validation so subscribe refuses loudly
+// instead of skipping the property by shape.
+func TestSubAckDisallowedPropFailsProbe(t *testing.T) {
+	t.Parallel()
+
+	// SUBACK id 9, property section length 5 carrying Content
+	// Type 0x03 with a one byte string value, granted code 0.
+	packet := []byte{packetSubAck << 4, 0x09, 0x00, 0x09, 0x05, propContentType, 0x00, 0x01, 'x', 0x00}
+
+	if err := checkAckResult(Version5, packet); err == nil {
+		t.Fatalf("suback with Content Type property succeeded, want error")
+	}
+
+	// The allowed twin (User Property with empty pair) still
+	// validates, matching the existing with-props case shape.
+	allowed := []byte{packetSubAck << 4, 0x09, 0x00, 0x09, 0x05, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	if err := checkAckResult(Version5, allowed); err != nil {
+		t.Fatalf("suback with user property: %v", err)
+	}
+}
+
+// TestPubAckDuplicateReasonStringFailsProbe pins duplicate
+// singleton rejection in checkPropsAllowed: two Reason String
+// properties on one PUBACK fail validation (User Property is the
+// exempt repeatable property).
+func TestPubAckDuplicateReasonStringFailsProbe(t *testing.T) {
+	t.Parallel()
+
+	reason, err := encodeString("oops")
+	if err != nil {
+		t.Fatalf("encode reason: %v", err)
+	}
+
+	props := append(append([]byte{propReasonString}, reason...), append([]byte{propReasonString}, reason...)...)
+
+	if err := checkPropsAllowed(packetPubAck, props); err == nil {
+		t.Fatalf("puback with duplicate reason string succeeded, want error")
+	}
+
+	// Wire form: PUBACK id 7, success reason, then the property
+	// section carrying both Reason Strings.
+	body := []byte{0x00, 0x07, 0x00, byte(len(props))} //nolint:gosec // G115: fixture props stay far below 256 bytes
+	body = append(body, props...)
+	packet := append([]byte{packetPubAck << 4, byte(len(body))}, body...) //nolint:gosec // G115: fixture body stays far below 256 bytes
+
+	if err := checkAckResult(Version5, packet); err == nil {
+		t.Fatalf("puback packet with duplicate reason string succeeded, want error")
+	}
+}
+
+// TestConnAckWrongPacketPropFailsProbe pins CONNACK allowlist
+// rejection: properties valid only on other packets (Subscription
+// Identifier, Topic Alias, Message Expiry) fail the CONNACK decode
+// instead of being skipped by value shape.
+func TestConnAckWrongPacketPropFailsProbe(t *testing.T) {
+	t.Parallel()
+
+	rejected := [][]byte{
+		{packetConnAck << 4, 0x05, 0x00, 0x00, 0x02, propSubscriptionID, 0x01},
+		{packetConnAck << 4, 0x06, 0x00, 0x00, 0x03, propTopicAlias, 0x00, 0x01},
+		{packetConnAck << 4, 0x08, 0x00, 0x00, 0x05, propMessageExpiry, 0x00, 0x00, 0x00, 0x3C},
+	}
+
+	for _, packet := range rejected {
+		if _, err := DecodeConnAck(Version5, packet); err == nil {
+			t.Errorf("connack % x succeeded, want wrong-packet property error", packet)
+		}
 	}
 }
 
@@ -589,6 +662,82 @@ func TestConnAckStrict(t *testing.T) {
 
 	if _, err := DecodeConnAck(Version5, []byte{packetConnAck << 4, 0x03, 0x00, 0x00, 0x00}); err != nil {
 		t.Errorf("minimal v5 connack: %v", err)
+	}
+}
+
+// TestDecodeConnAckFullServerKeepAlivePresence pins ServerKeepAlive
+// presence separate from value: a present zero decodes as set with
+// value zero (the disable override), an absent property decodes as
+// unset, and a present nonzero keeps both.
+func TestDecodeConnAckFullServerKeepAlivePresence(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		packet  []byte
+		want    uint16
+		wantSet bool
+	}{
+		{
+			name:    "absent",
+			packet:  []byte{packetConnAck << 4, 0x03, 0x00, 0x00, 0x00},
+			wantSet: false,
+		},
+		{
+			name:    "present zero",
+			packet:  []byte{packetConnAck << 4, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x00},
+			want:    0,
+			wantSet: true,
+		},
+		{
+			name:    "present one",
+			packet:  []byte{packetConnAck << 4, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x01},
+			want:    1,
+			wantSet: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, props, err := decodeConnAckFull(Version5, tc.packet)
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+
+			if props.serverKeepAliveSet != tc.wantSet {
+				t.Fatalf("serverKeepAliveSet = %v, want %v", props.serverKeepAliveSet, tc.wantSet)
+			}
+
+			if props.serverKeepAlive != tc.want {
+				t.Fatalf("serverKeepAlive = %d, want %d", props.serverKeepAlive, tc.want)
+			}
+		})
+	}
+}
+
+// TestDecodeConnAckFullDuplicateSingletonProps pins duplicate
+// rejection for every known singleton CONNACK property (here
+// MaximumQoS), while repeated User Property pairs still decode.
+func TestDecodeConnAckFullDuplicateSingletonProps(t *testing.T) {
+	t.Parallel()
+
+	dupQoS := []byte{packetConnAck << 4, 0x06, 0x00, 0x00, 0x04, 0x24, 0x01, 0x24, 0x01}
+
+	if _, _, err := decodeConnAckFull(Version5, dupQoS); err == nil {
+		t.Fatalf("duplicate MaximumQoS connack succeeded, want error")
+	}
+
+	// User Property (0x26) is the repeatable exception: two pairs
+	// decode cleanly.
+	userPair := []byte{0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v'}
+	props := append(append([]byte{}, userPair...), userPair...)
+	packet := []byte{packetConnAck << 4, byte(3 + len(props)), 0x00, 0x00, byte(len(props))} //nolint:gosec // G115: fixture stays far below the varint ceiling
+	packet = append(packet, props...)
+
+	if _, _, err := decodeConnAckFull(Version5, packet); err != nil {
+		t.Fatalf("repeated user property connack: %v", err)
 	}
 }
 
@@ -784,7 +933,11 @@ func TestUnsubscribeRoundTrip(t *testing.T) {
 	checkUnsubscribeVersionReject(t, v5)
 }
 
-// TestUnsubAckRoundTrip checks UNSUBACK single code on both versions.
+// TestUnsubAckRoundTrip checks UNSUBACK framing on both versions.
+//
+// Spec bytes: v5 carries identifier plus property length plus
+// reason (Remaining Length 4); MQTT 3.1.1 section 3.11.2.1 carries
+// the identifier only (Remaining Length 2) with no reason byte.
 func TestUnsubAckRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -798,9 +951,7 @@ func TestUnsubAckRoundTrip(t *testing.T) {
 		t.Fatalf("encode v3: %v", err)
 	}
 
-	if len(v3) != len(v5)-1 {
-		t.Fatalf("v3 len = %d, want %d", len(v3), len(v5)-1)
-	}
+	checkUnsubAckSpecBytes(t, v5, v3)
 
 	id, err := decodeAckID(v5, packetUnsubAck)
 	if err != nil {
@@ -834,6 +985,32 @@ func TestUnsubAckRoundTrip(t *testing.T) {
 	_, err = EncodeUnsubAck(Version(99), 33, 0x00)
 	if err == nil {
 		t.Fatalf("unknown version encode succeeded, want error")
+	}
+}
+
+// checkUnsubAckSpecBytes pins the exact UNSUBACK wire bytes for
+// packet id 33 on both versions, and rejects the old v3 form
+// carrying a trailing reason byte (Remaining Length 3), which
+// is not spec framing.
+func checkUnsubAckSpecBytes(t *testing.T, v5, v3 []byte) {
+	t.Helper()
+
+	wantV5 := []byte{packetUnsubAck << 4, 0x04, 0x00, 33, 0x00, 0x00}
+	wantV3 := []byte{packetUnsubAck << 4, 0x02, 0x00, 33}
+
+	if !bytes.Equal(v5, wantV5) {
+		t.Fatalf("v5 = %x, want spec bytes %x", v5, wantV5)
+	}
+
+	if !bytes.Equal(v3, wantV3) {
+		t.Fatalf("v3 = %x, want bare-id spec bytes %x", v3, wantV3)
+	}
+
+	oldForm := []byte{packetUnsubAck << 4, 0x03, 0x00, 33, 0x00}
+
+	err := checkAckResult(Version311, oldForm)
+	if err == nil {
+		t.Fatalf("v3 unsuback with reason byte succeeded, want error")
 	}
 }
 
@@ -930,11 +1107,11 @@ func TestNewAckRejectRules(t *testing.T) {
 		t.Fatalf("encode length: %v", err)
 	}
 
-	prefix = append(prefix, propPayloadFormatIndicator, 0x00)
+	prefix = append(prefix, 0x7F, 0x00)
 
 	_, _, err = decodeProperties(prefix)
 	if err == nil {
-		t.Errorf("publish 0x01 property succeeded, want error")
+		t.Errorf("publish unknown property succeeded, want error")
 	}
 
 	_, _, err = DecodeUnsubscribe(Version5, []byte{packetUnsubscribe << 4, 0x02, 0x00, 0x07})

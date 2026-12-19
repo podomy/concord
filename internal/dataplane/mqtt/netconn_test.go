@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1288,7 +1290,7 @@ func TestReadSubscribeAckBoundsBuffer(t *testing.T) {
 
 	buf := &resumeBuffer{}
 
-	got, err := readSubscribeAck(ctx, client, Version5, 9, buf)
+	got, _, err := readSubscribeAck(ctx, client, Version5, 9, buf)
 	if err != nil {
 		t.Fatalf("read subscribe ack: %v", err)
 	}
@@ -2080,6 +2082,76 @@ func (c *halfWriteConn) snapshot() (int, []byte, bool) {
 	return c.calls, append([]byte(nil), c.accepted...), c.closed
 }
 
+// pingFakeConn is a recording socket whose writes always succeed.
+//
+// Unlike halfWriteConn (scripted to fail its first write) this fake
+// suits ping-loop tests that observe PINGREQ bytes: every write
+// lands in accepted verbatim.
+type pingFakeConn struct {
+	mu       sync.Mutex
+	accepted []byte
+}
+
+// Write records p verbatim and reports it fully written.
+func (c *pingFakeConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.accepted = append(c.accepted, p...)
+
+	return len(p), nil
+}
+
+// Read is unsupported for the fake socket.
+func (c *pingFakeConn) Read([]byte) (int, error) { return 0, io.EOF }
+
+// Close is a no-op for the fake socket.
+func (c *pingFakeConn) Close() error { return nil }
+
+// LocalAddr is unsupported for the fake socket.
+func (c *pingFakeConn) LocalAddr() net.Addr { return nil }
+
+// RemoteAddr is unsupported for the fake socket.
+func (c *pingFakeConn) RemoteAddr() net.Addr { return nil }
+
+// SetDeadline is a no-op for the fake socket.
+func (c *pingFakeConn) SetDeadline(time.Time) error { return nil }
+
+// SetReadDeadline is a no-op for the fake socket.
+func (c *pingFakeConn) SetReadDeadline(time.Time) error { return nil }
+
+// SetWriteDeadline is a no-op for the fake socket.
+func (c *pingFakeConn) SetWriteDeadline(time.Time) error { return nil }
+
+// snapshot returns the accepted bytes.
+func (c *pingFakeConn) snapshot() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return append([]byte(nil), c.accepted...)
+}
+
+// newPingFakeNetConn builds a hand-rolled session over fake with
+// the client keepalive set to seconds.
+func newPingFakeNetConn(fake *pingFakeConn, seconds uint16) *netConn {
+	conn := &netConn{
+		version:      Version5,
+		conn:         fake,
+		waiters:      make(map[uint16]chan error),
+		inflight:     make(map[uint16]pendingPublish),
+		qos2recv:     make(map[uint16]struct{}),
+		filters:      make(map[string]byte),
+		pingStop:     make(chan struct{}),
+		pingParkedCh: make(chan struct{}, 1),
+		keepAlive:    seconds,
+		connect:      ConnectOptions{Version: Version5, KeepAlive: seconds},
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+	conn.stop = func() {}
+
+	return conn
+}
+
 // newHalfWriteNetConn builds a hand-rolled session over fake.
 func newHalfWriteNetConn(fake *halfWriteConn) *netConn {
 	conn := &netConn{
@@ -2305,6 +2377,496 @@ func assertSwappedToFresh(t *testing.T, conn *netConn, fresh net.Conn) {
 	}
 }
 
+// serveGrantOnce reads one SUBSCRIBE on server and acks it with
+// the given granted code.
+func serveGrantOnce(t *testing.T, server net.Conn, granted byte) {
+	t.Helper()
+
+	packet, err := readPacket(server)
+	if err != nil {
+		t.Logf("grant peer read subscribe: %v", err)
+
+		return
+	}
+
+	if !serveSubAck(server, Version5, packet, granted) {
+		t.Logf("grant peer write suback")
+	}
+}
+
+// newSubscribeOnConn builds a minimal conn for subscribeOn tests.
+func newSubscribeOnConn(filters map[string]byte) *netConn {
+	return &netConn{
+		version:  Version5,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+		filters:  filters,
+	}
+}
+
+// TestSubscribeOnRecordsDowngradedGrant proves a resubscribe
+// SUBACK granting below the requested QoS lands in filters, so
+// the next reconnect resubscribes at the granted level.
+func TestSubscribeOnRecordsDowngradedGrant(t *testing.T) {
+	t.Parallel()
+
+	client, server := net.Pipe()
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Logf("server close: %v", err)
+		}
+	}()
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Logf("client close: %v", err)
+		}
+	}()
+
+	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 2})
+
+	go serveGrantOnce(t, server, 0x01)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	granted, err := conn.subscribeOn(ctx, client, "concord/0/rt/#", 2, &resumeBuffer{})
+	if err != nil {
+		t.Fatalf("subscribeOn: %v", err)
+	}
+
+	if granted != 1 {
+		t.Fatalf("granted = %d, want downgraded 1", granted)
+	}
+
+	conn.mu.Lock()
+	stored := conn.filters["concord/0/rt/#"]
+	conn.mu.Unlock()
+
+	if stored != 1 {
+		t.Fatalf("stored filter QoS = %d, want recorded grant 1", stored)
+	}
+}
+
+// TestSubscribeOnGrantAboveRequestedDropsFilter proves a
+// resubscribe SUBACK granting above the requested QoS drops the
+// filter instead of storing the requested level.
+func TestSubscribeOnGrantAboveRequestedDropsFilter(t *testing.T) {
+	t.Parallel()
+
+	client, server := net.Pipe()
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Logf("server close: %v", err)
+		}
+	}()
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Logf("client close: %v", err)
+		}
+	}()
+
+	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 1})
+
+	go serveGrantOnce(t, server, 0x02)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := conn.subscribeOn(ctx, client, "concord/0/rt/#", 1, &resumeBuffer{})
+	if !errors.Is(err, errSubAckGrantAboveRequested) {
+		t.Fatalf("subscribeOn err = %v, want grant-above-requested refusal", err)
+	}
+
+	conn.mu.Lock()
+	_, kept := conn.filters["concord/0/rt/#"]
+	conn.mu.Unlock()
+
+	if kept {
+		t.Fatalf("filter kept after grant above requested, want dropped")
+	}
+}
+
+// TestResubscribeAllRecordsGrantInSnapshot proves resubscribeAll
+// updates the resume-local snapshot to the granted level (so the
+// late-registration diff does not resubscribe a second time) and
+// continues past a grant-above-requested refusal with the
+// filter dropped from both maps.
+func TestResubscribeAllRecordsGrantInSnapshot(t *testing.T) {
+	t.Parallel()
+
+	client, server := net.Pipe()
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Logf("server close: %v", err)
+		}
+	}()
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Logf("client close: %v", err)
+		}
+	}()
+
+	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 2})
+
+	go serveGrantOnce(t, server, 0x01)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	filters := map[string]byte{"concord/0/rt/#": 2}
+
+	err := conn.resubscribeAll(ctx, client, filters, &resumeBuffer{})
+	if err != nil {
+		t.Fatalf("resubscribeAll: %v", err)
+	}
+
+	if filters["concord/0/rt/#"] != 1 {
+		t.Fatalf("snapshot QoS = %d, want recorded grant 1", filters["concord/0/rt/#"])
+	}
+}
+
+// TestResubscribeAllGrantAboveRequestedContinues proves a
+// grant-above-requested resubscribe drops only that filter: the
+// resume itself succeeds instead of aborting the whole session.
+func TestResubscribeAllGrantAboveRequestedContinues(t *testing.T) {
+	t.Parallel()
+
+	client, server := net.Pipe()
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Logf("server close: %v", err)
+		}
+	}()
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Logf("client close: %v", err)
+		}
+	}()
+
+	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 1})
+
+	go serveGrantOnce(t, server, 0x02)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	filters := map[string]byte{"concord/0/rt/#": 1}
+
+	err := conn.resubscribeAll(ctx, client, filters, &resumeBuffer{})
+	if err != nil {
+		t.Fatalf("resubscribeAll aborted on grant above requested: %v", err)
+	}
+
+	if _, kept := filters["concord/0/rt/#"]; kept {
+		t.Fatalf("snapshot kept dropped filter, want removed")
+	}
+
+	conn.mu.Lock()
+	_, kept := conn.filters["concord/0/rt/#"]
+	conn.mu.Unlock()
+
+	if kept {
+		t.Fatalf("stored filters kept dropped filter, want removed")
+	}
+}
+
+// newPipeResumeConn builds a conn parked on oldClient for resume
+// pipe tests.
+func newPipeResumeConn(oldClient net.Conn) *netConn {
+	conn := &netConn{
+		version:  Version5,
+		conn:     oldClient,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+		qos2recv: make(map[uint16]struct{}),
+		filters:  map[string]byte{"concord/0/rt/#": 0},
+		pingStop: make(chan struct{}),
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+	conn.stop = func() {}
+
+	return conn
+}
+
+// serveResumeSubscribePeer reads one SUBSCRIBE on server, runs
+// the given mid-wait writes, then acks the subscribe.
+func serveResumeSubscribePeer(t *testing.T, server net.Conn, midWrites [][]byte) {
+	t.Helper()
+
+	packet, err := readPacket(server)
+	if err != nil {
+		t.Logf("resume peer read subscribe: %v", err)
+
+		return
+	}
+
+	for _, frame := range midWrites {
+		if err := writePacket(server, frame); err != nil {
+			t.Logf("resume peer write mid frame: %v", err)
+
+			return
+		}
+	}
+
+	if !serveSubAck(server, Version5, packet, 0x00) {
+		t.Logf("resume peer write suback")
+	}
+}
+
+// TestResumeFatalDisconnectMidSubscribe proves a fatal broker
+// DISCONNECT arriving during the resume subscribe-ack wait aborts
+// the resume: no socket swap, the fatal error latches, and later
+// operations fail closed with the reason.
+func TestResumeFatalDisconnectMidSubscribe(t *testing.T) {
+	t.Parallel()
+
+	oldClient, oldServer := net.Pipe()
+	newClient, newServer := net.Pipe()
+
+	defer func() {
+		if err := oldServer.Close(); err != nil {
+			t.Logf("old server close: %v", err)
+		}
+
+		if err := newServer.Close(); err != nil {
+			t.Logf("new server close: %v", err)
+		}
+	}()
+
+	conn := newPipeResumeConn(oldClient)
+
+	fatal := []byte{packetDisconnect << 4, 0x02, 0x87, 0x00}
+
+	go serveResumeSubscribePeer(t, newServer, [][]byte{fatal})
+
+	err := conn.resume(context.Background(), newClient)
+	if !errors.Is(err, errBrokerDisconnect) {
+		t.Fatalf("resume err = %v, want fatal broker disconnect", err)
+	}
+
+	if !strings.Contains(err.Error(), "0x87") {
+		t.Fatalf("resume err = %v, want reason 0x87 surfaced", err)
+	}
+
+	if conn.fatalError() == nil {
+		t.Fatalf("fatal error not latched after mid-resume DISCONNECT 0x87")
+	}
+
+	conn.mu.Lock()
+	swapped := conn.conn == newClient
+	conn.mu.Unlock()
+
+	if swapped {
+		t.Fatalf("socket swapped after fatal mid-resume DISCONNECT, want no swap")
+	}
+
+	perr := conn.Publish(context.Background(), "concord/0/rt/a", 0, false, []byte{0x01}, Properties{})
+	if !errors.Is(perr, errBrokerDisconnect) {
+		t.Fatalf("publish after fatal mid-resume err = %v, want fail-closed broker disconnect", perr)
+	}
+}
+
+// TestResumeNonFatalDisconnectMidSubscribeIgnored proves a
+// non-fatal broker DISCONNECT during the resume subscribe-ack
+// wait keeps the prior behavior: it is ignored, the SUBACK
+// completes the resubscribe, and the fresh socket swaps in.
+func TestResumeNonFatalDisconnectMidSubscribeIgnored(t *testing.T) {
+	t.Parallel()
+
+	oldClient, oldServer := net.Pipe()
+	newClient, newServer := net.Pipe()
+
+	defer func() {
+		if err := oldServer.Close(); err != nil {
+			t.Logf("old server close: %v", err)
+		}
+
+		if err := newServer.Close(); err != nil {
+			t.Logf("new server close: %v", err)
+		}
+	}()
+
+	conn := newPipeResumeConn(oldClient)
+
+	normal := []byte{packetDisconnect << 4, 0x02, 0x00, 0x00}
+
+	go serveResumeSubscribePeer(t, newServer, [][]byte{normal})
+
+	if err := conn.resume(context.Background(), newClient); err != nil {
+		t.Fatalf("resume after non-fatal mid-wait DISCONNECT: %v", err)
+	}
+
+	if conn.fatalError() != nil {
+		t.Fatalf("fatal latched on non-fatal DISCONNECT: %v", conn.fatalError())
+	}
+
+	assertSwappedToFresh(t, conn, newClient)
+}
+
+// serveSwapFatalPeer reads one SUBSCRIBE, writes the held
+// publish plus its SUBACK, signals subAckSent, then waits for
+// replayGate before reading the resume replay write.
+func serveSwapFatalPeer(t *testing.T, server net.Conn, heldPublish []byte, subAckSent chan<- struct{}, replayGate <-chan struct{}) {
+	t.Helper()
+
+	subscribe, err := readPacket(server)
+	if err != nil {
+		t.Logf("swap-fatal peer read subscribe: %v", err)
+
+		return
+	}
+
+	err = writePacket(server, heldPublish)
+	if err != nil {
+		t.Logf("swap-fatal peer write held publish: %v", err)
+
+		return
+	}
+
+	if !serveSubAck(server, Version5, subscribe, 0x00) {
+		t.Logf("swap-fatal peer write suback")
+	}
+
+	close(subAckSent)
+	<-replayGate
+
+	_, err = readPacket(server)
+	if err != nil {
+		t.Logf("swap-fatal peer read replay: %v", err)
+	}
+}
+
+// awaitResultErr receives one error result or fails the test
+// after the window.
+func awaitResultErr(t *testing.T, ch <-chan error, what string) error {
+	t.Helper()
+
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s never returned", what)
+
+		return nil
+	}
+}
+
+// queuedResultErr receives one already-queued error result or
+// fails the test immediately.
+func queuedResultErr(t *testing.T, ch <-chan error, what string) error {
+	t.Helper()
+
+	select {
+	case err := <-ch:
+		return err
+	default:
+		t.Fatalf("%s never failed", what)
+
+		return nil
+	}
+}
+
+// TestResumeFatalAtSwapDiscardsBufferedPublish pins the
+// fatal-at-swap absorb: a publish buffered mid-resume (inbound
+// PUBLISH held while the resubscribe SUBACK is delayed) followed
+// by a fatal latching before the socket swap discards the fresh
+// socket, counts the buffered publish dropped instead of losing
+// it silently, fails the gated outbound publish waiter promptly
+// with the fatal error, and leaves Receive failing with the fatal
+// error rather than the buffered sample.
+//
+// The pause before the swap is the replay write: net.Pipe blocks
+// the resume replay until the peer reads it, which gives the test
+// a deterministic window between the buffered publish landing in
+// the resume buffer and the swap check.
+func TestResumeFatalAtSwapDiscardsBufferedPublish(t *testing.T) {
+	t.Parallel()
+
+	oldClient, oldServer := net.Pipe()
+	newClient, newServer := net.Pipe()
+
+	defer func() {
+		if err := oldServer.Close(); err != nil {
+			t.Logf("old server close: %v", err)
+		}
+
+		if err := newServer.Close(); err != nil {
+			t.Logf("new server close: %v", err)
+		}
+	}()
+
+	conn := newPipeResumeConn(oldClient)
+
+	// One inflight QoS 1 entry replays after the resubscribe; its
+	// waiter must fail with the fatal error at markFatal.
+	ackInflight := make(chan error, 1)
+	conn.mu.Lock()
+	conn.waiters[7] = ackInflight
+	conn.inflight[7] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("replay-me")}
+	conn.mu.Unlock()
+
+	heldPublish, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte("held"))
+	if err != nil {
+		t.Fatalf("encode held publish: %v", err)
+	}
+
+	// subAckSent fires once the SUBACK write starts (the resume
+	// read that admits the held publish has happened by then);
+	// replayGate releases the peer to read the replay write.
+	subAckSent := make(chan struct{})
+	replayGate := make(chan struct{})
+
+	go serveSwapFatalPeer(t, newServer, heldPublish, subAckSent, replayGate)
+
+	resumeErr := make(chan error, 1)
+
+	go func() {
+		resumeErr <- conn.resume(context.Background(), newClient)
+	}()
+
+	<-subAckSent
+
+	// Outbound publish gated on the resume must fail promptly
+	// with the fatal error once fatal latches, not hang behind
+	// the resume.
+	publishErr := make(chan error, 1)
+
+	go func() {
+		publishErr <- conn.Publish(context.Background(), "concord/0/rt/a", 1, false, []byte("gated"), Properties{})
+	}()
+
+	conn.markFatal(fmt.Errorf("mqtt: broker disconnect reason 0x87: %w", errBrokerDisconnect))
+	close(replayGate)
+
+	err = <-resumeErr
+	if !errors.Is(err, errBrokerDisconnect) {
+		t.Fatalf("resume err = %v, want fatal broker disconnect at swap", err)
+	}
+
+	perr := awaitResultErr(t, publishErr, "gated publish after fatal at swap")
+	if !errors.Is(perr, errBrokerDisconnect) {
+		t.Fatalf("gated publish err = %v, want fatal broker disconnect", perr)
+	}
+
+	werr := queuedResultErr(t, ackInflight, "inflight waiter")
+	if !errors.Is(werr, errBrokerDisconnect) {
+		t.Fatalf("inflight waiter err = %v, want fatal broker disconnect", werr)
+	}
+
+	if dropped := conn.Dropped(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1 buffered publish counted at terminal swap", dropped)
+	}
+
+	if conn.fatalError() == nil {
+		t.Fatalf("fatal error not latched after swap-fatal resume")
+	}
+
+	_, rerr := conn.Receive(context.Background())
+	if !errors.Is(rerr, errBrokerDisconnect) {
+		t.Fatalf("receive err = %v, want buffered publish dropped and fatal surfaced", rerr)
+	}
+}
+
 // serveHeldConnect accepts one socket, reads CONNECT, then holds
 // the session without replying so the client handshake stays open.
 func serveHeldConnect(listener net.Listener, accepted chan<- net.Conn, connectSeen chan<- struct{}) {
@@ -2454,5 +3016,646 @@ func assertPasswordCleared(t *testing.T, conn *netConn) {
 		if b != 0 {
 			t.Fatalf("password byte %d not cleared after close: %x", i, b)
 		}
+	}
+}
+
+// TestEffectiveKeepAliveServerZeroDisables pins the applied
+// ServerKeepAlive threading: a present zero disables the watchdog
+// (silent socket left open) and zeroes the ping interval, an absent
+// property falls back to the client value, and the zero-to-default
+// fallback applies only to that client value.
+func TestEffectiveKeepAliveServerZeroDisables(t *testing.T) {
+	t.Parallel()
+
+	fake := &halfWriteConn{}
+	conn := newHalfWriteNetConn(fake)
+	conn.keepAlive = 1
+	conn.connect.KeepAlive = 1
+	// Ancient last-recv: an enabled 1s watchdog would fire at once.
+	conn.lastRecv.Store(0)
+
+	conn.applyConnAckProps(connackProps{serverKeepAlive: 0, serverKeepAliveSet: true})
+
+	seconds, disabled := conn.effectiveKeepAlive()
+	if !disabled || seconds != 0 {
+		t.Fatalf("effective keepalive = %d disabled=%v, want 0 disabled=true for present zero", seconds, disabled)
+	}
+
+	if interval := conn.pingInterval(); interval != 0 {
+		t.Fatalf("ping interval = %v, want 0 when server keepalive disables", interval)
+	}
+
+	if conn.watchdogFired() {
+		t.Fatalf("watchdog fired under ServerKeepAlive=0, want disabled")
+	}
+
+	if _, _, closed := fake.snapshot(); closed {
+		t.Fatalf("watchdog closed the socket under ServerKeepAlive=0")
+	}
+
+	// Absent on the next handshake restores the client value.
+	conn.applyConnAckProps(connackProps{})
+
+	seconds, disabled = conn.effectiveKeepAlive()
+	if disabled || seconds != 1 {
+		t.Fatalf("effective keepalive = %d disabled=%v, want client 1 enabled after absent", seconds, disabled)
+	}
+
+	if !conn.watchdogFired() {
+		t.Fatalf("watchdog did not fire at client 1s with ancient last-recv, want fired")
+	}
+
+	// Zero client value (hand-built conn) still maps to the default.
+	conn.keepAlive = 0
+	conn.connect.KeepAlive = 0
+	conn.applyConnAckProps(connackProps{})
+
+	seconds, disabled = conn.effectiveKeepAlive()
+	if disabled || seconds != DefaultKeepAliveSecs {
+		t.Fatalf("effective keepalive = %d disabled=%v, want default %d enabled", seconds, disabled, DefaultKeepAliveSecs)
+	}
+}
+
+// awaitPingParked waits until the ping loop signals it is about
+// to park, failing if it exits or stalls instead. The loop must
+// still be alive once parked: once the signal lands the park can
+// only end on a keepalive rewrite, a fatal latch, or Close, none
+// of which the caller has issued yet.
+func awaitPingParked(t *testing.T, conn *netConn, done <-chan struct{}) {
+	t.Helper()
+
+	select {
+	case <-conn.pingParkedCh:
+	case <-done:
+		t.Fatalf("ping loop exited while parked disabled")
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ping loop never parked disabled")
+	}
+
+	select {
+	case <-done:
+		t.Fatalf("ping loop exited while parked disabled")
+	default:
+	}
+}
+
+// TestPingLoopDisabledParkWakesOnEnable pins the ping-park wake:
+// with keepalive disabled by a present server zero, applying a
+// redial CONNACK that re-enables keepalive wakes the parked loop
+// and a PINGREQ reaches the socket on the new cadence.
+func TestPingLoopDisabledParkWakesOnEnable(t *testing.T) {
+	t.Parallel()
+
+	fake := &pingFakeConn{}
+	conn := newPingFakeNetConn(fake, 60)
+	conn.applyConnAckProps(connackProps{serverKeepAlive: 0, serverKeepAliveSet: true})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		conn.pingLoop()
+	}()
+
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Logf("ping conn close: %v", err)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Logf("ping loop never stopped on close")
+		}
+	}()
+
+	// Parked on the disabled broadcast: no ping may appear.
+	awaitPingParked(t, conn, done)
+
+	if accepted := fake.snapshot(); len(accepted) != 0 {
+		t.Fatalf("ping written while keepalive disabled: % x", accepted)
+	}
+
+	conn.noteRecv()
+	conn.applyConnAckProps(connackProps{serverKeepAlive: 1, serverKeepAliveSet: true})
+
+	deadline := time.Now().Add(3 * time.Second)
+
+	for {
+		accepted := fake.snapshot()
+		if len(accepted) >= 2 && accepted[0] == packetPingReq<<4 && accepted[1] == 0x00 {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("no PINGREQ after keepalive re-enabled, accepted = % x", accepted)
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestPingLoopDisabledParkWakesOnFatal pins the fatal wake: a
+// ping loop parked on the disabled-keepalive broadcast exits
+// promptly when a fatal broker DISCONNECT latches, instead of
+// parking until Close closes pingStop.
+func TestPingLoopDisabledParkWakesOnFatal(t *testing.T) {
+	t.Parallel()
+
+	fake := &pingFakeConn{}
+	conn := newPingFakeNetConn(fake, 60)
+	conn.applyConnAckProps(connackProps{serverKeepAlive: 0, serverKeepAliveSet: true})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		conn.pingLoop()
+	}()
+
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Logf("ping conn close: %v", err)
+		}
+	}()
+
+	awaitPingParked(t, conn, done)
+
+	conn.markFatal(fmt.Errorf("mqtt: broker disconnect reason 0x87: %w", errBrokerDisconnect))
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ping loop never woke on fatal broker disconnect")
+	}
+}
+
+// TestWritePacketLockedCentralRefusals pins the two pre-write gates
+// in writePacketLocked: the central MaximumPacketSize check refuses
+// before any socket write, and a latched fatal error refuses before
+// any socket write.
+func TestWritePacketLockedCentralRefusals(t *testing.T) {
+	t.Parallel()
+
+	fake := &halfWriteConn{}
+	conn := newHalfWriteNetConn(fake)
+	conn.maximumPacketSize = 8
+
+	err := conn.writePacketLocked(make([]byte, 32), "publish")
+	if !errors.Is(err, errPacketTooLarge) {
+		t.Fatalf("oversize write err = %v, want errPacketTooLarge", err)
+	}
+
+	calls, accepted, _ := fake.snapshot()
+	if calls != 0 || len(accepted) != 0 {
+		t.Fatalf("oversize write reached socket: calls=%d accepted=%d, want none", calls, len(accepted))
+	}
+
+	fakeFatal := &halfWriteConn{}
+	connFatal := newHalfWriteNetConn(fakeFatal)
+	connFatal.fatalErr = fmt.Errorf("mqtt: broker disconnect reason 0x87: %w", errBrokerDisconnect)
+
+	err = connFatal.writePacketLocked([]byte{0xC0, 0x00}, "ping")
+	if !errors.Is(err, errBrokerDisconnect) {
+		t.Fatalf("write after fatal err = %v, want broker disconnect wrap", err)
+	}
+
+	calls, _, _ = fakeFatal.snapshot()
+	if calls != 0 {
+		t.Fatalf("fatal write reached socket: calls=%d, want 0", calls)
+	}
+}
+
+// TestSubscribeOnceOversizeRegistersNothing pins the subscribe size
+// gate: an oversize SUBSCRIBE fails before waiter registration and
+// before any socket write, and no filter is stored.
+func TestSubscribeOnceOversizeRegistersNothing(t *testing.T) {
+	t.Parallel()
+
+	fake := &halfWriteConn{}
+	conn := newHalfWriteNetConn(fake)
+	conn.maximumPacketSize = 16
+
+	err := conn.subscribeOnce(context.Background(), "concord/0/rt/"+strings.Repeat("a", 64), 0)
+	if !errors.Is(err, errPacketTooLarge) {
+		t.Fatalf("oversize subscribe err = %v, want errPacketTooLarge", err)
+	}
+
+	if len(conn.waiters) != 0 {
+		t.Fatalf("waiters = %d, want 0 after oversize subscribe refusal", len(conn.waiters))
+	}
+
+	if len(conn.filters) != 0 {
+		t.Fatalf("filters = %v, want none stored after oversize subscribe refusal", conn.filters)
+	}
+
+	calls, _, _ := fake.snapshot()
+	if calls != 0 {
+		t.Fatalf("oversize subscribe reached socket: calls=%d, want 0", calls)
+	}
+
+	err = conn.unsubscribeOnce(context.Background(), "concord/0/rt/a")
+	if !errors.Is(err, errPacketTooLarge) {
+		t.Fatalf("oversize unsubscribe err = %v, want errPacketTooLarge", err)
+	}
+
+	if len(conn.waiters) != 0 {
+		t.Fatalf("waiters = %d, want 0 after oversize unsubscribe refusal", len(conn.waiters))
+	}
+}
+
+// awaitPipePacket receives one replay packet or fails the test.
+func awaitPipePacket(t *testing.T, packets <-chan []byte, what string) []byte {
+	t.Helper()
+
+	select {
+	case packet := <-packets:
+		return packet
+	case <-time.After(2 * time.Second):
+		t.Fatalf("no %s arrived", what)
+
+		return nil
+	}
+}
+
+// decodeReplayPacket decodes one replayed PUBLISH and pins DUP.
+func decodeReplayPacket(t *testing.T, packet []byte) PublishPacket {
+	t.Helper()
+
+	decoded, _, err := DecodePublish(Version5, packet)
+	if err != nil {
+		t.Fatalf("decode replay: %v", err)
+	}
+
+	if !decoded.Dup {
+		t.Fatalf("replay %q without DUP, want retransmission", decoded.Payload)
+	}
+
+	return decoded
+}
+
+// replayInflightState reports whether the oversize entry survived
+// and how many small entries remain deferred.
+func replayInflightState(conn *netConn) (bool, int) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	_, bigPresent := conn.inflight[1]
+	deferredCount := 0
+
+	for _, id := range []uint16{2, 3} {
+		if conn.inflight[id].deferredReplay {
+			deferredCount++
+		}
+	}
+
+	return bigPresent, deferredCount
+}
+
+// assertNoDeferredSmall fails if either small entry stays deferred.
+func assertNoDeferredSmall(t *testing.T, conn *netConn) {
+	t.Helper()
+
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	for _, id := range []uint16{2, 3} {
+		if conn.inflight[id].deferredReplay {
+			t.Fatalf("inflight %d still deferred after flush", id)
+		}
+	}
+}
+
+// replayPipe carries one pipe-backed replay test rig: the client
+// conn under test, packets read from the broker end, and the
+// oversize entry waiter.
+type replayPipe struct {
+	// conn is the hand-built session over the pipe client end.
+	conn *netConn
+	// packets collects framed packets read at the broker end.
+	packets chan []byte
+	// ackBig is the oversize entry waiter channel.
+	ackBig chan error
+	// clientEnd is the pipe end handed to republishPending.
+	clientEnd net.Conn
+}
+
+// newReplayPipe builds the rig: three inflight QoS 1 entries (one
+// oversize under a 48 byte broker maximum, two small), waiter
+// channels for each, and ReceiveMaximum shrunk to one.
+func newReplayPipe(t *testing.T) *replayPipe {
+	t.Helper()
+
+	clientEnd, serverEnd := net.Pipe()
+
+	t.Cleanup(func() {
+		if err := serverEnd.Close(); err != nil {
+			t.Logf("server pipe close: %v", err)
+		}
+
+		if err := clientEnd.Close(); err != nil {
+			t.Logf("client pipe close: %v", err)
+		}
+	})
+
+	pipe := &replayPipe{
+		packets:   make(chan []byte, 4),
+		ackBig:    make(chan error, 1),
+		clientEnd: clientEnd,
+	}
+
+	go func() {
+		for {
+			packet, err := readPacket(serverEnd)
+			if err != nil {
+				return
+			}
+
+			pipe.packets <- packet
+		}
+	}()
+
+	pipe.conn = newHalfWriteNetConn(&halfWriteConn{})
+	pipe.conn.conn = clientEnd
+	pipe.conn.maximumPacketSize = 48
+	pipe.conn.receiveMaximum = 1
+	pipe.conn.waiters[1] = pipe.ackBig
+	pipe.conn.waiters[2] = make(chan error, 1)
+	pipe.conn.waiters[3] = make(chan error, 1)
+	pipe.conn.inflight[1] = pendingPublish{topic: "t/a", qos: 1, payload: make([]byte, 100)}
+	pipe.conn.inflight[2] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("ok-one")}
+	pipe.conn.inflight[3] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("ok-two")}
+
+	return pipe
+}
+
+// expectNoPipePacket fails if a packet arrives within the window.
+func expectNoPipePacket(t *testing.T, packets <-chan []byte) {
+	t.Helper()
+
+	select {
+	case extra := <-packets:
+		t.Fatalf("extra replay packet arrived past budget 1: % x", extra)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// expectOversizeWaiterFailed fails unless the oversize waiter
+// already completed with errPacketTooLarge.
+func expectOversizeWaiterFailed(t *testing.T, ackBig <-chan error) {
+	t.Helper()
+
+	select {
+	case werr := <-ackBig:
+		if !errors.Is(werr, errPacketTooLarge) {
+			t.Fatalf("oversize waiter err = %v, want errPacketTooLarge", werr)
+		}
+	default:
+		t.Fatalf("oversize waiter never failed")
+	}
+}
+
+// TestRepublishPendingOversizeDropAndDefer pins resume replay under
+// a shrunken broker limit set: the oversize entry drops (counted,
+// waiter failed), exactly the ReceiveMaximum=1 budget of small
+// entries replays, the other small entry stays inflight deferred,
+// and an ack-triggered flush later sends it on the live socket.
+func TestRepublishPendingOversizeDropAndDefer(t *testing.T) {
+	t.Parallel()
+
+	pipe := newReplayPipe(t)
+	conn := pipe.conn
+	packets := pipe.packets
+
+	pending := make(map[uint16]pendingPublish, len(conn.inflight))
+	maps.Copy(pending, conn.inflight)
+
+	sent := 0
+
+	err := conn.republishPending(pipe.clientEnd, pending, &sent)
+	if err != nil {
+		t.Fatalf("republishPending: %v", err)
+	}
+
+	if sent != 1 {
+		t.Fatalf("replayed sent = %d, want ReceiveMaximum budget 1", sent)
+	}
+
+	// Exactly one small replay reaches the wire.
+	first := awaitPipePacket(t, packets, "replay packet")
+	expectNoPipePacket(t, packets)
+
+	decoded := decodeReplayPacket(t, first)
+
+	// Oversize entry dropped: gone from inflight, counted, waiter failed.
+	bigPresent, deferredCount := replayInflightState(conn)
+
+	if bigPresent {
+		t.Fatalf("oversize inflight entry retained, want dropped")
+	}
+
+	if dropped := conn.Dropped(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1 oversize replay drop", dropped)
+	}
+
+	expectOversizeWaiterFailed(t, pipe.ackBig)
+
+	if deferredCount != 1 {
+		t.Fatalf("deferred small entries = %d, want exactly 1 of 2 held back", deferredCount)
+	}
+
+	// Simulate the broker PUBACK for the sent replay (ackPublish
+	// deletes the entry, signals, then flushes): the freed sent
+	// slot releases the deferred entry.
+	sentID := uint16(2)
+	if string(decoded.Payload) == "ok-two" {
+		sentID = 3
+	}
+
+	conn.mu.Lock()
+	delete(conn.inflight, sentID)
+	conn.signalInflightLocked()
+	conn.mu.Unlock()
+	conn.flushDeferredReplays()
+
+	flushed := decodeReplayPacket(t, awaitPipePacket(t, packets, "deferred replay"))
+
+	payloads := map[string]bool{
+		string(decoded.Payload): true,
+		string(flushed.Payload): true,
+	}
+
+	if !payloads["ok-one"] || !payloads["ok-two"] {
+		t.Fatalf("replayed payloads = %v, want ok-one and ok-two", payloads)
+	}
+
+	assertNoDeferredSmall(t, conn)
+}
+
+// TestFlushDeferredReplaysOversizeHandsBudgetToGood pins the
+// deferred-flush budget handoff: with budget one and deferred
+// entries [oversize, good], one flush pass drops the oversize
+// entry without consuming the slot and still sends the good entry
+// on the same pass. Flush order follows map iteration, so the
+// oversize-first ordering (the pre-fix stall) only shows up
+// across runs; run with -count=10 to exercise both orderings. In
+// the good-first ordering the oversize entry is pruned after the
+// send budget is spent, because undeliverable drops consume no
+// budget.
+func TestFlushDeferredReplaysOversizeHandsBudgetToGood(t *testing.T) {
+	t.Parallel()
+
+	pipe := newReplayPipe(t)
+	conn := pipe.conn
+
+	// Trim the rig to one oversize (id 1) and one good (id 2)
+	// entry, both deferred under the rig ReceiveMaximum of one.
+	conn.mu.Lock()
+	delete(conn.inflight, 3)
+	delete(conn.waiters, 3)
+	conn.inflight[1] = pendingPublish{topic: "t/a", qos: 1, payload: make([]byte, 100), deferredReplay: true}
+	conn.inflight[2] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("ok-one"), deferredReplay: true}
+	conn.mu.Unlock()
+
+	conn.flushDeferredReplays()
+
+	sent := decodeReplayPacket(t, awaitPipePacket(t, pipe.packets, "flushed good replay"))
+
+	if string(sent.Payload) != "ok-one" {
+		t.Fatalf("flushed payload = %q, want ok-one", sent.Payload)
+	}
+
+	expectNoPipePacket(t, pipe.packets)
+
+	conn.mu.Lock()
+	_, bigPresent := conn.inflight[1]
+	good, goodPresent := conn.inflight[2]
+	conn.mu.Unlock()
+
+	if bigPresent {
+		t.Fatalf("oversize entry retained after flush, want dropped in same pass")
+	}
+
+	if !goodPresent || good.deferredReplay {
+		t.Fatalf("good entry present=%v deferred=%v, want sent (not deferred) after flush", goodPresent, good.deferredReplay)
+	}
+
+	if dropped := conn.Dropped(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1 oversize drop", dropped)
+	}
+
+	expectOversizeWaiterFailed(t, pipe.ackBig)
+}
+
+// TestWaitInflightSlotBoundedByAckTimeout pins the slot-wait bound:
+// with ReceiveMaximum=1 occupied and a deadline-less caller, the
+// second publish fails with the ack-timeout deadline instead of
+// parking forever, and nothing registers inflight for it.
+func TestWaitInflightSlotBoundedByAckTimeout(t *testing.T) {
+	t.Parallel()
+
+	conn := newHalfWriteNetConn(&halfWriteConn{})
+	conn.ackTimeout = 200 * time.Millisecond
+	conn.receiveMaximum = 1
+	conn.inflight[7] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("held")}
+
+	start := time.Now()
+
+	err := conn.Publish(context.Background(), "t/a", 1, false, []byte("second"), Properties{})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("slot-blocked publish err = %v, want deadline exceeded", err)
+	}
+
+	if elapsed < 100*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("slot wait elapsed = %v, want around the 200ms ack timeout", elapsed)
+	}
+
+	conn.mu.Lock()
+	inflightCount := len(conn.inflight)
+	conn.mu.Unlock()
+
+	if inflightCount != 1 {
+		t.Fatalf("inflight = %d, want 1 (second publish must not register)", inflightCount)
+	}
+}
+
+// TestApplyConnAckPropsWakesSlotWaiters pins the ReceiveMaximum
+// wake: a slot waiter blocked at cap 1 returns promptly when a
+// redial CONNACK applies a larger cap, instead of sleeping until
+// the next ack removal.
+func TestApplyConnAckPropsWakesSlotWaiters(t *testing.T) {
+	t.Parallel()
+
+	conn := newHalfWriteNetConn(&halfWriteConn{})
+	conn.receiveMaximum = 1
+	conn.inflight[7] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("held")}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- conn.waitInflightSlot(ctx)
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("slot wait returned early with %v, want blocked at cap 1", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	conn.applyConnAckProps(connackProps{receiveMaximum: 2})
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("slot wait after cap raise: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("slot waiter never woke after ReceiveMaximum raised")
+	}
+}
+
+// TestCloseAfterFatalSkipsGoodbye pins the Close goodbye gate: with
+// a fatal broker DISCONNECT latched, Close releases the socket
+// without writing DISCONNECT, while a non-fatal Close still sends
+// the goodbye packet.
+func TestCloseAfterFatalSkipsGoodbye(t *testing.T) {
+	t.Parallel()
+
+	fakeFatal := &halfWriteConn{}
+	connFatal := newHalfWriteNetConn(fakeFatal)
+	connFatal.fatalErr = fmt.Errorf("mqtt: broker disconnect reason 0x87: %w", errBrokerDisconnect)
+
+	if err := connFatal.Close(); err != nil {
+		t.Fatalf("close after fatal: %v", err)
+	}
+
+	_, accepted, closed := fakeFatal.snapshot()
+	if len(accepted) != 0 {
+		t.Fatalf("close after fatal wrote % x, want no goodbye DISCONNECT", accepted)
+	}
+
+	if !closed {
+		t.Fatalf("close after fatal left socket open")
+	}
+
+	fakeOK := &halfWriteConn{}
+	connOK := newHalfWriteNetConn(fakeOK)
+
+	if err := connOK.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	_, accepted, closed = fakeOK.snapshot()
+	if string(accepted) != string(EncodeDisconnect(Version5)) {
+		t.Fatalf("normal close wrote % x, want DISCONNECT % x", accepted, EncodeDisconnect(Version5))
+	}
+
+	if !closed {
+		t.Fatalf("normal close left socket open")
 	}
 }

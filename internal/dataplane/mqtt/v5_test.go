@@ -136,16 +136,19 @@ func TestPropertiesRoundTrip(t *testing.T) {
 	}
 }
 
-// TestPropertiesRejectsUnknownID checks foreign properties fail loudly.
+// TestPropertiesRejectsUnknownID checks unknown properties fail loudly.
+//
+// Identifier 0x7F is not defined by MQTT v5 section 2.2.2, so its
+// value length is unknowable and the section cannot be skipped.
 func TestPropertiesRejectsUnknownID(t *testing.T) {
 	t.Parallel()
 
-	encoded, err := encodeVarint(3)
+	encoded, err := encodeVarint(2)
 	if err != nil {
 		t.Fatalf("encode length: %v", err)
 	}
 
-	encoded = append(encoded, 0x01, 0x00)
+	encoded = append(encoded, 0x7F, 0x00)
 
 	_, _, err = decodeProperties(encoded)
 	if err == nil {
@@ -247,8 +250,8 @@ func checkPublishAllowedSet(t *testing.T) {
 		t.Fatalf("publish must reject reason string")
 	}
 
-	if isPublishProp(propPayloadFormatIndicator) {
-		t.Fatalf("publish must reject format indicator")
+	if !isPublishProp(propPayloadFormatIndicator) {
+		t.Fatalf("publish must allow format indicator")
 	}
 }
 
@@ -325,6 +328,40 @@ func checkAuthAllowedSet(t *testing.T) {
 	}
 }
 
+// checkConnAckAndSubAckAllowedSet checks the CONNACK and SUBACK
+// allow lists.
+func checkConnAckAndSubAckAllowedSet(t *testing.T) {
+	t.Helper()
+
+	if !isConnAckProp(propAssignedClientID) {
+		t.Fatalf("connack must allow assigned client id")
+	}
+
+	if !isAllowedProp(packetConnAck, propMaximumQoS) {
+		t.Fatalf("connack must allow maximum qos via dispatch")
+	}
+
+	if isConnAckProp(propSubscriptionID) {
+		t.Fatalf("connack must reject subscription id")
+	}
+
+	if !isConnAckProp(propSessionExpiry) {
+		t.Fatalf("connack must allow session expiry (connect plus connack, MQTT-5 section 3.2.2.3.2)")
+	}
+
+	if !isAllowedProp(packetConnAck, propSessionExpiry) {
+		t.Fatalf("connack must allow session expiry via dispatch")
+	}
+
+	if !isSubAckProp(propReasonString) {
+		t.Fatalf("suback must allow reason string")
+	}
+
+	if isSubAckProp(propContentType) {
+		t.Fatalf("suback must reject content type")
+	}
+}
+
 // TestAllowedSets checks per packet property allow lists.
 func TestAllowedSets(t *testing.T) {
 	t.Parallel()
@@ -335,6 +372,7 @@ func TestAllowedSets(t *testing.T) {
 	checkUnsubscribeAllowedSet(t)
 	checkUnsubAckAllowedSet(t)
 	checkAuthAllowedSet(t)
+	checkConnAckAndSubAckAllowedSet(t)
 }
 
 // TestCheckPropsAllowed checks raw props validation per packet.
@@ -379,29 +417,44 @@ func TestCheckPropsAllowed(t *testing.T) {
 	}
 }
 
-// TestPublishStillRejectsTableIDs checks the table did not widen PUBLISH.
-func TestPublishStillRejectsTableIDs(t *testing.T) {
+// TestPublishToleratesForeignProps checks PUBLISH-valid foreign
+// properties decode and skip, while properties that may not appear
+// on PUBLISH still fail.
+func TestPublishToleratesForeignProps(t *testing.T) {
 	t.Parallel()
 
-	ids := []byte{
-		propPayloadFormatIndicator,
-		propMessageExpiry,
-		propSubscriptionID,
-		propSessionExpiry,
-		propReasonString,
+	tolerated := [][]byte{
+		{propPayloadFormatIndicator, 0x01},
+		{propMessageExpiry, 0x00, 0x00, 0x00, 0x3C},
+		{propSubscriptionID, 0x07},
 	}
 
-	for _, id := range ids {
-		prefix, err := encodeVarint(2)
+	for _, body := range tolerated {
+		prefix, err := encodeVarint(uint32(len(body))) //nolint:gosec // G115: test bodies are a few bytes, far below the varint ceiling
 		if err != nil {
 			t.Fatalf("encode length: %v", err)
 		}
 
-		prefix = append(prefix, id, 0x00)
+		_, _, err = decodeProperties(append(prefix, body...))
+		if err != nil {
+			t.Fatalf("publish body %v: %v", body, err)
+		}
+	}
 
-		_, _, err = decodeProperties(prefix)
+	rejected := [][]byte{
+		{propSessionExpiry, 0x00, 0x00, 0x00, 0x00},
+		{propReasonString, 0x00, 0x01, 0x41},
+	}
+
+	for _, body := range rejected {
+		prefix, err := encodeVarint(uint32(len(body))) //nolint:gosec // G115: test bodies are a few bytes, far below the varint ceiling
+		if err != nil {
+			t.Fatalf("encode length: %v", err)
+		}
+
+		_, _, err = decodeProperties(append(prefix, body...))
 		if err == nil {
-			t.Fatalf("publish id %#02x succeeded, want error", id)
+			t.Fatalf("publish body %v succeeded, want error", body)
 		}
 	}
 }
