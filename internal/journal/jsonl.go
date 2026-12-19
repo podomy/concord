@@ -4,6 +4,7 @@
 package journal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -57,6 +58,49 @@ func (j *JSONL) Append(ctx context.Context, event Event) error {
 		return fmt.Errorf("sync journal: %w", err)
 	}
 
+	return nil
+}
+
+// AppendBatch marshals and appends every event as one joined write
+// with a single fsync. A crash mid-write can still tear only the
+// final line (prefix lines are complete), which readers drop.
+func (j *JSONL) AppendBatch(ctx context.Context, events []Event) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("append cancelled: %w", ctx.Err())
+	default:
+	}
+	if len(events) == 0 {
+		return nil
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	var buf bytes.Buffer
+	for _, event := range events {
+		data, err := json.Marshal(event)
+		if err != nil {
+			return fmt.Errorf("marshal journal event: %w", err)
+		}
+		if len(data) > maxEventBytes {
+			return fmt.Errorf("journal event exceeds %d bytes: %d", maxEventBytes, len(data))
+		}
+		if _, err := buf.Write(data); err != nil {
+			return fmt.Errorf("marshal journal events: %w", err)
+		}
+		if err := buf.WriteByte('\n'); err != nil {
+			return fmt.Errorf("marshal journal events: %w", err)
+		}
+	}
+
+	_, err := j.file.Write(buf.Bytes())
+	if err != nil {
+		return fmt.Errorf("write journal events: %w", err)
+	}
+	if err := j.file.Sync(); err != nil {
+		return fmt.Errorf("sync journal: %w", err)
+	}
 	return nil
 }
 

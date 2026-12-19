@@ -123,6 +123,43 @@ func (v *PinnedKeys) Apply(ctx context.Context, event journal.Event) error {
 	return nil
 }
 
+// ApplyBatch records every pin in events in one write transaction.
+func (v *PinnedKeys) ApplyBatch(ctx context.Context, events []journal.Event) error {
+	if err := checkContext(ctx, "context cancelled"); err != nil {
+		return err
+	}
+	var pins []KeyPin
+	for _, event := range events {
+		if event.Type != EventTypePeerKeyPinned {
+			continue
+		}
+		var pin KeyPin
+		if err := json.Unmarshal(event.Payload, &pin); err != nil {
+			return fmt.Errorf("json unmarshal: %w", err)
+		}
+		pins = append(pins, pin)
+	}
+	if len(pins) == 0 {
+		return nil
+	}
+	err := v.kvStore.DB().Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucketNamePinnedKeys))
+		if err != nil {
+			return fmt.Errorf("kv bucket creation: %w", err)
+		}
+		for _, pin := range pins {
+			if err := v.putPin(b, pin); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("kv update: %w", err)
+	}
+	return nil
+}
+
 // resetBucket deletes the existing pinnedkeys bucket if present and creates a
 // fresh one.
 func (v *PinnedKeys) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {

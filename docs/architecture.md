@@ -112,11 +112,12 @@ blobs into 256KB chunks with per-chunk sha plus root; peersync moves
 only missing chunks peer to peer with no new control plane. File
 artifacts use concord-files on the wire and index sync state under
 concord-blobs; serving answers by digest no matter the repo. Clients
-use 127.0.0.1 loopback; the registry binds 0.0.0.0:8444
-unauthenticated, so peers fetch over plain HTTP to the member's
-underlay address on the same port. Reachability is the only gate:
-digest checks protect integrity, not confidentiality or
-authorization. Store shape, wire verbs, caps, and sync details live
+use 127.0.0.1 loopback; the registry binds 0.0.0.0:8444 and
+requires a gossip-key-derived token from non-loopback callers
+(loopback stays exempt for local clients), so peers fetch over
+plain HTTP to the member's underlay address on the same port.
+Digest checks protect integrity; the token travels in plaintext,
+so on-path observers can still sniff and replay it. Store shape, wire verbs, caps, and sync details live
 in docs/blob.md.
 
 ---

@@ -12,9 +12,10 @@ sha256 over the joined chunk hex digests. A manifest binds version,
 chunkSize, totalSize, ordered chunk list, and root. Readers stream one
 verified chunk at a time, so memory stays flat.
 
-Limits: raw in-memory reads cap at 32MB, manifests cap at 1MB, chunked blobs
-scale to 32GB on the wire. The registry keeps a 10MB manifest cap for OCI
-compat; sync enforces 1MB for chunked manifests.
+Limits: raw in-memory reads cap at 32MB, manifests cap at 16MB
+everywhere (wire, store readback, registry), chunked blobs scale
+to 32GB on the wire. At ~74 bytes of JSON per chunk, a 16MB
+manifest covers the full 32GB range.
 
 Two repos, one namespace
 
@@ -35,7 +36,8 @@ Sync tick
 
 Anti-entropy runs every 5s, mirroring the journal pull cadence
 (internal/peersync blobPullInterval). Each tick tries wanted digests first,
-then peer-published tags, against alive peers in rotated order. Worker starts
+then peer-published tags (discovery skipped on ticks where every
+wanted root is already complete), against alive peers in rotated order. Worker starts
 stagger by 100ms slots plus 0-200ms jitter, with at most 4 concurrent fetches
 and 8 roots per tick, so one far-behind peer cannot starve the loop.
 
@@ -74,16 +76,16 @@ Closed durables and bind
 There are exactly four durable things: journal, kv store (bbolt views plus
 sync cursors), blob store (chunks, content-addressed), track file. Clients
 use 127.0.0.1 loopback on registry port 8444; the registry binds 0.0.0.0
-unauthenticated on the same port, so peers fetch over plain HTTP to the
-member's underlay address with no second listener. Reachability is the
-only gate: digest checks protect integrity, not confidentiality or
-authorization.
+token-gated on the same port (non-loopback callers present a
+gossip-key-derived token; loopback stays exempt), so peers fetch
+over plain HTTP to the member's underlay address with no second
+listener. Digest checks protect integrity; the token is plaintext
+on the wire, so on-path observers can sniff and replay it.
 
 Caps
 
   chunk size: 256KB (blob.ChunkSize)
-  manifest JSON sync and store readback: 1MB
-  registry manifest compat: 10MB
+  manifest JSON sync, store readback, and registry: 16MB
   raw in-memory (GetRaw, MaxRawGet): 32MB
   streaming wire fetch and blob cap: 32GB
   concurrent root fetches per tick: 4

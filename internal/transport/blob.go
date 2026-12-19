@@ -49,10 +49,10 @@ const BlobRepo = "concord-blobs"
 // compat shape, not this type.
 type BlobManifest = blob.Manifest
 
-// MaxManifestJSON bounds one chunked sync manifest JSON reply. The or
-// registry keeps a 10MB wire cap for OCI image manifest compat while
-// sync enforces 1MB here for chunked manifests, and peersync keeps a
-// matching 1MB store readback cap. The wire stays monolithic OCI for
+// MaxManifestJSON bounds one chunked sync manifest JSON reply. The
+// cap is uniform 16MB across wire, store readback, and registry,
+// covering the full 32GB chunked range at ~74 bytes of JSON per
+// chunk. The wire stays monolithic OCI for
 // compat; chunking lives in the store and sync layer. Raw blob fetches
 // use a separate 32GB disk cap and stream, so the cap below bounds
 // disk, never RAM. Raw reads held fully in memory use MaxRawGet
