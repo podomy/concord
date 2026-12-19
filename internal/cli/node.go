@@ -33,7 +33,6 @@ func dispatchNode(ctx context.Context, stdout, stderr io.Writer, args []string) 
 	case name == "rotate-key":
 		return runNodeRotateKey(ctx, stdout, stderr, rest)
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord node\"\n", name) //nolint:errcheck // CLI output
 		printNodeHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord node\"", name)
 	}
@@ -74,7 +73,6 @@ func printNodeSubHelp(path []string, stdout, stderr io.Writer) error {
 		printNodeRotateKeyHelp(stdout)
 		return nil
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord node\"\n", path[0]) //nolint:errcheck // CLI output
 		printNodeHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord node\"", path[0])
 	}
@@ -136,7 +134,8 @@ func handleNodeList(ctx context.Context, stdout io.Writer) error {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d%%\t%.4f\t%.4f\t%s\n", n.ID, n.Address, n.State, dashIfEmpty(n.WireGuardPublicKey), pressure, n.Lat, n.Lon, anchor) //nolint:errcheck // CLI output
 	}
 
-	if err := tw.Flush(); err != nil {
+	err = tw.Flush()
+	if err != nil {
 		return fmt.Errorf("flush node table: %w", err)
 	}
 
@@ -202,7 +201,6 @@ func dispatchNodePosition(ctx context.Context, stdout, stderr io.Writer, args []
 	case name == "set":
 		return runNodePositionSet(ctx, stdout, stderr, rest)
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord node position\"\n", name) //nolint:errcheck // CLI output
 		printNodePositionHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord node position\"", name)
 	}
@@ -231,7 +229,6 @@ func printNodePositionSubHelp(path []string, stdout, stderr io.Writer) error {
 		printNodePositionSetHelp(stdout)
 		return nil
 	}
-	_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord node position\"\n", path[0]) //nolint:errcheck // CLI output
 	printNodePositionHelp(stderr)
 	return fmt.Errorf("unknown command %q for \"concord node position\"", path[0])
 }
@@ -267,7 +264,7 @@ func printNodePositionSetHelp(w io.Writer) {
 func runNodePositionSet(ctx context.Context, stdout, stderr io.Writer, args []string) error {
 	var lat, lon float64
 	fs, _ := newNodePositionSetFlagSet(&lat, &lon)
-	flagArgs, _, wantHelp := splitArgs(args, nodePositionSetTakesValue)
+	flagArgs, positional, wantHelp := splitArgs(args, nodePositionSetTakesValue)
 	if wantHelp {
 		printNodePositionSetHelp(stdout)
 		return nil
@@ -276,6 +273,9 @@ func runNodePositionSet(ctx context.Context, stdout, stderr io.Writer, args []st
 	err := fs.Parse(flagArgs)
 	if err != nil {
 		return fmt.Errorf("parse node position set flags: %w", err)
+	}
+	if len(positional) > 0 {
+		return fmt.Errorf("accepts 0 arg(s), received %d", len(positional))
 	}
 	visited := visitedFlags(fs)
 	if !visited["lat"] {
@@ -299,7 +299,8 @@ func handleNodePositionSet(ctx context.Context, stdout io.Writer, lat, lon float
 	}
 	defer closeFn()
 
-	if err := client.SetPosition(ctx, lat, lon); err != nil {
+	err = client.SetPosition(ctx, lat, lon)
+	if err != nil {
 		return fmt.Errorf("set node position: %w", err)
 	}
 

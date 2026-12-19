@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,7 +56,6 @@ func runWorkloadLeaf(ctx context.Context, stdout, stderr io.Writer, name string,
 	case "stop":
 		return runWorkloadStop(ctx, stdout, stderr, rest)
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord workload\"\n", name) //nolint:errcheck // CLI output
 		printWorkloadHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord workload\"", name)
 	}
@@ -109,7 +109,6 @@ func printWorkloadSubHelp(path []string, stdout, stderr io.Writer) error {
 		printWorkloadStopHelp(stdout)
 		return nil
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord workload\"\n", path[0]) //nolint:errcheck // CLI output
 		printWorkloadHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord workload\"", path[0])
 	}
@@ -303,6 +302,7 @@ func parseQoSFlag(flag string) (sdk.QoS, error) {
 	}
 }
 
+// buildWorkloadSpec validates run flags and builds the SDK workload spec.
 func buildWorkloadSpec(rf *runFlags, image string, command []string) (sdk.Workload, error) {
 	hostPort, containerPort, err := parsePortMapping(rf.port)
 	if err != nil {
@@ -364,7 +364,8 @@ func parseFileFlag(flag string) (staged, local string, mode uint32, err error) {
 	if !filepath.IsAbs(staged) || staged != filepath.Clean(staged) {
 		return "", "", 0, fmt.Errorf("invalid --file %q; staged path must be absolute and clean", flag)
 	}
-	if base, modeStr, ok := strings.Cut(local, ":"); ok {
+	base, modeStr, hasMode := strings.Cut(local, ":")
+	if hasMode {
 		parsed, perr := strconv.ParseUint(modeStr, 8, 32)
 		if perr != nil || parsed > 0o777 {
 			return "", "", 0, fmt.Errorf("invalid --file mode %q; want octal up to 0777", modeStr)
@@ -376,15 +377,56 @@ func parseFileFlag(flag string) (staged, local string, mode uint32, err error) {
 }
 
 // pushFileFlag parses one --file flag, pushes the local bytes as an
-// artifact, and returns the spec pointer.
+// artifact, and returns the spec pointer. Only a regular file is
+// pushed: the path is statted before opening (so a FIFO with no writer
+// never blocks the open), the opened handle is statted again, and the
+// read is capped at the registry blob cap plus one byte. Devices such
+// as /dev/zero, FIFOs, sockets, and directories are rejected as not
+// regular files instead of being read forever or into memory. An
+// oversize regular file is rejected by stat before any byte is read,
+// so it cannot be pulled fully into memory either.
 func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (sdk.FileRef, error) {
 	staged, local, mode, err := parseFileFlag(flag)
 	if err != nil {
 		return sdk.FileRef{}, err
 	}
-	content, err := os.ReadFile(filepath.Clean(local))
+	cleanLocal := filepath.Clean(local)
+	info, err := os.Stat(cleanLocal)
 	if err != nil {
 		return sdk.FileRef{}, fmt.Errorf("read file %q: %w", local, err)
+	}
+	if !info.Mode().IsRegular() {
+		return sdk.FileRef{}, fmt.Errorf("file %q is not a regular file", local)
+	}
+	if info.Size() > registry.MaxBlobBytes {
+		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, info.Size(), registry.MaxBlobBytes)
+	}
+	// O_NONBLOCK keeps a FIFO swapped in after the stat from blocking
+	// the open; the handle stat below still rejects anything that is
+	// not a regular file. It is a no-op for regular files.
+	f, err := os.OpenFile(cleanLocal, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return sdk.FileRef{}, fmt.Errorf("read file %q: %w", local, err)
+	}
+	defer func() {
+		_ = f.Close() //nolint:errcheck // read already decided the push outcome
+	}()
+	info, err = f.Stat()
+	if err != nil {
+		return sdk.FileRef{}, fmt.Errorf("read file %q: %w", local, err)
+	}
+	if !info.Mode().IsRegular() {
+		return sdk.FileRef{}, fmt.Errorf("file %q is not a regular file", local)
+	}
+	if info.Size() > registry.MaxBlobBytes {
+		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, info.Size(), registry.MaxBlobBytes)
+	}
+	content, err := io.ReadAll(io.LimitReader(f, registry.MaxBlobBytes+1))
+	if err != nil {
+		return sdk.FileRef{}, fmt.Errorf("read file %q: %w", local, err)
+	}
+	if int64(len(content)) > registry.MaxBlobBytes {
+		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, len(content), registry.MaxBlobBytes)
 	}
 	digest, err := artifacts.Push(ctx, content)
 	if err != nil {
@@ -393,6 +435,8 @@ func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (
 	return sdk.FileRef{Path: staged, Digest: digest, Mode: mode}, nil
 }
 
+// handleWorkloadRun builds the spec, resolves dependencies, pushes any
+// --file artifacts, submits the workload over IPC, and prints its ID.
 func handleWorkloadRun(ctx context.Context, stdout io.Writer, rf *runFlags, image string, command []string) error {
 	workload, err := buildWorkloadSpec(rf, image, command)
 	if err != nil {
@@ -468,6 +512,7 @@ func runWorkloadList(ctx context.Context, stdout, _ io.Writer, args []string) er
 	return handleWorkloadList(ctx, stdout)
 }
 
+// handleWorkloadList prints every active workload as a table.
 func handleWorkloadList(ctx context.Context, stdout io.Writer) error {
 	client, closeFn, err := dialIPCClient()
 	if err != nil {
@@ -498,7 +543,8 @@ func handleWorkloadList(ctx context.Context, stdout io.Writer) error {
 		)
 	}
 
-	if err := tw.Flush(); err != nil {
+	err = tw.Flush()
+	if err != nil {
 		return fmt.Errorf("flush output table: %w", err)
 	}
 
@@ -533,6 +579,7 @@ func runWorkloadInspect(ctx context.Context, stdout, _ io.Writer, args []string)
 	return handleWorkloadInspect(ctx, stdout, positional[0])
 }
 
+// handleWorkloadInspect resolves the ID argument and prints the workload spec as indented JSON.
 func handleWorkloadInspect(ctx context.Context, stdout io.Writer, idArg string) error {
 	client, closeFn, err := dialIPCClient()
 	if err != nil {
@@ -704,7 +751,8 @@ func handleWorkloadUpdate(ctx context.Context, stdout io.Writer, idArg, image st
 		return err
 	}
 
-	if err := client.UpdateImage(ctx, targetID, image); err != nil {
+	err = client.UpdateImage(ctx, targetID, image)
+	if err != nil {
 		return fmt.Errorf("update workload image %s: %w", targetID, err)
 	}
 
@@ -814,6 +862,7 @@ func newestStamp(lines []sdk.LogLine, since time.Time, seen, printed int) (time.
 	return newSince, count
 }
 
+// handleWorkloadStats prints live utilization for one workload.
 func handleWorkloadStats(ctx context.Context, stdout io.Writer, idArg string) error {
 	client, closeFn, err := dialIPCClient()
 	if err != nil {
@@ -869,6 +918,7 @@ func runWorkloadStop(ctx context.Context, stdout, _ io.Writer, args []string) er
 	return handleWorkloadStop(ctx, stdout, positional[0])
 }
 
+// handleWorkloadStop stops and removes one workload.
 func handleWorkloadStop(ctx context.Context, stdout io.Writer, idArg string) error {
 	client, closeFn, err := dialIPCClient()
 	if err != nil {
@@ -881,7 +931,8 @@ func handleWorkloadStop(ctx context.Context, stdout io.Writer, idArg string) err
 		return err
 	}
 
-	if err := client.Stop(ctx, targetID); err != nil {
+	err = client.Stop(ctx, targetID)
+	if err != nil {
 		return fmt.Errorf("stop workload %s: %w", targetID, err)
 	}
 
