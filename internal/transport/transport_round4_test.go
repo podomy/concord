@@ -391,6 +391,92 @@ func TestFullScanGateThrottlesRepeats(t *testing.T) {
 	}
 }
 
+// A denied full scan must not open the journal reader at all: the
+// gate is consulted before the open on the non-indexed path, so a peer
+// stuck on a bogus cursor costs an empty echo and no file access.
+func TestLoadSyncPageDeniedScanDoesNotOpenReader(t *testing.T) {
+	dir := t.TempDir()
+	e1 := testEvent("a")
+	writeEnvJournal(t, dir, e1)
+
+	opens := 0
+	prevOpen := openJournalReader
+	openJournalReader = func() (*journalreader.JSONLReader, error) {
+		opens++
+		return journalreader.OpenJSONLReader()
+	}
+	t.Cleanup(func() { openJournalReader = prevOpen })
+
+	prevGate := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prevGate })
+
+	unknown := uuid.New().String()
+	got1, _, err := loadSyncPage(context.Background(), nil, unknown, 10)
+	if err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+	if len(got1) != 1 || opens != 1 {
+		t.Fatalf("first load = %d events with %d opens, want the from-start page through one open", len(got1), opens)
+	}
+
+	got2, next2, err := loadSyncPage(context.Background(), nil, unknown, 10)
+	if err != nil {
+		t.Fatalf("second load: %v", err)
+	}
+	if len(got2) != 0 || next2 != unknown {
+		t.Fatalf("denied load = len %d next %q, want empty echo", len(got2), next2)
+	}
+	if opens != 1 {
+		t.Fatalf("denied scan opened the journal: opens = %d, want still 1 (gate before open)", opens)
+	}
+}
+
+// Denial logging is rate-limited globally (Concord's gate is global,
+// unlike the per-cursor variant in the vendored tree): repeats
+// inside the warn interval neither log nor restamp, a different
+// cursor inside the window is suppressed by the same global stamp,
+// a later denial past the interval logs again, and a nil logger
+// stamps nothing. The logs package exports no capture constructor,
+// so the stamp is the observable: the Warn fires exactly when the
+// stamp advances. Not parallel: it reads gate fields directly.
+func TestScanGateWarnThrottledGlobalRateLimits(t *testing.T) {
+	now := time.Now()
+	g := newScanGate(time.Hour, func() time.Time { return now })
+	logger := logs.NewNop()
+
+	g.warnThrottled(logger, "cursor-1")
+	if !g.hasDenyLogged {
+		t.Fatal("first denial did not stamp the warn budget")
+	}
+	first := g.lastDenyLog
+	if !first.Equal(now) {
+		t.Fatalf("first stamp = %v, want %v", first, now)
+	}
+
+	now = now.Add(30 * time.Second)
+	g.warnThrottled(logger, "cursor-1")
+	if !g.lastDenyLog.Equal(first) {
+		t.Fatal("repeat denial inside the warn interval restamped, want suppressed")
+	}
+	g.warnThrottled(logger, "cursor-2")
+	if !g.lastDenyLog.Equal(first) {
+		t.Fatal("different cursor inside the warn interval restamped, want global suppression")
+	}
+
+	now = now.Add(61 * time.Second)
+	g.warnThrottled(logger, "cursor-2")
+	if !g.lastDenyLog.Equal(now) {
+		t.Fatal("denial past the warn interval did not restamp, want logged again")
+	}
+
+	fresh := newScanGate(time.Hour, func() time.Time { return now })
+	fresh.warnThrottled(nil, "cursor-3")
+	if fresh.hasDenyLogged {
+		t.Fatal("nil-logger denial stamped the warn budget, want no stamp")
+	}
+}
+
 // Pages stop past the byte budget with NextCursor on the last shipped
 // event; the over-budget event is rewound, not skipped.
 func TestReadPageForwardByteBudget(t *testing.T) {

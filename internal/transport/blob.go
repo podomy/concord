@@ -60,13 +60,13 @@ type BlobManifest = blob.Manifest
 const MaxManifestJSON = 16 << 20
 
 // Per-request fetch deadlines. Small requests (manifests, tags,
-// chunks) fail fast against trickling peers; whole-blob fetches get
-// a generous absolute bound. Callers pass tick contexts that can
-// stall far longer than either.
-const (
-	blobSmallFetchTimeout = 30 * time.Second
-	blobLargeFetchTimeout = 10 * time.Minute
-)
+// chunks) fail fast against trickling peers under a 30s timeout.
+// Whole-blob fetches carry no internal overall deadline: the
+// caller's context bounds the stream (see blobFetchContext), and
+// the transport's response-header timeout bounds a peer that never
+// answers. Callers pass tick contexts that can stall far longer
+// than the small bound.
+const blobSmallFetchTimeout = 30 * time.Second
 
 // MaxRawGet bounds one raw blob held fully in memory (32MB, matching
 // blob.Store GetRaw and maxRawBytes). Larger payloads must use
@@ -141,20 +141,41 @@ func PeerRegistryBase(addr netip.Addr, port int) string {
 // BlobClient fetches manifests and blobs from a peer registry over plain
 // HTTP. The mesh is trusted like the prior sync, and every byte is hash
 // verified against its digest, so a tampering peer fails the fetch
-// instead of poisoning the store. No request timeout: the caller's
-// context bounds the wait, so every call must pass a bounded context
-// (a tick or request scope, never a daemon lifetime). Breach of that
-// contract strands a fetch on a stalled peer up to maxBlobFetchBytes.
-// No fixed timeout is added on purpose: one value cannot fit a 1 KiB
-// manifest and a 32 GiB fetch at once.
+// instead of poisoning the store. The transport bounds connection
+// stalls (dial, TLS handshake, response headers), and the caller's
+// context bounds the whole call, so every call must pass a bounded
+// context (a tick or request scope, never a daemon lifetime). Breach
+// of that contract strands a fetch on a stalled peer up to
+// maxBlobFetchBytes; after response headers arrive, a mid-body stall
+// is bounded only by the caller context and the byte caps. There is
+// deliberately no http.Client.Timeout: one overall value cannot fit
+// a 1 KiB manifest and a 32 GiB fetch at once, and an overall cap
+// would abort a healthy large-blob stream mid-body. The transport
+// timeouts instead fail a peer that never answers while leaving a
+// streaming body to the caller context and the byte caps.
 type BlobClient struct {
 	http      *http.Client
 	authToken string
 }
 
-// NewBlobClient creates a blob client with a default HTTP client.
+// NewBlobClient creates a blob client whose transport bounds dial
+// (5s), TLS handshake (5s), and response headers (10s), so a stalled
+// peer fails in seconds instead of the default half minute. The
+// remaining fields mirror http.DefaultTransport. No overall client
+// timeout is set (see BlobClient). CheckRedirect keeps Concord's
+// auth-strip on cross-host redirects.
 func NewBlobClient() *BlobClient {
-	return &BlobClient{http: &http.Client{CheckRedirect: stripAuthOnRedirect}}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	return &BlobClient{http: &http.Client{Transport: tr, CheckRedirect: stripAuthOnRedirect}}
 }
 
 // stripAuthOnRedirect drops the registry credential when a redirect
@@ -207,11 +228,16 @@ func (c *BlobClient) FetchManifestTag(ctx context.Context, base, repo, tag strin
 	return raw, "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
-// blobFetchContext bounds one blob fetch: small requests fail fast,
-// whole-blob fetches get the generous bound.
+// blobFetchContext bounds one blob fetch: small requests fail fast
+// under blobSmallFetchTimeout, whole-blob fetches (maxBytes over
+// 64MiB) carry no internal deadline and run under the caller's
+// context alone. The transport's ResponseHeaderTimeout still bounds
+// a peer that never sends headers; a stall after headers is bounded
+// only by the caller context (and the byte cap), by design, so an
+// overall timeout never aborts a healthy large stream mid-body.
 func blobFetchContext(ctx context.Context, maxBytes int64) (context.Context, context.CancelFunc) {
 	if maxBytes > 64<<20 {
-		return context.WithTimeout(ctx, blobLargeFetchTimeout)
+		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, blobSmallFetchTimeout)
 }

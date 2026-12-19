@@ -35,10 +35,14 @@ const SyncPath = "/v1/sync"
 // not per page; the 60s age cap bounds how long a stale trust decision
 // survives rotation.
 //
-// Client is safe for concurrent Sync. All pool state lives behind sessMu;
-// timeout and the adaptive page budget (curLimit) are guarded by mu;
-// timeout is otherwise set once at construction (tests may assign it
-// before first use).
+// Client is safe for concurrent Sync. Pool state (sessions and
+// in-flight dials) lives behind sessMu, which is held only for brief
+// map operations: the handshake itself runs lock-free, and concurrent
+// acquirers for the same peer wait on one shared in-flight call
+// instead of dialing again or blocking every other peer. Timeout and
+// the adaptive page budget (curLimit) are guarded by mu; timeout is
+// otherwise set once at construction (tests may assign it before
+// first use).
 type Client struct {
 	static  StaticKey
 	parcel  []byte
@@ -51,6 +55,21 @@ type Client struct {
 
 	sessMu   sync.Mutex
 	sessions map[string]*pooledSession
+	inflight map[string]*sessionCall
+	// dialFn replaces the real network dial when set (tests only).
+	// Nil means the production dialHandshake path in dial.
+	dialFn func(ctx context.Context, peer netip.AddrPort, expect Peer) (*noiseConn, []byte, error)
+}
+
+// sessionCall is one in-flight dial for a peer. The leader fills sess
+// or err and closes done under sessMu; waiters read the result after
+// done closes, so the close orders the writes. A waiter whose own
+// context ends first returns its context error and never touches the
+// call again.
+type sessionCall struct {
+	done chan struct{}
+	sess *pooledSession
+	err  error
 }
 
 // pooledSession is one verified Noise session to a peer, reused across
@@ -96,6 +115,7 @@ func NewClient(static StaticKey, parcel []byte, verify Verifier) *Client {
 		timeout:  10 * time.Second,
 		curLimit: defaultSyncLimit,
 		sessions: make(map[string]*pooledSession),
+		inflight: make(map[string]*sessionCall),
 	}
 }
 
@@ -240,28 +260,135 @@ func (c *Client) newSyncRequest(ctx context.Context, peer netip.AddrPort, req Sy
 // session is broken, or the cached session aged out. Idle expired
 // sessions are swept on the way through.
 //
-// The handshake runs outside sessMu so one peer's stalling dial cannot
-// block Syncs to other peers. The fresh session installs under the lock
-// with a double-check: if a concurrent Sync already installed a valid
-// session, the loser closes its dialed conn and takes the winner. A
-// replaced session with in-flight refs is marked broken and closed by
-// its last releaser, never underfoot; only an idle replacement closes
-// immediately.
+// Acquisition is singleflight per peer: the first caller for a peer
+// becomes the leader and dials with sessMu released, so a slow
+// handshake (bounded by the dial timeout) never blocks cached-session
+// lookups or dials to other peers. Concurrent callers for the same
+// peer wait on the leader's call (or their own context) and share its
+// result: one dial serves them all, and a failed dial reports the same
+// error to every waiter. On success waiters loop back and take a
+// normal pooled reference, re-checking key and age via sessionUsable,
+// so a session that was evicted or aged out the moment it pooled is
+// never resurrected. The leader re-checks the same way after pooling
+// (sessionStillPooled) and loops back instead of returning a session
+// that was replaced or broken meanwhile, releasing its reference
+// first. A replaced session with in-flight refs is marked broken by
+// retireReplacedLocked and closed by its last releaser, never
+// underfoot; only an idle replacement closes immediately.
 func (c *Client) session(ctx context.Context, peer netip.AddrPort, expect Peer) (*pooledSession, error) {
 	key := expect.ID.String()
 	var pub [32]byte
 	copy(pub[:], expect.Pub)
-
-	c.sessMu.Lock()
-	c.sweepSessionsLocked()
-	sess, ok := c.sessions[key]
-	if ok && sessionUsable(sess, pub) {
-		sess.refs++
-		c.sessMu.Unlock()
-		return sess, nil
+	for {
+		sess, call, leader := c.sessionStep(key, pub)
+		if sess != nil {
+			return sess, nil
+		}
+		if !leader {
+			err := waitSessionCall(ctx, peer, call)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		sess, err := c.dialAndPool(ctx, peer, expect, key, pub)
+		c.finishSessionCall(key, call, sess, err)
+		if err != nil {
+			return nil, err
+		}
+		// Re-check under lock: a concurrent acquirer with a
+		// different key may have replaced this session the
+		// moment it pooled. Never hand back a stale session;
+		// release the leader reference and loop through
+		// sessionStep (bounded by the caller context).
+		if c.sessionStillPooled(key, pub, sess) {
+			return sess, nil
+		}
+		c.release(sess)
+		err = ctx.Err()
+		if err != nil {
+			return nil, fmt.Errorf("session %s: %w", peer, err)
+		}
+		continue
 	}
-	c.sessMu.Unlock()
+}
 
+// sessionStillPooled reports whether sess is still the pooled,
+// usable session for key: the pool entry itself and usable for pub.
+// Concord marks a replaced held session broken (retireReplacedLocked),
+// so sessionUsable's not-broken check covers replaced sessions too.
+func (c *Client) sessionStillPooled(key string, pub [32]byte, sess *pooledSession) bool {
+	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
+	current, ok := c.sessions[key]
+	return ok && current == sess && sessionUsable(sess, pub)
+}
+
+// sessionStep takes sessMu once and decides this caller's role: a
+// pooled hit (sess non-nil, reference already counted), a waiter on
+// an existing in-flight call, or the leader with a freshly registered
+// call. The caller holds no lock on return.
+func (c *Client) sessionStep(key string, pub [32]byte) (sess *pooledSession, call *sessionCall, leader bool) {
+	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
+	if c.sessions == nil {
+		c.sessions = make(map[string]*pooledSession)
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*sessionCall)
+	}
+	c.sweepSessionsLocked()
+	pooled, pooledOK := c.sessions[key]
+	if pooledOK && sessionUsable(pooled, pub) {
+		pooled.refs++
+		return pooled, nil, false
+	}
+	existing, inflightOK := c.inflight[key]
+	if inflightOK {
+		return nil, existing, false
+	}
+	call = &sessionCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	return nil, call, true
+}
+
+// waitSessionCall blocks until the leader finishes or ctx ends. A
+// finished call with an error reports it (the leader's error is
+// shared verbatim with every waiter); success returns nil so the
+// waiter loops back for a pooled reference.
+func waitSessionCall(ctx context.Context, peer netip.AddrPort, call *sessionCall) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("session %s: %w", peer, ctx.Err())
+	case <-call.done:
+	}
+	return call.err
+}
+
+// finishSessionCall publishes the leader's result: deregisters the
+// in-flight call and closes done under sessMu so waiters observe sess
+// and err only after pooling is settled.
+func (c *Client) finishSessionCall(key string, call *sessionCall, sess *pooledSession, err error) {
+	c.sessMu.Lock()
+	current, currentOK := c.inflight[key]
+	if currentOK && current == call {
+		delete(c.inflight, key)
+	}
+	call.sess = sess
+	call.err = err
+	close(call.done)
+	c.sessMu.Unlock()
+}
+
+// dialAndPool handshakes a fresh session and pools it, replacing any
+// older session for the peer. The dial and verify run without sessMu
+// so one peer's stalling dial cannot block Syncs to other peers; only
+// the pool swap takes it. The new session pools with one reference
+// held for the leader; waiters take theirs through the normal pooled
+// path after the leader publishes the result. The install double-check
+// (a usable entry wins, the loser closes its duplicate conn) is kept
+// from the pre-singleflight pool as a defensive guard.
+func (c *Client) dialAndPool(ctx context.Context, peer netip.AddrPort, expect Peer, key string, pub [32]byte) (*pooledSession, error) {
 	conn, parcel, err := c.dial(ctx, peer, expect)
 	if err != nil {
 		return nil, err
@@ -272,7 +399,7 @@ func (c *Client) session(ctx context.Context, peer netip.AddrPort, expect Peer) 
 		return nil, fmt.Errorf("verify responder %s: %w", peer, err)
 	}
 
-	sess = &pooledSession{
+	sess := &pooledSession{
 		key:         key,
 		conn:        conn,
 		pub:         pub,
@@ -288,6 +415,9 @@ func (c *Client) session(ctx context.Context, peer netip.AddrPort, expect Peer) 
 	}
 
 	c.sessMu.Lock()
+	if c.sessions == nil {
+		c.sessions = make(map[string]*pooledSession)
+	}
 	current, ok := c.sessions[key]
 	if ok && sessionUsable(current, pub) {
 		current.refs++
@@ -620,8 +750,12 @@ func (c *Client) verifyResponder(expect Peer, raw []byte) error {
 // dial opens the TCP connection with the caller's context and runs the IK
 // initiator handshake. DialContext carries cancellation; the timeout read
 // under the mutex stays as the fallback when the caller sets no deadline.
-// Handshake deadlines and cancel-abort live in dialHandshake.
+// Handshake deadlines and cancel-abort live in dialHandshake. The dialFn
+// test seam, when set, replaces the whole network dial.
 func (c *Client) dial(ctx context.Context, peer netip.AddrPort, expect Peer) (*noiseConn, []byte, error) {
+	if c.dialFn != nil {
+		return c.dialFn(ctx, peer, expect)
+	}
 	dialer := &net.Dialer{Timeout: c.getTimeout()}
 
 	addr := net.JoinHostPort(peer.Addr().String(), strconv.FormatUint(uint64(peer.Port()), 10))

@@ -4,13 +4,85 @@
 package transport
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/podomy/concord/internal/blob"
 )
+
+// The blob client transport bounds connection stalls (dial, TLS
+// handshake, response headers) so a silent peer fails in seconds,
+// while the client itself carries no overall timeout that would
+// abort a healthy large-blob stream mid-body. Concord's
+// cross-host auth-strip redirect guard stays wired. Field asserts
+// only: a slow-header timing test would burn 11s of suite time to
+// re-prove the stdlib honors ResponseHeaderTimeout.
+func TestNewBlobClientBoundedTransport(t *testing.T) {
+	t.Parallel()
+
+	client := NewBlobClient()
+	if client.http.Timeout != 0 {
+		t.Fatalf("client timeout = %v, want 0 (no overall cap on streamed blobs)", client.http.Timeout)
+	}
+	if client.http.CheckRedirect == nil {
+		t.Fatal("check redirect is nil, want the auth-strip guard")
+	}
+	tr, ok := client.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", client.http.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("transport proxy is nil, want ProxyFromEnvironment")
+	}
+	if tr.DialContext == nil {
+		t.Fatal("transport dial context is nil, want the 5s dialer")
+	}
+	if tr.TLSHandshakeTimeout != 5*time.Second {
+		t.Fatalf("TLS handshake timeout = %v, want 5s", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 10*time.Second {
+		t.Fatalf("response header timeout = %v, want 10s", tr.ResponseHeaderTimeout)
+	}
+	if tr.MaxIdleConns != 100 {
+		t.Fatalf("max idle conns = %d, want 100", tr.MaxIdleConns)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("idle conn timeout = %v, want 90s", tr.IdleConnTimeout)
+	}
+	if tr.ExpectContinueTimeout != 1*time.Second {
+		t.Fatalf("expect continue timeout = %v, want 1s", tr.ExpectContinueTimeout)
+	}
+}
+
+// blobFetchContext keeps the 30s cap for small fetches but gives
+// whole-blob fetches no internal deadline: the caller context
+// governs the stream (the transport header timeout bounds a peer
+// that never answers).
+func TestBlobFetchContextLargeHasNoDeadline(t *testing.T) {
+	t.Parallel()
+
+	largeCtx, largeCancel := blobFetchContext(context.Background(), maxBlobFetchBytes)
+	defer largeCancel()
+	if deadline, ok := largeCtx.Deadline(); ok {
+		t.Fatalf("large fetch deadline = %v, want none (caller context governs)", deadline)
+	}
+
+	smallCtx, smallCancel := blobFetchContext(context.Background(), 1<<20)
+	defer smallCancel()
+	deadline, ok := smallCtx.Deadline()
+	if !ok {
+		t.Fatal("small fetch has no deadline, want the 30s cap")
+	}
+	until := time.Until(deadline)
+	if until <= 25*time.Second || until > 30*time.Second {
+		t.Fatalf("small fetch deadline in %v, want about 30s", until)
+	}
+}
 
 // Digests outside strict sha256 hex form never reach a URL or store.
 func TestValidBlobDigest(t *testing.T) {
