@@ -50,7 +50,8 @@ func GetTotalMemoryMB() (uint64, error) {
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
+	err = scanner.Err()
+	if err != nil {
 		return 0, fmt.Errorf("scanner error: %w", err)
 	}
 

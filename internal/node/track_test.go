@@ -87,3 +87,26 @@ func TestTrackLogNilKeepsMemoryOnly(t *testing.T) {
 		t.Fatalf("trail = %+v", s.Trail())
 	}
 }
+
+// Close is idempotent: a second Close returns nil instead of the
+// file-close error, and appends after close fail.
+func TestTrackLogCloseIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	track, err := OpenTrackLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := track.Append(time.Now(), 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := track.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := track.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if err := track.Append(time.Now(), 1, 2); err == nil {
+		t.Fatal("append after close: want error, got nil")
+	}
+}

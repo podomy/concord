@@ -24,9 +24,10 @@ import (
 
 // pinFixture holds a verifier wired to temp disk state plus a real CA.
 type pinFixture struct {
-	verify transport.Verifier
-	pins   *journalview.PinnedKeys
-	selfID uuid.UUID
+	verify  transport.Verifier
+	pins    *journalview.PinnedKeys
+	journal journal.Journal
+	selfID  uuid.UUID
 }
 
 func newPinFixture(t *testing.T) pinFixture {
@@ -63,7 +64,7 @@ func newPinFixture(t *testing.T) pinFixture {
 		t.Fatalf("new pinner: %v", err)
 	}
 
-	return pinFixture{verify: verifier, pins: pins, selfID: selfID}
+	return pinFixture{verify: verifier, pins: pins, journal: j, selfID: selfID}
 }
 
 func testStaticPub(t *testing.T) []byte {
@@ -173,6 +174,128 @@ func TestPinnerAdmitsRotation(t *testing.T) {
 	// The old generation is now stale.
 	if err := fx.verify(peerID, 0, pubA, sigA); err == nil {
 		t.Fatal("stale generation admitted")
+	}
+}
+
+// A generation past the cap is rejected on first sight and pins nothing:
+// admitting it would stick forever behind an unrecordable pin.
+func TestPinnerRejectsOverMaxGeneration(t *testing.T) {
+	fx := newPinFixture(t)
+	ctx := context.Background()
+	peerID := uuid.New()
+	pub := testStaticPub(t)
+	over := uint64(journalview.MaxPinGeneration) + 1
+
+	sig, err := certs.SignNodeKey(peerID, over, pub)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := fx.verify(peerID, over, pub, sig); err == nil {
+		t.Fatal("over-max generation admitted on first sight")
+	}
+	pinned, err := fx.pins.Get(ctx, peerID)
+	if err != nil {
+		t.Fatalf("get pin: %v", err)
+	}
+	if pinned != nil {
+		t.Fatalf("over-max generation pinned: %+v", pinned)
+	}
+}
+
+// A CA-signed parcel for the nil node ID is rejected by the shape checks
+// before the first-seen branch, and pins nothing.
+func TestPinnerRejectsNilNodeID(t *testing.T) {
+	fx := newPinFixture(t)
+	ctx := context.Background()
+	pub := testStaticPub(t)
+
+	sig, err := certs.SignNodeKey(uuid.Nil, 0, pub)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := fx.verify(uuid.Nil, 0, pub, sig); err == nil {
+		t.Fatal("nil node id admitted")
+	}
+	pinned, err := fx.pins.Get(ctx, uuid.Nil)
+	if err != nil {
+		t.Fatalf("get pin: %v", err)
+	}
+	if pinned != nil {
+		t.Fatalf("nil node id pinned: %+v", pinned)
+	}
+}
+
+// The short-key shape check is defense in depth behind certs.VerifyNodeKey
+// (which already rejects non-32-byte keys), so exercise it with a stub
+// verifier that admits anything.
+func TestPinnerRejectsShortKey(t *testing.T) {
+	fx := newPinFixture(t)
+	ctx := context.Background()
+	peerID := uuid.New()
+	pinner := &KeyPinner{
+		selfID:  fx.selfID,
+		journal: fx.journal,
+		views:   []journalview.View{fx.pins},
+		pins:    fx.pins,
+		verify: func(uuid.UUID, uint64, []byte, []byte) error {
+			return nil
+		},
+		logger: logs.NewNop(),
+	}
+
+	err := pinner.Verify(ctx, peerID, 0, []byte{1, 2, 3}, nil)
+	if err == nil {
+		t.Fatal("short key admitted")
+	}
+	pinned, err := fx.pins.Get(ctx, peerID)
+	if err != nil {
+		t.Fatalf("get pin: %v", err)
+	}
+	if pinned != nil {
+		t.Fatalf("short key pinned: %+v", pinned)
+	}
+}
+
+// When the views handed to the pinner do not include the PinnedKeys view,
+// recording succeeds (the journal line lands) but the pin is never stored:
+// Verify must fail closed instead of admitting on recording success alone.
+func TestPinnerRejectsUnstoredPin(t *testing.T) {
+	fx := newPinFixture(t)
+	ctx := context.Background()
+	peerID := uuid.New()
+	pub := testStaticPub(t)
+
+	paths, err := certs.DefaultPaths()
+	if err != nil {
+		t.Fatalf("paths: %v", err)
+	}
+	caCert, err := transport.LoadCACert(paths.CA)
+	if err != nil {
+		t.Fatalf("load ca: %v", err)
+	}
+	pinner := &KeyPinner{
+		selfID:  fx.selfID,
+		journal: fx.journal,
+		views:   nil,
+		pins:    fx.pins,
+		verify:  transport.CAVerifier(caCert),
+		logger:  logs.NewNop(),
+	}
+
+	sig, err := certs.SignNodeKey(peerID, 0, pub)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	err = pinner.Verify(ctx, peerID, 0, pub, sig)
+	if err == nil {
+		t.Fatal("unstored pin admitted")
+	}
+	pinned, err := fx.pins.Get(ctx, peerID)
+	if err != nil {
+		t.Fatalf("get pin: %v", err)
+	}
+	if pinned != nil {
+		t.Fatalf("pin stored despite empty views: %+v", pinned)
 	}
 }
 

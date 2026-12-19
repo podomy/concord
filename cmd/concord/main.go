@@ -31,12 +31,14 @@ func startDaemon(ctx context.Context, level logs.Level) error {
 		return fmt.Errorf("init logger: %w", err)
 	}
 	defer func() {
-		if err := syncLogs(); err != nil {
+		err := syncLogs()
+		if err != nil {
 			logger.Warn("log sync failed", logs.Error(err))
 		}
 	}()
 
-	if err := concordruntime.Run(ctx, logger); err != nil {
+	err = concordruntime.Run(ctx, logger)
+	if err != nil {
 		return fmt.Errorf("runtime: %w", err)
 	}
 
@@ -58,7 +60,8 @@ func run() error {
 		return runDaemon(ctx, os.Args[1:])
 	}
 
-	if err := cli.Execute(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	err := cli.Execute(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	if err != nil {
 		return fmt.Errorf("cli: %w", err)
 	}
 
@@ -75,7 +78,9 @@ func hasHelpFlag(args []string) bool {
 	return false
 }
 
-// runDaemon provisions anchor mode when flagged, then starts the node.
+// runDaemon provisions anchor mode when flagged, provisions an
+// explicitly given MQTT broker (an explicit empty value clears a
+// previously provisioned broker), then starts the node.
 func runDaemon(ctx context.Context, args []string) error {
 	flags, err := parseDaemonFlags(args)
 	if err != nil {
@@ -94,21 +99,34 @@ func runDaemon(ctx context.Context, args []string) error {
 			_, _ = fmt.Fprintln(os.Stdout, "provisioned as rendezvous anchor") //nolint:errcheck // startup output
 		}
 	}
-	if flags.mqttBroker != "" {
+	if flags.mqttBrokerSet {
 		changed, err := provisionMQTTBroker(flags.mqttBroker)
 		if err != nil {
 			return err
 		}
 		if changed {
-			_, _ = fmt.Fprintln(os.Stdout, "provisioned mqtt broker for dataplane discovery") //nolint:errcheck // startup output
+			_, _ = fmt.Fprintln(os.Stdout, brokerProvisionMessage(flags.mqttBroker)) //nolint:errcheck // startup output
 		}
 	}
 
 	return startDaemon(ctx, level)
 }
 
+// brokerProvisionMessage words a changed broker provision: an empty
+// broker value cleared a previously provisioned one, any other value
+// provisioned it.
+func brokerProvisionMessage(broker string) string {
+	if broker == "" {
+		return "cleared mqtt broker for dataplane discovery"
+	}
+	return "provisioned mqtt broker for dataplane discovery"
+}
+
+// main is the single place that prints a fatal error line: dispatch
+// helpers print help only, so an unknown command shows one Error.
 func main() {
-	if err := run(); err != nil {
+	err := run()
+	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "Error: %v\n", err) //nolint:errcheck // CLI fatal output
 		os.Exit(1)
 	}

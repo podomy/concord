@@ -25,7 +25,8 @@ func openStores() (*stores, error) {
 
 	journalStore, err := journal.OpenJSONL()
 	if err != nil {
-		if closeErr := kvStore.Close(); closeErr != nil {
+		closeErr := kvStore.Close()
+		if closeErr != nil {
 			return nil, fmt.Errorf("open journal: %w; close kv store: %w", err, closeErr)
 		}
 		return nil, fmt.Errorf("open journal: %w", err)

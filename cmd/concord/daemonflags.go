@@ -20,6 +20,10 @@ type daemonFlags struct {
 	// mqttBroker provisions the MQTT broker URL for dataplane
 	// discovery in node config. Empty leaves the MQTT source off.
 	mqttBroker string
+	// mqttBrokerSet marks --mqtt-broker explicitly given, so an
+	// explicit empty value clears a previously provisioned broker
+	// instead of looking like the flag was absent.
+	mqttBrokerSet bool
 }
 
 // parseDaemonFlags parses daemon-only flags. Unknown flags fail;
@@ -35,6 +39,11 @@ func parseDaemonFlags(args []string) (daemonFlags, error) {
 	if err != nil {
 		return daemonFlags{}, fmt.Errorf("parse daemon flags: %w", err)
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "mqtt-broker" {
+			flags.mqttBrokerSet = true
+		}
+	})
 	if fs.NArg() > 0 {
 		return daemonFlags{}, fmt.Errorf("unexpected daemon arguments: %v", fs.Args())
 	}

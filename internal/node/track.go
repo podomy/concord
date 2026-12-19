@@ -27,8 +27,9 @@ type trackLine struct {
 // the same tradition as journal.jsonl: operators grep it, nothing converges
 // on it. Rotation and archival are operator-owned, same as the journal.
 type TrackLog struct {
-	mu sync.Mutex
-	f  *os.File
+	mu     sync.Mutex
+	f      *os.File
+	closed bool
 }
 
 // trackLogPath returns the auto-determined path for the local track log,
@@ -40,7 +41,8 @@ func trackLogPath() (string, error) {
 	}
 
 	appDir := filepath.Join(dir, "concord")
-	if err := os.MkdirAll(appDir, 0o700); err != nil {
+	err = os.MkdirAll(appDir, 0o700)
+	if err != nil {
 		return "", fmt.Errorf("create track log directory: %w", err)
 	}
 
@@ -75,24 +77,37 @@ func (t *TrackLog) Append(at time.Time, lat, lon float64) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if _, err := t.f.Write(append(line, '\n')); err != nil {
+	if t.closed {
+		return fmt.Errorf("append to closed track log") //nolint:perfsprint // plain error, no wrap target
+	}
+	_, err = t.f.Write(append(line, '\n'))
+	if err != nil {
 		return fmt.Errorf("append track line: %w", err)
 	}
-	if err := t.f.Sync(); err != nil {
+	err = t.f.Sync()
+	if err != nil {
 		return fmt.Errorf("sync track log: %w", err)
 	}
 
 	return nil
 }
 
-// Close releases the track log file.
+// Close releases the track log file. It is idempotent: the first
+// successful call closes the file and later calls return nil. The
+// closed flag is set only after a successful close, so a failed
+// Close stays retryable.
 func (t *TrackLog) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if err := t.f.Close(); err != nil {
+	if t.closed {
+		return nil
+	}
+	err := t.f.Close()
+	if err != nil {
 		return fmt.Errorf("close track log: %w", err)
 	}
+	t.closed = true
 
 	return nil
 }
