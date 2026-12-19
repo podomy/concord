@@ -65,6 +65,10 @@ const maxManifestBytes = 16 << 20
 // and never sit fully in RAM.
 const maxBlobBytes = 32 << 30
 
+// MaxBlobBytes is the exported blob size cap so CLI file pushes can
+// reject oversize locals before reading them.
+const MaxBlobBytes = maxBlobBytes
+
 // maxConcurrentDownloads bounds simultaneous blob downloads. Excess
 // downloads fail fast with 503 instead of consuming goroutines and
 // file descriptors behind slow readers.
@@ -97,6 +101,17 @@ const maxConcurrentManifestPuts = 8
 // manifestSlots is the package-level semaphore for manifest PUTs.
 var manifestSlots = make(chan struct{}, maxConcurrentManifestPuts)
 
+// maxConcurrentManifestGets bounds simultaneous manifest GETs. Each GET
+// loads up to maxManifestBytes, so the bound keeps concurrent loads flat
+// like the upload and PUT slots. Excess GETs fail fast with 503.
+const maxConcurrentManifestGets = 8
+
+// manifestGetSlots is the package-level semaphore for manifest GETs.
+var manifestGetSlots = make(chan struct{}, maxConcurrentManifestGets)
+
+// ErrAlreadyRunning indicates the registry has already been started.
+var ErrAlreadyRunning = errors.New("registry is already running")
+
 // Registry serves the OCI distribution subset over plain HTTP.
 type Registry struct {
 	srv      *http.Server
@@ -105,7 +120,22 @@ type Registry struct {
 	logger   *logs.Logger
 	nodeID   uuid.UUID
 	storeDir string
-	stopOnce sync.Once
+	// mu guards srv, ln, running, and generation across Start, Stop,
+	// and the context shutdown watcher. Shutdown holds mu for its whole
+	// duration, so a Start issued in the shutdown window waits on mu
+	// instead of racing the old srv/ln assignment. generation
+	// increments per Start so a stale watcher from an earlier run
+	// cannot stop a later one.
+	mu         sync.Mutex
+	running    bool
+	generation uint64
+	// loggerMu guards logger separately from mu: handlers snapshot the
+	// logger per log line while a restart swaps it under a run, and
+	// shutdown must not block handler logging behind mu.
+	loggerMu sync.RWMutex
+	// authMu guards authToken: SetAuthToken may run after Start while
+	// requests read it per request.
+	authMu sync.RWMutex
 	// authToken, when set, is required from non-loopback callers.
 	// Loopback clients (local SDK and CLI) are the operator's own
 	// machine and stay unauthenticated.
@@ -147,16 +177,43 @@ func New(nodeID uuid.UUID) (*Registry, error) {
 	}, nil
 }
 
-// Store exposes the underlying content store for peer sync.
 // SetAuthToken sets the credential required from non-loopback
 // callers. Loopback requests stay unauthenticated: they are the
-// operator's own machine. Empty disables the check (tests and
-// loopback-only deployments).
+// operator's own machine. An empty token leaves the current credential
+// unchanged; with no credential set, non-loopback callers fail closed.
+// Safe to call before or after Start: requests read the token per
+// request under lock.
 func (r *Registry) SetAuthToken(token []byte) {
 	if len(token) == 0 {
 		return
 	}
+	r.authMu.Lock()
+	defer r.authMu.Unlock()
 	r.authToken = hex.EncodeToString(token)
+}
+
+// getAuthToken returns the current registry credential.
+func (r *Registry) getAuthToken() string {
+	r.authMu.RLock()
+	defer r.authMu.RUnlock()
+	return r.authToken
+}
+
+// setLogger installs logger as the registry logger for one run.
+func (r *Registry) setLogger(logger *logs.Logger) {
+	r.loggerMu.Lock()
+	defer r.loggerMu.Unlock()
+	r.logger = logger
+}
+
+// currentLogger snapshots the logger installed for the current run.
+// Handlers log through the snapshot so a restart swapping the logger
+// never races a handler read of the mutable field. The result may be
+// nil before the first Start; every Logger method tolerates nil.
+func (r *Registry) currentLogger() *logs.Logger {
+	r.loggerMu.RLock()
+	defer r.loggerMu.RUnlock()
+	return r.logger
 }
 
 // wrapAuth rejects non-loopback requests that do not present the
@@ -169,12 +226,13 @@ func (r *Registry) wrapAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
-		if r.authToken == "" {
+		token := r.getAuthToken()
+		if token == "" {
 			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "registry token required")
 			return
 		}
 		got := req.Header.Get(registryAuthHeader)
-		if subtle.ConstantTimeCompare([]byte(got), []byte(r.authToken)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "registry token required")
 			return
 		}
@@ -229,21 +287,34 @@ func (d *deadlineWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+// Store exposes the underlying content store for peer sync.
 func (r *Registry) Store() *blob.Store {
 	return r.store
 }
 
 // Start binds all interfaces and serves in the background. Loopback
 // clients use 127.0.0.1 and peer sync dials this same port from other
-// nodes, so the 0.0.0.0 bind is intentional. When ctx is cancelled the
+// nodes, so the 0.0.0.0 bind is intentional. The auth wrapper is always
+// installed so a token set after Start still applies and an empty token
+// fails closed for non-loopback callers. When ctx is cancelled the
 // server shuts down. Serve, peer monitoring, and the shutdown watcher
 // join the caller's WaitGroup so shutdown drains them before dependents
-// close.
+// close. A nil WaitGroup, or a second Start while running, fails before
+// anything listens.
 func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.MemberService, logger *logs.Logger, bg *sync.WaitGroup) error {
+	if bg == nil {
+		return errors.New("start registry: nil WaitGroup") //nolint:wrapcheck // plain sentinel, no wrap target
+	}
 	if logger == nil {
 		logger = logs.NewNop()
 	}
-	r.logger = logger
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.running {
+		return fmt.Errorf("%w", ErrAlreadyRunning)
+	}
+	r.setLogger(logger)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v2", r.serveV2)
 	mux.HandleFunc("/v2/", r.serveV2)
@@ -252,28 +323,29 @@ func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.Membe
 	// bounds the transfer instead. WriteTimeout is unset so GB blob
 	// downloads over slow links are not cut. IdleTimeout reaps idle
 	// keep-alives.
-	handler := http.Handler(mux)
-	if r.authToken != "" {
-		handler = r.wrapAuth(mux)
-	}
-	r.srv = &http.Server{
+	srv := &http.Server{
 		Addr:              "0.0.0.0:" + strconv.Itoa(Port),
-		Handler:           handler,
+		Handler:           r.wrapAuth(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       0,
 		WriteTimeout:      0,
 		IdleTimeout:       120 * time.Second,
 	}
 	lc := &net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", r.srv.Addr)
+	ln, err := lc.Listen(ctx, "tcp", srv.Addr)
 	if err != nil {
 		return fmt.Errorf("listen registry: %w", err)
 	}
-	// Track the listener so shutdown closes it even if it runs before
-	// Serve registers it: Server.Shutdown only closes tracked listeners.
+	// Track server and listener so shutdown closes them even if it runs
+	// before Serve registers the listener: Server.Shutdown only closes
+	// tracked listeners.
+	r.srv = srv
 	r.ln = ln
+	r.running = true
+	r.generation++
+	generation := r.generation
 	bg.Go(func() {
-		err := r.srv.Serve(ln)
+		err := srv.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("registry serve", logs.Error(err))
 		}
@@ -283,37 +355,61 @@ func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.Membe
 	})
 	bg.Go(func() {
 		<-ctx.Done()
-		r.shutdown(ctx)
+		r.shutdownGeneration(ctx, generation)
 	})
 	return nil
 }
 
-// shutdown stops the server with a timeout derived from ctx.
-// Caller ctx may already be cancelled, so WithoutCancel isolates the timeout.
-// Blob transfers are unbounded by design, so shutdown abandons in-flight
-// uploads and downloads past the bound: the content protocol is idempotent
-// and the peer retries. Five seconds stays because no bound covers a
-// gigabyte transfer; waiting longer would stall shutdown, not save work.
-func (r *Registry) shutdown(ctx context.Context) {
-	r.stopOnce.Do(func() {
-		if r.srv == nil {
-			return
-		}
-		timeoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		err := r.srv.Shutdown(timeoutCtx)
-		if err != nil {
-			_ = r.srv.Close() //nolint:errcheck // fallback close on shutdown error
-		}
-		if r.ln != nil {
-			_ = r.ln.Close() //nolint:errcheck // covers pre-Serve shutdown race; Serve close is idempotent
-		}
-	})
+// shutdownGeneration stops the run identified by generation, if it is
+// still the current run, with a timeout derived from ctx. Caller ctx may
+// already be cancelled, so WithoutCancel isolates the timeout. Blob
+// transfers are unbounded by design, so shutdown abandons in-flight
+// uploads and downloads past the bound: the content protocol is
+// idempotent and the peer retries. Five seconds stays because no bound
+// covers a gigabyte transfer; waiting longer would stall shutdown, not
+// save work. A stale generation or a stopped registry consumes nothing,
+// so a Stop before Start never disables a later run's shutdown. The
+// lock is held across shutdownServer, mirroring the IPC server: a
+// Start issued while shutdown runs waits on mu and only then rebinds,
+// instead of racing the old srv/ln still being torn down. running
+// flips only after the listener is closed, for the same reason.
+func (r *Registry) shutdownGeneration(ctx context.Context, generation uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.running || r.generation != generation {
+		return
+	}
+	srv, ln := r.srv, r.ln
+	r.shutdownServer(ctx, srv, ln)
+	r.running = false
 }
 
-// Stop shuts down the registry server. Safe to call multiple times.
+// shutdown stops the current run, if any. It is the generation-aware
+// shutdownGeneration without a caller-supplied generation, for Stop.
+func (r *Registry) shutdown(ctx context.Context) {
+	r.mu.Lock()
+	generation := r.generation
+	r.mu.Unlock()
+	r.shutdownGeneration(ctx, generation)
+}
+
+// shutdownServer shuts down one captured server and listener pair.
+func (r *Registry) shutdownServer(ctx context.Context, srv *http.Server, ln net.Listener) {
+	timeoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := srv.Shutdown(timeoutCtx)
+	if err != nil {
+		_ = srv.Close() //nolint:errcheck // fallback close on shutdown error
+	}
+	if ln != nil {
+		_ = ln.Close() //nolint:errcheck // covers pre-Serve shutdown race; Serve close is idempotent
+	}
+}
+
+// Stop shuts down the registry server. Safe to call multiple times,
+// including before Start (a no-op that consumes nothing).
 // Stop has no caller ctx, so it uses Background with a timeout.
-// Start passes its ctx to shutdown so cancellation values propagate.
+// Start passes its ctx to shutdownGeneration so cancellation values propagate.
 // Background is intentional here because Stop is called from defer
 // and from a goroutine where the request ctx is already done, and
 // Shutdown requires a live ctx with timeout.
@@ -331,10 +427,7 @@ func (r *Registry) reloadSyncConfig(nodes []peerdiscovery.Node) {
 		}
 		peers++
 	}
-	if r.logger == nil {
-		return
-	}
-	r.logger.Debug("registry peers", logs.Int("peers", peers))
+	r.currentLogger().Debug("registry peers", logs.Int("peers", peers))
 }
 
 // monitorPeers polls the member service and notes membership changes.
@@ -374,7 +467,8 @@ func nodesEqual(a, b []peerdiscovery.Node) bool {
 	}
 	seen := nodeIDSet(a)
 	for _, n := range b {
-		if _, ok := seen[n.ID]; !ok {
+		_, ok := seen[n.ID]
+		if !ok {
 			return false
 		}
 	}
@@ -609,10 +703,12 @@ func manifestContentType(raw []byte) string {
 
 // cutUploadsRepo strips a trailing blobs uploads suffix.
 func cutUploadsRepo(rest string) (string, bool) {
-	if repo, ok := strings.CutSuffix(rest, "/blobs/uploads"); ok {
+	repo, ok := strings.CutSuffix(rest, "/blobs/uploads")
+	if ok {
 		return repo, true
 	}
-	if repo, ok := strings.CutSuffix(rest, "/blobs/uploads/"); ok {
+	repo, ok = strings.CutSuffix(rest, "/blobs/uploads/")
+	if ok {
 		return repo, true
 	}
 	return "", false
@@ -620,7 +716,8 @@ func cutUploadsRepo(rest string) (string, bool) {
 
 // cutTagsRepo strips a trailing tags list suffix.
 func cutTagsRepo(rest string) (string, bool) {
-	if repo, ok := strings.CutSuffix(rest, "/tags/list"); ok {
+	repo, ok := strings.CutSuffix(rest, "/tags/list")
+	if ok {
 		return repo, true
 	}
 	return "", false
@@ -666,7 +763,8 @@ func (r *Registry) serveV2(w http.ResponseWriter, req *http.Request) {
 // serveV2Special handles uploads, resumed uploads, and tags list.
 // It reports whether the request was handled.
 func (r *Registry) serveV2Special(w http.ResponseWriter, req *http.Request, rest string) bool {
-	if repo, ok := cutUploadsRepo(rest); ok {
+	repo, ok := cutUploadsRepo(rest)
+	if ok {
 		r.serveBlobUpload(w, req, repo)
 		return true
 	}
@@ -674,7 +772,8 @@ func (r *Registry) serveV2Special(w http.ResponseWriter, req *http.Request, rest
 		writeError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "resumed uploads not supported, use monolithic POST with digest")
 		return true
 	}
-	if repo, ok := cutTagsRepo(rest); ok {
+	repo, ok = cutTagsRepo(rest)
+	if ok {
 		r.serveTagsList(w, req, repo)
 		return true
 	}
@@ -919,7 +1018,8 @@ func (w *progressWriter) Write(p []byte) (int, error) {
 		return n, nil
 	}
 	w.nextCheck = w.written + uploadProgressInterval
-	if derr := w.check(w.dst.Name()); derr != nil {
+	derr := w.check(w.dst.Name())
+	if derr != nil {
 		return n, derr
 	}
 	return n, nil
@@ -1154,7 +1254,7 @@ func (r *Registry) writeChunkedBlob(w http.ResponseWriter, rc io.ReadCloser, dig
 	_, err := io.Copy(dw, rc)
 	_ = rc.Close() //nolint:errcheck // close chunk reader
 	if err != nil {
-		r.logger.Error("registry serve chunked", logs.String("digest", digest), logs.Error(err))
+		r.currentLogger().Error("registry serve chunked", logs.String("digest", digest), logs.Error(err))
 		abortRawStream(w)
 		return
 	}
@@ -1314,13 +1414,13 @@ func (r *Registry) serveRawLarge(w http.ResponseWriter, digest, dest string) {
 	dw := &deadlineWriter{w: w, rc: http.NewResponseController(w)}
 	_, err = io.Copy(dw, io.TeeReader(f, sum))
 	if err != nil {
-		r.logger.Error("registry serve raw", logs.String("digest", digest), logs.Error(err))
+		r.currentLogger().Error("registry serve raw", logs.String("digest", digest), logs.Error(err))
 		abortRawStream(w)
 		return
 	}
 	computed := "sha256:" + hex.EncodeToString(sum.Sum(nil))
 	if computed != digest {
-		r.logger.Error("registry raw hash mismatch", logs.String("digest", digest))
+		r.currentLogger().Error("registry raw hash mismatch", logs.String("digest", digest))
 		abortRawStream(w)
 		return
 	}
@@ -1439,18 +1539,17 @@ func (r *Registry) storeManifestBytes(w http.ResponseWriter, ctx context.Context
 			r.logTagOverwrite(repo, tag, old, computed)
 		}
 	}
-	r.writeManifestPutHeaders(w, repo, tag, digest, computed)
+	writeManifestPutHeaders(w, repo, tag, digest, computed)
 }
 
 // logTagOverwrite logs a tag republish at Warn for audit visibility.
 // Tags stay mutable under mesh push trust; the log records the move.
 func (r *Registry) logTagOverwrite(repo, tag, oldDigest, newDigest string) {
-	r.logger.Warn("registry tag overwrite", logs.String("repo", repo), logs.String("tag", tag), logs.String("old_digest", oldDigest), logs.String("new_digest", newDigest))
+	r.currentLogger().Warn("registry tag overwrite", logs.String("repo", repo), logs.String("tag", tag), logs.String("old_digest", oldDigest), logs.String("new_digest", newDigest))
 }
 
 // writeManifestPutHeaders writes PUT success headers.
-func (r *Registry) writeManifestPutHeaders(w http.ResponseWriter, repo, tag, digest, computed string) {
-	_ = r
+func writeManifestPutHeaders(w http.ResponseWriter, repo, tag, digest, computed string) {
 	w.Header().Set("Location", "/v2/"+repo+"/manifests/"+tag+digest)
 	w.Header().Set("Docker-Content-Digest", computed)
 	w.WriteHeader(http.StatusCreated)
@@ -1462,13 +1561,14 @@ func (r *Registry) writeManifestPutHeaders(w http.ResponseWriter, repo, tag, dig
 // chunked branch requires HasBlob, not just GetBlobSize, so a manifest
 // with missing chunks is absent, not zero.
 func (r *Registry) actualBlobSize(digest string) (int64, bool) {
-	if size, ok := r.store.GetRawSize(digest); ok {
+	size, ok := r.store.GetRawSize(digest)
+	if ok {
 		return size, true
 	}
 	if !r.store.HasBlob(digest) {
 		return 0, false
 	}
-	size, ok := r.store.GetBlobSize(digest)
+	size, ok = r.store.GetBlobSize(digest)
 	if !ok {
 		return 0, false
 	}
@@ -1492,7 +1592,7 @@ func (r *Registry) verifyManifestSizes(m blob.ImageManifest) error {
 			return fmt.Errorf("unknown blob %s", d.Digest)
 		}
 		if actual != d.Size {
-			r.logger.Warn("registry manifest size mismatch", logs.String("digest", d.Digest), logs.Int("declared", int(d.Size)), logs.Int("actual", int(actual)))
+			r.currentLogger().Warn("registry manifest size mismatch", logs.String("digest", d.Digest), logs.Int("declared", int(d.Size)), logs.Int("actual", int(actual)))
 			return fmt.Errorf("size mismatch for %s: declared %d, stored %d", d.Digest, d.Size, actual)
 		}
 		if total > blob.MaxImageBytes-actual {
@@ -1512,13 +1612,13 @@ func (r *Registry) verifyManifestContent(m blob.ImageManifest) error {
 	if r.store.HasRaw(m.Config.Digest) {
 		_, err := r.store.GetRawCapped(m.Config.Digest, maxManifestBytes+1)
 		if err != nil {
-			r.logger.Warn("registry corrupt image config", logs.String("digest", m.Config.Digest), logs.Error(err))
+			r.currentLogger().Warn("registry corrupt image config", logs.String("digest", m.Config.Digest), logs.Error(err))
 			return fmt.Errorf("corrupt image config %s: %w", m.Config.Digest, err)
 		}
 	} else {
 		err := r.streamChunkedBlob(m.Config.Digest)
 		if err != nil {
-			r.logger.Warn("registry unknown image config", logs.String("digest", m.Config.Digest), logs.Error(err))
+			r.currentLogger().Warn("registry unknown image config", logs.String("digest", m.Config.Digest), logs.Error(err))
 			return fmt.Errorf("unknown image config %s: %w", m.Config.Digest, err)
 		}
 	}
@@ -1538,14 +1638,14 @@ func (r *Registry) verifyLayerContent(digest string) error {
 	if r.store.HasRaw(digest) {
 		err := r.verifyRawLayerContent(digest)
 		if err != nil {
-			r.logger.Warn("registry corrupt image layer", logs.String("digest", digest), logs.Error(err))
+			r.currentLogger().Warn("registry corrupt image layer", logs.String("digest", digest), logs.Error(err))
 			return fmt.Errorf("corrupt image layer %s: %w", digest, err)
 		}
 		return nil
 	}
 	err := r.streamChunkedBlob(digest)
 	if err != nil {
-		r.logger.Warn("registry unknown image layer", logs.String("digest", digest), logs.Error(err))
+		r.currentLogger().Warn("registry unknown image layer", logs.String("digest", digest), logs.Error(err))
 		return fmt.Errorf("unknown image layer %s: %w", digest, err)
 	}
 	return nil
@@ -1660,8 +1760,35 @@ func (r *Registry) serveManifestGet(w http.ResponseWriter, req *http.Request, re
 	r.writeManifestGet(w, req, digest)
 }
 
-// writeManifestGet fetches manifest bytes and writes the response.
+// tryAcquireManifestGetSlot takes one manifest GET slot without blocking.
+// Each GET loads up to the manifest cap, so excess GETs fail fast with
+// 503 instead of multiplying that load without bound.
+func tryAcquireManifestGetSlot(w http.ResponseWriter) bool {
+	select {
+	case manifestGetSlots <- struct{}{}:
+		return true
+	default:
+		writeError(w, http.StatusServiceUnavailable, "MANIFEST_INVALID", "too many manifests")
+		return false
+	}
+}
+
+// releaseManifestGetSlot frees one manifest GET slot.
+func releaseManifestGetSlot() {
+	<-manifestGetSlots
+}
+
+// writeManifestGet fetches manifest bytes and writes the response under
+// the manifest GET semaphore. The write carries a deadline one
+// transfer-progress window out, matching the blob deadline writers:
+// the server WriteTimeout is zero for gigabyte blob downloads, so
+// without it this handler would hold its semaphore slot across an
+// unbounded Write to a stalled reader.
 func (r *Registry) writeManifestGet(w http.ResponseWriter, req *http.Request, digest string) {
+	if !tryAcquireManifestGetSlot(w) {
+		return
+	}
+	defer releaseManifestGetSlot()
 	raw, err := r.store.GetRawCapped(digest, maxManifestBytes+1)
 	if err != nil {
 		if strings.Contains(err.Error(), "too large") {
@@ -1678,6 +1805,10 @@ func (r *Registry) writeManifestGet(w http.ResponseWriter, req *http.Request, di
 	w.Header().Set("Content-Type", manifestContentType(raw))
 	w.Header().Set("Docker-Content-Digest", digest)
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	if req.Method == http.MethodGet {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(transferProgressWindow)) //nolint:errcheck // best-effort deadline on non-TCP conns (tests)
+	}
 	w.WriteHeader(http.StatusOK)
 	if req.Method == http.MethodGet {
 		_, _ = w.Write(raw) //nolint:errcheck,gosec // best effort manifest body, JSON not HTML
@@ -1713,7 +1844,7 @@ const maxTagsServe = 4096
 func (r *Registry) writeTagsList(w http.ResponseWriter, repo string) {
 	tags := r.store.ListTags(repo)
 	if len(tags) > maxTagsServe {
-		r.logger.Warn("registry tags truncated", logs.String("repo", repo), logs.Int("listed", len(tags)), logs.Int("kept", maxTagsServe))
+		r.currentLogger().Warn("registry tags truncated", logs.String("repo", repo), logs.Int("listed", len(tags)), logs.Int("kept", maxTagsServe))
 		tags = tags[:maxTagsServe]
 	}
 	if tags == nil {

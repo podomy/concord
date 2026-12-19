@@ -189,6 +189,32 @@ func TestOversizeManifest(t *testing.T) {
 	requireCode(t, rec, http.StatusRequestEntityTooLarge)
 }
 
+// TestManifestGetBounded covers the manifest GET semaphore: with every
+// GET slot held, a GET fails fast 503 instead of loading unboundedly.
+func TestManifestGetBounded(t *testing.T) {
+	reg := newTestRegistry(t)
+	manifest := []byte(`{"hello":"bounded"}`)
+	rec := serve(t, reg, http.MethodPut, "/v2/testrepo/bounded/manifests/latest", manifest)
+	requireCode(t, rec, http.StatusCreated)
+
+	held := maxConcurrentManifestGets
+	for range held {
+		manifestGetSlots <- struct{}{}
+	}
+	defer func() {
+		for range held {
+			<-manifestGetSlots
+		}
+	}()
+	rec = serve(t, reg, http.MethodGet, "/v2/testrepo/bounded/manifests/latest", nil)
+	requireCode(t, rec, http.StatusServiceUnavailable)
+
+	<-manifestGetSlots
+	held--
+	rec = serve(t, reg, http.MethodGet, "/v2/testrepo/bounded/manifests/latest", nil)
+	requireCode(t, rec, http.StatusOK)
+}
+
 // TestMissingBlob covers GET and HEAD of an unknown digest.
 func TestMissingBlob(t *testing.T) {
 	reg := newTestRegistry(t)
