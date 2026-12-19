@@ -19,6 +19,8 @@ import (
 	"io"
 	"maps"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -92,12 +94,18 @@ type BlobSyncer struct {
 	client  *transport.BlobClient
 	mu      sync.Mutex
 	// verified caches roots proven complete by a full content
-	// verification in this process, keyed by digest with the
-	// verification time. Entries expire after verifiedRootTTL, so
-	// same-size corruption after caching is re-verified within
-	// minutes instead of latching, and deletion heals immediately
-	// via the presence check.
-	verified map[string]time.Time
+	// verification in this process, keyed by digest. Entries expire
+	// after verifiedRootTTL, so same-size corruption after caching
+	// is re-verified within minutes instead of latching, and
+	// deletion heals immediately via the presence check. Tag roots
+	// also cache their parsed chunk list (and manifest digest), so
+	// a cache hit checks chunk presence against the cached list
+	// instead of re-reading and re-parsing the manifest every call.
+	verified map[string]verifiedEntry
+	// rawFail tracks consecutive raw-fallback failures per
+	// (peer, root) so a garbage-serving peer backs off instead of
+	// being re-streamed every tick. Guarded by mu.
+	rawFail map[string]*rawFailure
 	// chunkSem bounds concurrent chunk fetches across all roots and
 	// windows in this syncer. Without it, four root workers times a
 	// four-chunk window offer sixteen simultaneous GETs at one peer
@@ -110,6 +118,9 @@ type BlobSyncer struct {
 	ticks    uint64
 	absent   map[uuid.UUID]int
 	live     func() []workload.Spec
+	// stageDir, when set, is the parent for raw-fallback staging
+	// directories. Empty derives it from the store (see stageRoot).
+	stageDir string
 }
 
 // Blob pull cadence mirrors the journal loop defaultPullInterval so blob
@@ -143,6 +154,126 @@ const blobPeerOrPortDefault = 8444
 // tag per replicated root pointing at its manifest JSON. Blob bytes
 // themselves are repo-independent on the wire.
 const blobSyncRepo = transport.BlobRepo
+
+// maxDiscoveredRawBytes caps the raw fallback for roots that were
+// merely discovered from peer tags (not wanted by any local spec).
+// Discovered pre-positioning of large artifacts can wait for a
+// wanted fetch at the full maxBlobRawBytes cap; the lower cap
+// bounds what one garbage-serving peer can force this node to
+// stream and stage per attempt for content nobody asked for.
+const maxDiscoveredRawBytes = 64 << 20
+
+// rawBackoffBase and rawBackoffMax bound the raw-fallback failure
+// backoff per (peer, root): 5s doubling to 5m, mirroring the
+// memberlist join backoff cadence.
+const (
+	rawBackoffBase = 5 * time.Second
+	rawBackoffMax  = 5 * time.Minute
+)
+
+// maxRawFailEntries caps tracked raw-failure keys; past the cap the
+// soonest-expiring entries evict on insert (see pruneRawFailLocked).
+const maxRawFailEntries = 1024
+
+// rawFailure tracks consecutive raw-fallback failures for one
+// (peer, root) key.
+type rawFailure struct {
+	failures int
+	nextOK   time.Time
+}
+
+// verifiedEntry is one verified-cache record: when the root was
+// proven complete, plus (for tag roots) the manifest digest and
+// chunk list parsed at verification time. Chunk presence on a
+// cache hit is checked against this list; the manifest digest
+// guards against a republished tag moving to another manifest.
+type verifiedEntry struct {
+	at     time.Time
+	chunks []string
+	dm     string
+}
+
+// maxVerifiedEntries bounds the verified cache. Past it, an insert
+// sweeps expired entries; live entries past the cap stay until
+// their TTL (the wanted set bounds them in practice).
+const maxVerifiedEntries = 1024
+
+// blobRawDelay returns the wait before the next raw attempt after
+// failures consecutive failures: base doubling capped at the max.
+func blobRawDelay(failures int) time.Duration {
+	d := rawBackoffBase
+	for i := 1; i < failures && d < rawBackoffMax; i++ {
+		d *= 2
+	}
+	if d > rawBackoffMax {
+		d = rawBackoffMax
+	}
+	return d
+}
+
+// rawFailKey encodes the backoff key for one peer and root.
+func rawFailKey(peer blobPeer, root string) string {
+	return peer.id.String() + "|" + root
+}
+
+// rawBackoffActive reports whether the raw fallback for
+// (peer, root) is still backing off from earlier failures.
+func (b *BlobSyncer) rawBackoffActive(peer blobPeer, root string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fail, ok := b.rawFail[rawFailKey(peer, root)]
+	return ok && time.Now().Before(fail.nextOK)
+}
+
+// pruneRawFailLocked enforces maxRawFailEntries, evicting the
+// soonest-expiring entries first (expired entries expire soonest
+// by construction) in one sort. The caller must hold b.mu.
+func (b *BlobSyncer) pruneRawFailLocked() {
+	excess := len(b.rawFail) - maxRawFailEntries
+	if excess <= 0 {
+		return
+	}
+	keys := make([]string, 0, len(b.rawFail))
+	for key := range b.rawFail {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, c string) int {
+		return b.rawFail[a].nextOK.Compare(b.rawFail[c].nextOK)
+	})
+	for _, key := range keys[:excess] {
+		delete(b.rawFail, key)
+	}
+}
+
+// noteRawFailure records one raw-fallback failure for
+// (peer, root), pushing its next attempt out by blobRawDelay. The
+// map is capped on insert: past maxRawFailEntries the
+// soonest-expiring entries evict even when every entry is still
+// backing off, so garbage-peer churn cannot grow it without bound.
+func (b *BlobSyncer) noteRawFailure(peer blobPeer, root string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rawFail == nil {
+		b.rawFail = make(map[string]*rawFailure)
+	}
+	key := rawFailKey(peer, root)
+	fail := b.rawFail[key]
+	if fail == nil {
+		fail = &rawFailure{}
+		b.rawFail[key] = fail
+	}
+	fail.failures++
+	fail.nextOK = time.Now().Add(blobRawDelay(fail.failures))
+	b.pruneRawFailLocked()
+}
+
+// noteRawSuccess clears the raw-fallback failure state for
+// (peer, root) after a verified raw fetch.
+func (b *BlobSyncer) noteRawSuccess(peer blobPeer, root string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.rawFail, rawFailKey(peer, root))
+}
 
 // blobFileRepo is the file artifact repo holding workload file bytes.
 // Blobs are repo-independent on the wire, so fetching via either repo
@@ -187,7 +318,8 @@ func New(store blobIface, members *peerdiscovery.MemberService, logger *logs.Log
 		wanted:   make(map[string]struct{}),
 		cursors:  newBlobCursorStore(nil),
 		absent:   make(map[uuid.UUID]int),
-		verified: make(map[string]time.Time),
+		verified: make(map[string]verifiedEntry),
+		rawFail:  make(map[string]*rawFailure),
 		chunkSem: make(chan struct{}, maxConcurrentChunkFetches),
 	}
 }
@@ -217,8 +349,11 @@ func (b *BlobSyncer) AttachCursorStore(kv *kvstore.KVStore) {
 	b.cursors.mu.Lock()
 	cloned := make(map[string]uint64, len(b.cursors.mem))
 	maps.Copy(cloned, b.cursors.mem)
+	clonedDM := make(map[string]string, len(b.cursors.memDM))
+	maps.Copy(clonedDM, b.cursors.memDM)
 	b.cursors.mu.Unlock()
 	next.mem = cloned
+	next.memDM = clonedDM
 	b.cursors = next
 }
 
@@ -251,7 +386,8 @@ func WantedFromSpecs(specs []workload.Spec) []string {
 			if !ok {
 				continue
 			}
-			if _, ok := seen[norm]; ok {
+			_, ok = seen[norm]
+			if ok {
 				continue
 			}
 			seen[norm] = struct{}{}
@@ -270,7 +406,8 @@ func WantedWithImages(specs []workload.Spec, imageDigests []string) []string {
 	seen := make(map[string]struct{}, len(files)+len(imageDigests))
 	var out []string
 	for _, digest := range files {
-		if _, ok := seen[digest]; ok {
+		_, ok := seen[digest]
+		if ok {
 			continue
 		}
 		seen[digest] = struct{}{}
@@ -281,7 +418,8 @@ func WantedWithImages(specs []workload.Spec, imageDigests []string) []string {
 		if !ok {
 			continue
 		}
-		if _, ok := seen[norm]; ok {
+		_, ok = seen[norm]
+		if ok {
 			continue
 		}
 		seen[norm] = struct{}{}
@@ -294,6 +432,9 @@ func WantedWithImages(specs []workload.Spec, imageDigests []string) []string {
 // Every tick lists members for tag discovery; fetch work is skipped
 // when there is nothing wanted or published.
 func (b *BlobSyncer) Run(ctx context.Context) {
+	// Reclaim staging dirs orphaned by a crashed previous process
+	// before the first tick stages anything new.
+	sweepStaleStageDirs(b.stageRoot(), time.Now(), blobStageMaxAge)
 	ticker := time.NewTicker(blobPullInterval)
 	defer ticker.Stop()
 	for {
@@ -315,7 +456,8 @@ func (b *BlobSyncer) Run(ctx context.Context) {
 // Call with file digests from WantedFromSpecs plus image config and
 // layers via WantedWithImages when known.
 func (b *BlobSyncer) Ensure(ctx context.Context, digests []string) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
 	}
 	if b.store == nil {
@@ -352,7 +494,8 @@ func (b *BlobSyncer) Ensure(ctx context.Context, digests []string) error {
 // serves both. It returns the roots still incomplete with last errors.
 func (b *BlobSyncer) EnsureRepoDigests(ctx context.Context, peers []blobPeer) map[string]error {
 	failed := make(map[string]error)
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return failed
 	}
 	if b.store == nil {
@@ -363,7 +506,13 @@ func (b *BlobSyncer) EnsureRepoDigests(ctx context.Context, peers []blobPeer) ma
 	if len(clean) == 0 {
 		return failed
 	}
-	return b.fetchWantedRoots(ctx, clean, peers)
+	// Repo-tagged roots are discovered, not wanted: raw fallback
+	// stays under the discovered cap (see maxDiscoveredRawBytes).
+	rawCaps := make(map[string]int64, len(clean))
+	for _, root := range clean {
+		rawCaps[root] = maxDiscoveredRawBytes
+	}
+	return b.fetchWantedRootsMode(ctx, clean, peers, rawCaps)
 }
 
 // collectRepoTags lists tags from both sync repos across peers. Each
@@ -452,7 +601,8 @@ func cleanDigests(digests []string) ([]string, error) {
 		if !ok {
 			return nil, fmt.Errorf("invalid blob digest %q", digest)
 		}
-		if _, ok := seen[norm]; ok {
+		_, ok = seen[norm]
+		if ok {
 			continue
 		}
 		seen[norm] = struct{}{}
@@ -533,7 +683,8 @@ func (b *BlobSyncer) pruneWantedLive(live map[string]struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for digest := range b.wanted {
-		if _, ok := live[digest]; !ok {
+		_, ok := live[digest]
+		if !ok {
 			delete(b.wanted, digest)
 		}
 	}
@@ -571,11 +722,13 @@ func currentPeerSet(peers []blobPeer) map[uuid.UUID]struct{} {
 // the current set and clears tracking for peers back in view.
 func (b *BlobSyncer) noteCursorPeers(cursorPeers []uuid.UUID, current map[uuid.UUID]struct{}) {
 	for _, peer := range cursorPeers {
-		if _, ok := current[peer]; ok {
+		_, ok := current[peer]
+		if ok {
 			delete(b.absent, peer)
 			continue
 		}
-		if _, ok := b.absent[peer]; !ok {
+		_, ok = b.absent[peer]
+		if !ok {
 			b.absent[peer] = 0
 		}
 	}
@@ -584,7 +737,8 @@ func (b *BlobSyncer) noteCursorPeers(cursorPeers []uuid.UUID, current map[uuid.U
 // advanceAbsent ages absent peers and drops ones back in view.
 func (b *BlobSyncer) advanceAbsent(current map[uuid.UUID]struct{}) {
 	for peer := range b.absent {
-		if _, ok := current[peer]; ok {
+		_, ok := current[peer]
+		if ok {
 			delete(b.absent, peer)
 			continue
 		}
@@ -707,12 +861,23 @@ func (b *BlobSyncer) tickBlobs(ctx context.Context) {
 	if !b.allWantedComplete(ctx, wanted) {
 		discovered = b.discoverRoots(ctx, peers)
 	}
-	work := b.selectTickWork(wanted, discovered)
+	wantedWork, discoveredWork := b.selectTickWork(wanted, discovered)
+	work := append(slices.Clone(wantedWork), discoveredWork...)
 	if len(work) == 0 {
 		return
 	}
 	b.bumpTicks()
-	failed := b.fetchWantedRoots(ctx, work, peers)
+	// Wanted roots may raw-fallback at the full cap; merely
+	// discovered roots raw-fallback only under the much lower
+	// discovered cap (see maxDiscoveredRawBytes).
+	rawCaps := make(map[string]int64, len(work))
+	for _, root := range wantedWork {
+		rawCaps[root] = maxBlobRawBytes
+	}
+	for _, root := range discoveredWork {
+		rawCaps[root] = maxDiscoveredRawBytes
+	}
+	failed := b.fetchWantedRootsMode(ctx, work, peers, rawCaps)
 	if len(failed) > 0 {
 		b.logger.Warn("blob tick incomplete",
 			logs.Int("missing", len(failed)),
@@ -748,20 +913,23 @@ func (b *BlobSyncer) allWantedComplete(ctx context.Context, wanted []string) boo
 	return true
 }
 
-// selectTickWork picks this tick's fetch list: all wanted digests
-// first (caller-demanded, never starved), then discovered tags up to
-// the per-tick cap with a rotating start for fairness. An oversized
-// wanted set rotates on its own so every entry converges.
-func (b *BlobSyncer) selectTickWork(wanted, discovered []string) []string {
+// selectTickWork picks this tick's fetch list, split by origin:
+// wanted digests first (caller-demanded, never starved), then
+// discovered tags up to the per-tick cap with a rotating start for
+// fairness. An oversized wanted set rotates on its own so every
+// entry converges. The split matters for raw-fallback policy:
+// wanted roots may fall back at the full cap, merely discovered
+// roots only under maxDiscoveredRawBytes.
+func (b *BlobSyncer) selectTickWork(wanted, discovered []string) (wantedWork, discoveredWork []string) {
 	offset := b.tickOffset()
 	if len(wanted) >= blobMaxRootsPerTick {
-		return rotateStrings(wanted, offset)[:blobMaxRootsPerTick]
+		return rotateStrings(wanted, offset)[:blobMaxRootsPerTick], nil
 	}
-	work := slices.Clone(wanted)
+	wantedWork = slices.Clone(wanted)
 	rest := difference(discovered, wanted)
 	rest = rotateStrings(rest, offset)
-	work = append(work, rest[:min(len(rest), blobMaxRootsPerTick-len(work))]...)
-	return work
+	discoveredWork = rest[:min(len(rest), blobMaxRootsPerTick-len(wantedWork))]
+	return wantedWork, discoveredWork
 }
 
 // difference returns discovered entries not already wanted, in order.
@@ -772,7 +940,8 @@ func difference(discovered, wanted []string) []string {
 	}
 	var out []string
 	for _, digest := range discovered {
-		if _, ok := inWanted[digest]; ok {
+		_, ok := inWanted[digest]
+		if ok {
 			continue
 		}
 		out = append(out, digest)
@@ -888,16 +1057,31 @@ func blobRegistryPort() int {
 	return port
 }
 
-// fetchWantedRoots fetches roots with a four worker pool. Workers start
-// staggered, and each root tries peers in an order rotated by the job
-// index so load spreads across peers instead of converging on the
-// sorted first peer. It returns the roots still incomplete with their
-// last errors.
+// blobJob is one queued root fetch with its raw-fallback cap
+// (zero means manifest-only for that root).
+type blobJob struct {
+	root   string
+	rawCap int64
+}
+
+// fetchWantedRoots fetches roots with a four worker pool at the
+// full raw-fallback cap. See fetchWantedRootsMode for per-root caps.
 func (b *BlobSyncer) fetchWantedRoots(ctx context.Context, wanted []string, peers []blobPeer) map[string]error {
+	return b.fetchWantedRootsMode(ctx, wanted, peers, nil)
+}
+
+// fetchWantedRootsMode fetches roots with a four worker pool.
+// Workers start staggered, and each root tries peers in an order
+// rotated by the job index so load spreads across peers instead of
+// converging on the sorted first peer. rawCaps bounds each root's
+// raw fallback (zero = manifest-only); a nil map allows the full
+// maxBlobRawBytes cap for every root. It returns the roots still
+// incomplete with their last errors.
+func (b *BlobSyncer) fetchWantedRootsMode(ctx context.Context, wanted []string, peers []blobPeer, rawCaps map[string]int64) map[string]error {
 	if len(wanted) == 0 || len(peers) == 0 {
 		return b.missingWithoutPeers(ctx, wanted)
 	}
-	jobs := make(chan string)
+	jobs := make(chan blobJob)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	failed := make(map[string]error)
@@ -913,10 +1097,14 @@ func (b *BlobSyncer) fetchWantedRoots(ctx context.Context, wanted []string, peer
 	go func() {
 		defer close(jobs)
 		for _, root := range wanted {
+			var rawCap int64 = maxBlobRawBytes
+			if rawCaps != nil {
+				rawCap = rawCaps[root]
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case jobs <- root:
+			case jobs <- blobJob{root: root, rawCap: rawCap}:
 			}
 		}
 	}()
@@ -948,16 +1136,19 @@ func (b *BlobSyncer) missingWithoutPeers(ctx context.Context, wanted []string) m
 // the job index so load spreads across peers instead of converging on
 // the sorted first peer. Start staggers by worker slot plus 0-200ms
 // jitter so restarts do not burst in lockstep.
-func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPeer, jobs <-chan string, mu *sync.Mutex, failed map[string]error, done map[string]struct{}) {
+func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPeer, jobs <-chan blobJob, mu *sync.Mutex, failed map[string]error, done map[string]struct{}) {
 	slept := false
 	index := 0
-	for root := range jobs {
-		if err := ctx.Err(); err != nil {
+	for job := range jobs {
+		root := job.root
+		err := ctx.Err()
+		if err != nil {
 			recordWorkerFailure(mu, failed, root, err)
 			return
 		}
 		if !slept {
-			if err := awaitWorkerStagger(ctx, worker); err != nil {
+			err := awaitWorkerStagger(ctx, worker)
+			if err != nil {
 				recordWorkerFailure(mu, failed, root, err)
 				return
 			}
@@ -965,7 +1156,7 @@ func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPee
 		}
 		ordered := rotateBlobPeers(peers, index)
 		index++
-		if b.fetchOneRoot(ctx, root, ordered) {
+		if b.fetchOneRootMode(ctx, root, ordered, job.rawCap) {
 			mu.Lock()
 			done[root] = struct{}{}
 			mu.Unlock()
@@ -999,10 +1190,12 @@ func markCancelledMissing(ctx context.Context, mu *sync.Mutex, failed map[string
 	mu.Lock()
 	defer mu.Unlock()
 	for _, root := range wanted {
-		if _, ok := done[root]; ok {
+		_, ok := done[root]
+		if ok {
 			continue
 		}
-		if _, ok := failed[root]; !ok {
+		_, ok = failed[root]
+		if !ok {
 			failed[root] = fmt.Errorf("blob %s: %w", root, ctx.Err())
 		}
 	}
@@ -1027,7 +1220,8 @@ func (b *BlobSyncer) markRootIncomplete(ctx context.Context, root string, ordere
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if _, ok := failed[root]; !ok {
+	_, ok := failed[root]
+	if !ok {
 		failed[root] = fmt.Errorf("blob %s still missing after %d peers", root, len(ordered))
 	}
 }
@@ -1050,9 +1244,17 @@ func rotateBlobPeers(peers []blobPeer, n int) []blobPeer {
 }
 
 // fetchOneRoot tries the local store first, then peers in order until
-// root is complete. Per peer failures stay debug level because the next
-// peer or tick retries them.
+// root is complete, allowing the raw fallback at the full cap. Per
+// peer failures stay debug level because the next peer or tick
+// retries them.
 func (b *BlobSyncer) fetchOneRoot(ctx context.Context, root string, peers []blobPeer) bool {
+	return b.fetchOneRootMode(ctx, root, peers, maxBlobRawBytes)
+}
+
+// fetchOneRootMode is fetchOneRoot with an explicit raw-fallback
+// cap (zero = manifest-only). Discovered roots pass
+// maxDiscoveredRawBytes; wanted roots pass maxBlobRawBytes.
+func (b *BlobSyncer) fetchOneRootMode(ctx context.Context, root string, peers []blobPeer, rawCap int64) bool {
 	complete, err := b.isComplete(ctx, root)
 	if err != nil {
 		b.logger.Warn("blob completeness check failed", logs.String("digest", root), logs.Error(err))
@@ -1062,10 +1264,11 @@ func (b *BlobSyncer) fetchOneRoot(ctx context.Context, root string, peers []blob
 		return true
 	}
 	for _, peer := range peers {
-		if err := ctx.Err(); err != nil {
+		err := ctx.Err()
+		if err != nil {
 			return false
 		}
-		fetchErr := b.fetchRootFromPeer(ctx, peer, root)
+		fetchErr := b.fetchRootFromPeerMode(ctx, peer, root, rawCap)
 		if fetchErr == nil {
 			b.clearRootCursors(peers, root)
 			return true
@@ -1106,19 +1309,32 @@ func (b *BlobSyncer) clearRootCursors(peers []blobPeer, root string) {
 	}
 }
 
-// fetchRootFromPeer serves root from one peer, preferring the published
-// manifest tag and falling back to the raw blob for untagged content.
-// Both errors join when neither serves.
-func (b *BlobSyncer) fetchRootFromPeer(ctx context.Context, peer blobPeer, root string) error {
+// fetchRootFromPeerMode serves root from one peer, preferring the
+// published manifest tag and falling back to the raw blob for
+// untagged content under rawCap (zero disables the fallback). Raw
+// failures back off per (peer, root): while backing off, the
+// fallback fails fast without streaming bytes from that peer
+// again. Both errors join when neither serves.
+func (b *BlobSyncer) fetchRootFromPeerMode(ctx context.Context, peer blobPeer, root string, rawCap int64) error {
 	tag := strings.TrimPrefix(root, "sha256:")
 	raw, dm, err := b.client.FetchManifestTag(ctx, peer.base, blobSyncRepo, tag)
 	if err == nil {
 		return b.fetchManifestRoot(ctx, peer, root, raw, dm)
 	}
 	manifestErr := err
-	err = b.fetchRawDigest(ctx, peer, root)
+	if rawCap <= 0 {
+		return fmt.Errorf("fetch root %s: %w", root, manifestErr)
+	}
+	if b.rawBackoffActive(peer, root) {
+		return fmt.Errorf("fetch root %s: raw fallback backing off: %w", root, manifestErr)
+	}
+	err = b.fetchRawDigest(ctx, peer, root, rawCap)
 	if err == nil {
+		b.noteRawSuccess(peer, root)
 		return nil
+	}
+	if ctx.Err() == nil {
+		b.noteRawFailure(peer, root)
 	}
 	return fmt.Errorf("fetch root %s: %w", root, errors.Join(manifestErr, err))
 }
@@ -1129,7 +1345,8 @@ func (b *BlobSyncer) fetchRootFromPeer(ctx context.Context, peer blobPeer, root 
 // peer. Alias tags (manifest root differs from the tag) prove by
 // content hash instead of root binding.
 func (b *BlobSyncer) fetchManifestRoot(ctx context.Context, peer blobPeer, root string, raw []byte, dm string) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
 	}
 	m, err := transport.ParseBlobManifest(raw)
@@ -1137,7 +1354,7 @@ func (b *BlobSyncer) fetchManifestRoot(ctx context.Context, peer blobPeer, root 
 		return fmt.Errorf("parse manifest: %w", err)
 	}
 	store := b.cursorStore()
-	start, serr := store.load(peer.id, root)
+	start, bound, serr := store.loadBound(peer.id, root, dm)
 	if serr != nil {
 		b.logger.Warn("blob cursor load failed, restarting blob",
 			logs.String("digest", root),
@@ -1145,21 +1362,17 @@ func (b *BlobSyncer) fetchManifestRoot(ctx context.Context, peer blobPeer, root 
 			logs.Error(serr),
 		)
 		start = 0
+		bound = false
 	}
-	// Cursor offsets bind to one chunk list. Root equality implies an
-	// identical chunk list outside a hash collision, so the saved offset
-	// stays valid only when roots match. A different root or a saved
-	// offset past the current chunk count resets to zero; HasRaw skips
-	// chunks already stored, so a regressive offset never rewinds real
-	// progress. Equal length alone never reuses the offset. Restarts log
+	// Cursor offsets bind to one manifest digest (dm), the exact
+	// chunk list they index. The same dm resumes mid-blob for true
+	// roots and alias tags alike (alias manifests previously reset
+	// every tick because their root differs from the tag). A
+	// different dm, a legacy unbound cursor, or no cursor restarts
+	// at zero; HasRaw skips chunks already stored regardless. An
+	// offset past the current chunk count also resets. Restarts log
 	// at Warn so a flapping cursor is visible.
-	if m.Root != root {
-		if start != 0 {
-			b.logger.Warn("blob cursor root changed, restarting blob",
-				logs.String("digest", root),
-				logs.String("peer_id", peer.id.String()),
-			)
-		}
+	if !bound {
 		start = 0
 	} else if start > uint64(len(m.Chunks)) {
 		b.logger.Warn("blob cursor past chunk count, restarting blob",
@@ -1168,7 +1381,7 @@ func (b *BlobSyncer) fetchManifestRoot(ctx context.Context, peer blobPeer, root 
 		)
 		start = 0
 	}
-	ferr := b.fetchMissingChunks(ctx, peer, m.Chunks[start:], start, root)
+	ferr := b.fetchMissingChunks(ctx, peer, m.Chunks[start:], start, root, dm)
 	if ferr != nil {
 		return ferr
 	}
@@ -1231,7 +1444,7 @@ const maxConcurrentChunkFetches = 8
 // verifies alias content before publishing, and isComplete hash
 // verifies all roots before reporting complete. Cursor access goes
 // through cursorStore so Attach cannot race the pointer swap.
-func (b *BlobSyncer) fetchMissingChunks(ctx context.Context, peer blobPeer, chunks []string, start uint64, root string) error {
+func (b *BlobSyncer) fetchMissingChunks(ctx context.Context, peer blobPeer, chunks []string, start uint64, root, dm string) error {
 	store := b.cursorStore()
 	for base := 0; base < len(chunks); base += chunkFetchWindow {
 		cerr := ctx.Err()
@@ -1243,7 +1456,7 @@ func (b *BlobSyncer) fetchMissingChunks(ctx context.Context, peer blobPeer, chun
 		if ferr != nil {
 			return ferr
 		}
-		serr := store.save(peer.id, root, start+uint64(end))
+		serr := store.saveBound(peer.id, root, dm, start+uint64(end))
 		if serr != nil {
 			return serr
 		}
@@ -1323,23 +1536,29 @@ func (b *BlobSyncer) storeOneChunk(ctx context.Context, peer blobPeer, chunk str
 }
 
 // fetchRawDigest converts untagged raw content into the chunked shape:
-// stream the bytes once, split into fixed pieces, store each, then
-// publish the alias manifest under the content tag plus the true root
-// tag. Pieces are at most ChunkSize and the manifest at most 16MB, so
-// PutRaw caps never trigger here; large blobs flow as chunks, not raw.
-// Later ticks and peers use the resumable chunked path. Pieces already
-// stored stay stored, so a retry only re-flows bytes, and the final
-// content hash proves the whole before anything publishes. On error the
-// stored prefix pieces remain for resume and stay idempotent; the
-// manifest and tags publish last only on success, so a partial prefix
-// never looks complete. No rollback is needed: leftover pieces are
-// content addressed and resume is idempotent.
-func (b *BlobSyncer) fetchRawDigest(ctx context.Context, peer blobPeer, root string) error {
-	if err := ctx.Err(); err != nil {
+// stream the bytes once, split into fixed pieces staged on disk,
+// verify the whole stream (FetchBlob hashes it against root), and
+// only then promote the pieces into the store and publish the
+// alias manifest under the content tag plus the true root tag.
+// Staging matters: a peer serving garbage for a wanted digest
+// fails the whole-stream hash at the end, and staging-then-
+// discarding means no garbage pieces ever reach the store, so a
+// retry cannot accumulate dead chunks on disk. A failure during
+// promotion (after verification) can leave a prefix of correct
+// pieces stored; they are content addressed, resume-idempotent,
+// and never look complete without the manifest. maxBytes caps the
+// stream (full cap for wanted roots, discovered cap otherwise).
+func (b *BlobSyncer) fetchRawDigest(ctx context.Context, peer blobPeer, root string, maxBytes int64) error {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
 	}
-	sw := newSplitWriter(ctx, b.store)
-	_, err := b.client.FetchBlob(ctx, peer.base, blobSyncRepo, root, sw, maxBlobRawBytes)
+	sw, err := newSplitWriter(ctx, b.store, b.stageRoot())
+	if err != nil {
+		return fmt.Errorf("stage raw %s: %w", root, err)
+	}
+	defer sw.discard()
+	_, err = b.client.FetchBlob(ctx, peer.base, blobSyncRepo, root, sw, maxBytes)
 	if err != nil {
 		return fmt.Errorf("fetch raw %s: %w", root, err)
 	}
@@ -1362,7 +1581,8 @@ func (b *BlobSyncer) fetchRawDigest(ctx context.Context, peer blobPeer, root str
 	if err != nil {
 		return fmt.Errorf("marshal manifest: %w", err)
 	}
-	if _, err := transport.ParseBlobManifest(raw); err != nil {
+	_, err = transport.ParseBlobManifest(raw)
+	if err != nil {
 		return fmt.Errorf("validate manifest: %w", err)
 	}
 	serr := b.store.PutRaw(ctx, dm, raw)
@@ -1480,7 +1700,8 @@ func (b *BlobSyncer) verifyTrueChunks(ctx context.Context, chunks []string) erro
 // same size file fails here even though HasBlob passes. Copy to discard
 // keeps memory flat.
 func (b *BlobSyncer) verifyTrueBlob(ctx context.Context, digest string) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
 	}
 	rc, _, oerr := b.store.OpenBlob(digest)
@@ -1498,22 +1719,148 @@ func (b *BlobSyncer) verifyTrueBlob(ctx context.Context, digest string) error {
 	return nil
 }
 
-// splitWriter splits one verified stream into fixed pieces and stores
-// each as it fills. Pieces verify individually by content digest on
-// store, and the transport layer proves the whole stream digest, so
-// the split needs no second pass.
-type splitWriter struct {
-	getCtx func() context.Context
-	store  blobIface
-	buf    []byte
-	chunks []string
-	total  int64
-	failed error
+// stagedPiece is one split piece held in the staging directory
+// until the whole stream verifies.
+type stagedPiece struct {
+	digest string
+	path   string
 }
 
-// newSplitWriter creates a splitter writing pieces to store.
-func newSplitWriter(ctx context.Context, store blobIface) *splitWriter {
-	return &splitWriter{getCtx: func() context.Context { return ctx }, store: store}
+// splitWriter splits one raw stream into fixed pieces staged in a
+// temp directory. Nothing reaches the store until finish promotes
+// the pieces, which fetchRawDigest calls only after FetchBlob has
+// verified the whole-stream digest; discard deletes the staging
+// directory so a garbage stream leaves nothing behind.
+type splitWriter struct {
+	getCtx   func() context.Context
+	store    blobIface
+	buf      []byte
+	stageDir string
+	pieces   []stagedPiece
+	seq      int
+	total    int64
+	failed   error
+}
+
+// blobStagePrefix names raw-fallback staging directories. The
+// orphan sweep only ever removes directories with this prefix.
+const blobStagePrefix = "concord-blob-stage-"
+
+// blobStageMaxAge bounds a staging directory's plausible life. A
+// raw fetch streams at most the 32 GiB raw cap; 24h is far beyond
+// any fetch, so older dirs are crash orphans, safe to sweep at
+// syncer startup.
+const blobStageMaxAge = 24 * time.Hour
+
+// SetStageDir pins the parent directory for raw-fallback staging.
+// Empty (the default) derives it from the store via stageRoot.
+func (b *BlobSyncer) SetStageDir(dir string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stageDir = dir
+}
+
+// stageRoot returns the parent directory for staging dirs, on the
+// same filesystem as the blob store so promotion never crosses
+// devices (and a full-/tmp staging copy never doubles peak disk
+// on a different volume than the store). Resolution order: an
+// explicit SetStageDir, then a store exposing Dir() string, then
+// the production registry store path
+// (UserConfigDir/concord/zot/blobs, mirroring registry.New; the
+// blob.Store type exposes no dir accessor, so peersync mirrors
+// the known production layout). Empty means the OS temp dir.
+func (b *BlobSyncer) stageRoot() string {
+	b.mu.Lock()
+	explicit := b.stageDir
+	b.mu.Unlock()
+	if explicit != "" {
+		return explicit
+	}
+	directoryStore, ok := b.store.(interface{ Dir() string })
+	if ok {
+		dir := directoryStore.Dir()
+		if dir != "" {
+			return dir
+		}
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "concord", "zot", "blobs")
+}
+
+// sweepStaleStageDirs removes concord-blob-stage-* directories
+// under root older than maxAge and returns how many it removed.
+// Only the syncer's own prefix is touched; a missing root, unreadable
+// entries, and fresh dirs are left alone. It runs at syncer startup
+// (Run) to reclaim orphans from a crashed previous process; a fetch
+// in flight is far younger than maxAge, so live staging is safe.
+func sweepStaleStageDirs(root string, now time.Time, maxAge time.Duration) int {
+	if root == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if !strings.HasPrefix(entry.Name(), blobStagePrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) <= maxAge {
+			continue
+		}
+		err = os.RemoveAll(filepath.Join(root, entry.Name()))
+		if err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+// newSplitWriter creates a splitter staging pieces in a fresh temp
+// directory under stageRoot (the blob store filesystem), or the OS
+// temp dir when stageRoot is empty. The caller must discard or
+// finish it to clean up.
+func newSplitWriter(ctx context.Context, store blobIface, stageRoot string) (*splitWriter, error) {
+	var dir string
+	var err error
+	if stageRoot != "" {
+		err = os.MkdirAll(stageRoot, 0o700)
+		if err != nil {
+			return nil, fmt.Errorf("create blob staging parent: %w", err)
+		}
+		dir, err = os.MkdirTemp(stageRoot, blobStagePrefix+"*")
+	} else {
+		dir, err = os.MkdirTemp("", blobStagePrefix+"*")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create blob staging dir: %w", err)
+	}
+	return &splitWriter{
+		getCtx:   func() context.Context { return ctx },
+		store:    store,
+		stageDir: dir,
+	}, nil
+}
+
+// discard removes the staging directory and every staged piece.
+// It is idempotent: finishing already cleaned up.
+func (w *splitWriter) discard() {
+	if w.stageDir == "" {
+		return
+	}
+	_ = os.RemoveAll(w.stageDir) //nolint:errcheck // best-effort staging cleanup
+	w.stageDir = ""
 }
 
 // Write buffers p and stores every filled piece. Store errors stick:
@@ -1523,13 +1870,15 @@ func (w *splitWriter) Write(p []byte) (int, error) {
 		return 0, w.failed
 	}
 	ctx := w.getCtx()
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		w.failed = fmt.Errorf("context cancelled: %w", err)
 		return 0, w.failed
 	}
 	w.buf = append(w.buf, p...)
 	for len(w.buf) >= blob.ChunkSize {
-		if err := w.flushPiece(ctx, w.buf[:blob.ChunkSize]); err != nil {
+		err := w.flushPiece(ctx, w.buf[:blob.ChunkSize])
+		if err != nil {
 			w.failed = err
 			return 0, err
 		}
@@ -1538,55 +1887,105 @@ func (w *splitWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// flushPiece stores one full piece under its content digest.
+// flushPiece stages one full piece in the staging directory
+// under its content digest. Promotion to the store happens in
+// finish, after whole-stream verification.
 func (w *splitWriter) flushPiece(ctx context.Context, piece []byte) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
 	}
 	sum := sha256.Sum256(piece)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
-	err := w.store.PutRaw(ctx, digest, piece)
+	path := filepath.Join(w.stageDir, fmt.Sprintf("%06d", w.seq))
+	w.seq++
+	err = os.WriteFile(path, piece, 0o600)
 	if err != nil {
-		return fmt.Errorf("store piece %s: %w", digest, err)
+		return fmt.Errorf("stage piece %s: %w", digest, err)
 	}
-	w.chunks = append(w.chunks, digest)
+	w.pieces = append(w.pieces, stagedPiece{digest: digest, path: path})
 	w.total += int64(len(piece))
 	return nil
 }
 
-// finish stores the final partial piece and reports the chunk list and
-// total size. Empty input yields no chunks and total zero, which the
-// manifest validation accepts as the empty blob.
+// finish stages the final partial piece, promotes every staged
+// piece into the store, cleans the staging directory, and reports
+// the chunk list and total size. Empty input yields no chunks and
+// total zero, which the manifest validation accepts as the empty
+// blob. A promotion failure mid-way leaves earlier pieces stored
+// (correct bytes, content addressed); the manifest never
+// published, so nothing looks complete.
 func (w *splitWriter) finish(ctx context.Context) ([]string, int64, error) {
 	if w.failed != nil {
+		w.discard()
 		return nil, 0, w.failed
 	}
 	if len(w.buf) > 0 {
-		if err := w.flushPiece(ctx, w.buf); err != nil {
+		err := w.flushPiece(ctx, w.buf)
+		if err != nil {
 			w.failed = err
+			w.discard()
 			return nil, 0, err
 		}
 		w.buf = nil
 	}
-	return w.chunks, w.total, nil
+	chunks := make([]string, 0, len(w.pieces))
+	for _, piece := range w.pieces {
+		err := ctx.Err()
+		if err != nil {
+			w.discard()
+			return nil, 0, fmt.Errorf("context cancelled: %w", err)
+		}
+		data, err := os.ReadFile(piece.path)
+		if err != nil {
+			w.discard()
+			return nil, 0, fmt.Errorf("read staged piece %s: %w", piece.digest, err)
+		}
+		err = w.store.PutRaw(ctx, piece.digest, data)
+		if err != nil {
+			w.discard()
+			return nil, 0, fmt.Errorf("store piece %s: %w", piece.digest, err)
+		}
+		// Free the staged copy as soon as its piece lands in the
+		// store: peak staging shrinks to the not-yet-promoted
+		// remainder instead of holding a full second copy of the
+		// whole blob beside the store until the end.
+		_ = os.Remove(piece.path) //nolint:errcheck // best-effort per-piece freed space; discard cleans the rest
+		chunks = append(chunks, piece.digest)
+	}
+	w.discard()
+	return chunks, w.total, nil
 }
 
 // isComplete reports whether digest needs no fetch, serving
 // process-cached verifications while the store still holds the blob.
+// A cancelled context fails before the cache is consulted, so a
+// cancelled caller never reports a cached success. Expired entries
+// sweep only on insert, and only once the cache passes
+// maxVerifiedEntries, so a cache hit never pays an O(n) map walk;
+// entries still expire individually on lookup by TTL.
 func (b *BlobSyncer) isComplete(ctx context.Context, digest string) (bool, error) {
+	err := ctx.Err()
+	if err != nil {
+		return false, fmt.Errorf("context cancelled: %w", err)
+	}
+	now := time.Now()
 	b.mu.Lock()
-	verifiedAt, cached := b.verified[digest]
+	entry, cached := b.verified[digest]
 	b.mu.Unlock()
-	if cached && time.Since(verifiedAt) < verifiedRootTTL && b.hasVerifiedPresence(digest) {
+	if cached && now.Sub(entry.at) < verifiedRootTTL && b.hasVerifiedPresence(digest, entry) {
 		return true, nil
 	}
-	complete, err := b.isCompleteUncached(ctx, digest)
+	complete, chunks, dm, err := b.isCompleteUncached(ctx, digest)
 	b.mu.Lock()
 	if complete && err == nil {
 		if b.verified == nil {
-			b.verified = make(map[string]time.Time)
+			b.verified = make(map[string]verifiedEntry)
 		}
-		b.verified[digest] = time.Now()
+		if len(b.verified) > maxVerifiedEntries {
+			b.sweepVerifiedLocked(time.Now())
+		}
+		b.verified[digest] = verifiedEntry{at: time.Now(), chunks: chunks, dm: dm}
 	} else {
 		delete(b.verified, digest)
 	}
@@ -1594,17 +1993,46 @@ func (b *BlobSyncer) isComplete(ctx context.Context, digest string) (bool, error
 	return complete, err
 }
 
+// sweepVerifiedLocked deletes expired verified-cache entries. The
+// caller must hold b.mu. It runs only on insert past the cache cap.
+func (b *BlobSyncer) sweepVerifiedLocked(now time.Time) {
+	for digest, entry := range b.verified {
+		if now.Sub(entry.at) >= verifiedRootTTL {
+			delete(b.verified, digest)
+		}
+	}
+}
+
 // hasVerifiedPresence reports whether the store still holds a
 // cached-verified root in any representation: chunked manifest,
-// raw blob, or a tag resolving to a stored manifest. Peer-fetched
-// chunked roots live only in the last form, so HasBlob on the root
-// alone would miss every cache hit for them.
-func (b *BlobSyncer) hasVerifiedPresence(digest string) bool {
+// raw blob, or a tag resolving to a stored manifest whose chunks
+// are all present. Peer-fetched chunked roots live only in the
+// last form, so HasBlob on the root alone would miss every cache
+// hit for them; checking only the manifest's presence would miss
+// a chunk deleted after verification, so the chunk list is
+// checked too (content re-verification still happens at TTL
+// expiry via isCompleteUncached).
+func (b *BlobSyncer) hasVerifiedPresence(digest string, entry verifiedEntry) bool {
 	if b.store.HasBlob(digest) || b.store.HasRaw(digest) {
 		return true
 	}
 	dm, ok := b.store.ResolveTag(blobSyncRepo, strings.TrimPrefix(digest, "sha256:"))
-	return ok && b.store.HasRaw(dm)
+	if !ok || !b.store.HasRaw(dm) {
+		return false
+	}
+	// Cached chunk list: reuse it when the tag still resolves to
+	// the manifest verified earlier, skipping the GetRaw manifest
+	// read and reparse per call. Chunk presence is still statted
+	// per call, so a deleted chunk misses here. A moved tag falls
+	// through to the manifest load below.
+	if len(entry.chunks) > 0 && entry.dm == dm {
+		return b.haveAllChunks(entry.chunks)
+	}
+	m, present, err := b.loadTagManifest(dm)
+	if err != nil || !present {
+		return false
+	}
+	return b.haveAllChunks(m.Chunks)
 }
 
 // verifiedRootTTL bounds how long a cached verification is trusted
@@ -1621,42 +2049,60 @@ const verifiedRootTTL = 5 * time.Minute
 // surfaces it instead of retrying as silent incomplete; tick callers log
 // warn once per tick and retry next tick. Error text for corrupt
 // manifests changed from silent incomplete to surfaced decode failure.
-func (b *BlobSyncer) isCompleteUncached(ctx context.Context, digest string) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, fmt.Errorf("context cancelled: %w", err)
+func (b *BlobSyncer) isCompleteUncached(ctx context.Context, digest string) (bool, []string, string, error) {
+	err := ctx.Err()
+	if err != nil {
+		return false, nil, "", fmt.Errorf("context cancelled: %w", err)
 	}
 	if b.store.HasBlob(digest) {
-		if err := b.verifyTrueBlob(ctx, digest); err != nil {
-			return false, err
+		err := b.verifyTrueBlob(ctx, digest)
+		if err != nil {
+			return false, nil, "", err
 		}
-		return true, nil
+		return true, nil, "", nil
 	}
 	if b.store.HasRaw(digest) {
-		if _, err := b.store.GetRaw(digest); err != nil {
-			return false, fmt.Errorf("verify raw %s: %w", digest, err)
+		_, err := b.store.GetRaw(digest)
+		if err != nil {
+			return false, nil, "", fmt.Errorf("verify raw %s: %w", digest, err)
 		}
-		return true, nil
+		return true, nil, "", nil
 	}
 	dm, ok := b.store.ResolveTag(blobSyncRepo, strings.TrimPrefix(digest, "sha256:"))
 	if !ok {
-		return false, nil
+		return false, nil, "", nil
 	}
-	return b.isTagComplete(ctx, digest, dm)
+	complete, chunks, err := b.isTagComplete(ctx, digest, dm)
+	if err != nil {
+		return false, nil, "", err
+	}
+	if !complete {
+		return false, nil, "", nil
+	}
+	return true, chunks, dm, nil
 }
 
-// isTagComplete verifies a tag resolved manifest for digest.
-func (b *BlobSyncer) isTagComplete(ctx context.Context, digest, dm string) (bool, error) {
+// isTagComplete verifies a tag resolved manifest for digest and
+// returns its chunk list on success, for the verified cache.
+func (b *BlobSyncer) isTagComplete(ctx context.Context, digest, dm string) (bool, []string, error) {
 	m, ok, err := b.loadTagManifest(dm)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if !ok {
-		return false, nil
+		return false, nil, nil
 	}
 	if !b.haveAllChunks(m.Chunks) {
-		return false, nil
+		return false, nil, nil
 	}
-	return b.verifyTagContent(ctx, digest, m)
+	complete, err := b.verifyTagContent(ctx, digest, m)
+	if err != nil {
+		return false, nil, err
+	}
+	if !complete {
+		return false, nil, nil
+	}
+	return true, m.Chunks, nil
 }
 
 // loadTagManifest reads and validates the stored manifest dm. It
@@ -1693,12 +2139,14 @@ func (b *BlobSyncer) haveAllChunks(chunks []string) bool {
 // by chunk hash.
 func (b *BlobSyncer) verifyTagContent(ctx context.Context, digest string, m BlobManifest) (bool, error) {
 	if m.Root != digest {
-		if err := verifyBlobContent(ctx, b.store, m.Chunks, digest); err != nil {
+		err := verifyBlobContent(ctx, b.store, m.Chunks, digest)
+		if err != nil {
 			return false, err
 		}
 		return true, nil
 	}
-	if err := b.verifyTrueChunks(ctx, m.Chunks); err != nil {
+	err := b.verifyTrueChunks(ctx, m.Chunks)
+	if err != nil {
 		return false, err
 	}
 	return true, nil

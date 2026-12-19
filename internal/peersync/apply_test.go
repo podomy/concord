@@ -17,6 +17,22 @@ import (
 	"github.com/podomy/concord/internal/workload"
 )
 
+// A nil byID index fails loudly instead of panicking, and
+// records nothing.
+func TestApplyEventsNilByID(t *testing.T) {
+	t.Parallel()
+
+	j := &memJournal{}
+	ev := journal.NewEvent(uuid.New(), "test.event", json.RawMessage(`{}`))
+	n, err := ApplyEvents(context.Background(), j, nil, nil, []journal.Event{ev})
+	if err == nil {
+		t.Fatal("expected error for nil byID index")
+	}
+	if n != 0 || len(j.events) != 0 {
+		t.Fatalf("nil byID apply: n=%d len=%d, want nothing recorded", n, len(j.events))
+	}
+}
+
 // ApplyEvents skips ids already in the index and records new ones once.
 func TestApplyEventsIdempotent(t *testing.T) {
 	t.Parallel()

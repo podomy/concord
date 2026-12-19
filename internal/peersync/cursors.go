@@ -32,19 +32,39 @@ func (c cursorSet) lookup(peer uuid.UUID) string {
 	return c[peer]
 }
 
-// advance moves peer's cursor to next, unless next is empty. An empty
-// NextCursor means the peer had nothing new, so the stored cursor
-// must be kept, never cleared. It reports whether the cursor moved.
-// It is intentionally not monotonic: cursors are opaque UUIDs with no
-// order, so a backward check is impossible here. Safety comes from the
-// server binding NextCursor to the last event ID plus the replay break
-// in applyPage and the maxPagesPerTick cap, which bound any replay to
-// already-seen pages.
-func (c cursorSet) advance(peer uuid.UUID, next string) bool {
+// validCursor reports the canonical form of a sync cursor. The
+// production contract is a UUID string: the transport client
+// validates every NextCursor parses as a UUID and, when events are
+// present, binds it to the last event ID (see
+// transport.validateSyncResponse), and the server binds its
+// NextCursor the same way. Empty and nil-UUID cursors name no
+// position. Anything else is malformed and never stored.
+func validCursor(next string) (string, bool) {
 	if next == "" {
+		return "", false
+	}
+	id, err := uuid.Parse(next)
+	if err != nil || id == uuid.Nil {
+		return "", false
+	}
+	return id.String(), true
+}
+
+// advance moves peer's cursor to next, unless next is empty or not
+// a valid cursor. An empty NextCursor means the peer had nothing
+// new, so the stored cursor must be kept, never cleared; a
+// malformed cursor likewise never overwrites a good one. It reports
+// whether the cursor moved. It is intentionally not monotonic:
+// cursors are opaque UUIDs with no order, so a backward check is
+// impossible here. Safety comes from the server binding NextCursor
+// to the last event ID plus the replay break in applyPage and the
+// maxPagesPerTick cap, which bound any replay to already-seen pages.
+func (c cursorSet) advance(peer uuid.UUID, next string) bool {
+	canonical, ok := validCursor(next)
+	if !ok {
 		return false
 	}
-	c[peer] = next
+	c[peer] = canonical
 	return true
 }
 
@@ -93,7 +113,14 @@ func (s *cursorStore) load() (cursorSet, error) {
 			if err != nil {
 				return fmt.Errorf("parse peer id: %w", err)
 			}
-			cursors[id] = string(v)
+			// Malformed persisted cursors drop silently: a
+			// corrupt or pre-validation entry must not wedge
+			// restart (first contact re-pulls from empty and
+			// idempotent apply absorbs the overlap).
+			canonical, ok := validCursor(string(v))
+			if ok {
+				cursors[id] = canonical
+			}
 			return nil
 		})
 	})
@@ -108,6 +135,10 @@ func (s *cursorStore) load() (cursorSet, error) {
 // runs ahead of applied state. A failed save costs only a future
 // re-pull; idempotent apply absorbs the overlap.
 func (s *cursorStore) save(peer uuid.UUID, cursor string) error {
+	canonical, ok := validCursor(cursor)
+	if !ok {
+		return fmt.Errorf("save invalid sync cursor %q", cursor)
+	}
 	key, err := peer.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("serialization: %w", err)
@@ -117,7 +148,7 @@ func (s *cursorStore) save(peer uuid.UUID, cursor string) error {
 		if berr != nil {
 			return fmt.Errorf("kv bucket creation: %w", berr)
 		}
-		perr := b.Put(key, []byte(cursor))
+		perr := b.Put(key, []byte(canonical))
 		if perr != nil {
 			return fmt.Errorf("kv put: %w", perr)
 		}

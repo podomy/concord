@@ -63,8 +63,10 @@ type MemberSource interface {
 //
 // Hints wake the loop early. A hint carries a journal tip observed on the
 // hint bus and triggers the same pullTick as the ticker. Hints are
-// advisory: a nil channel disables them and the ticker still converges.
-// The loop stays single threaded, so cursors need no locking.
+// advisory: a nil channel disables them and the ticker still converges,
+// and a closed channel disables them the same way (receiving from a
+// closed channel would otherwise spin). The loop stays single
+// threaded, so cursors need no locking.
 func RunPullLoop(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -77,6 +79,25 @@ func RunPullLoop(
 	cursorStore CursorStore,
 	hintCh <-chan hints.Hint,
 ) {
+	runPullLoop(ctx, logger, selfID, members, syncer, j, views, byID, cursorStore, hintCh, defaultPullInterval)
+}
+
+// runPullLoop is RunPullLoop with an injectable tick interval so
+// tests can make the ticker deterministic instead of racing the
+// real 5s cadence.
+func runPullLoop(
+	ctx context.Context,
+	logger *logs.Logger,
+	selfID uuid.UUID,
+	members MemberSource,
+	syncer PeerSync,
+	j journal.Journal,
+	views []journalview.View,
+	byID EventByID,
+	cursorStore CursorStore,
+	hintCh <-chan hints.Hint,
+	interval time.Duration,
+) {
 	previous := map[uuid.UUID]peerdiscovery.Node{}
 	cursors := newCursorSet()
 	if cursorStore != nil {
@@ -87,7 +108,10 @@ func RunPullLoop(
 			cursors = loaded
 		}
 	}
-	ticker := time.NewTicker(defaultPullInterval)
+	if interval <= 0 {
+		interval = defaultPullInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	port := parsePortOrDefault(transport.Port)
@@ -105,7 +129,14 @@ func RunPullLoop(
 		select {
 		case <-ctx.Done():
 			return
-		case h := <-hintCh:
+		case h, ok := <-hintCh:
+			if !ok {
+				// Closed hint channel: disable the case (a nil
+				// channel never fires) instead of spinning on
+				// zero-value hints. The ticker still converges.
+				hintCh = nil
+				continue
+			}
 			previous = handleHint(ctx, logger, selfID, members, state, previous, h)
 		case <-ticker.C:
 			previous = pullTick(ctx, logger, selfID, members, state, previous)
@@ -131,7 +162,9 @@ func handleHint(
 	if h.Origin == selfID {
 		return previous
 	}
-	if h.Tip != uuid.Nil {
+	// A nil byID index (tests, minimal wiring) cannot prove the tip
+	// known, so the hint fails open to a pull like a lookup error.
+	if h.Tip != uuid.Nil && state.byID != nil {
 		known, err := state.byID.Get(ctx, h.Tip)
 		if err == nil && known != nil {
 			return previous
@@ -248,7 +281,8 @@ func pullPeriodic(
 		if member.State != peerdiscovery.NodeStateAlive {
 			continue
 		}
-		if _, ok := attemptedThisTick[id]; ok {
+		_, ok := attemptedThisTick[id]
+		if ok {
 			continue
 		}
 		syncOne(ctx, logger, state, member)
@@ -350,7 +384,14 @@ func applyPage(
 		}
 	}
 
-	if res.NextCursor == req.Cursor || len(res.Events) < defaultSyncLimit {
+	// Echo detection compares canonical cursor forms: a peer may
+	// echo the request cursor in a non-canonical UUID spelling
+	// (upper case), which string equality would miss and loop on
+	// the same full page until the page cap.
+	nextCanon, nextOK := validCursor(res.NextCursor)
+	reqCanon, reqOK := validCursor(req.Cursor)
+	echoed := nextOK && reqOK && nextCanon == reqCanon
+	if echoed || len(res.Events) < defaultSyncLimit {
 		return newEvents, true, nil
 	}
 	return newEvents, false, nil

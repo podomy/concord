@@ -56,10 +56,11 @@ func TestCursorStoreSaveLoadRoundtrip(t *testing.T) {
 
 	cursorStore := testCursorStore(t)
 	a, b := uuid.New(), uuid.New()
-	if err := cursorStore.save(a, "mark-a"); err != nil {
+	markA, markB := uuid.NewString(), uuid.NewString()
+	if err := cursorStore.save(a, markA); err != nil {
 		t.Fatal(err)
 	}
-	if err := cursorStore.save(b, "mark-b"); err != nil {
+	if err := cursorStore.save(b, markB); err != nil {
 		t.Fatal(err)
 	}
 
@@ -67,7 +68,7 @@ func TestCursorStoreSaveLoadRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.lookup(a) != "mark-a" || got.lookup(b) != "mark-b" {
+	if got.lookup(a) != markA || got.lookup(b) != markB {
 		t.Fatalf("loaded = %v", got)
 	}
 }
@@ -78,18 +79,19 @@ func TestCursorStoreOverwriteAndRemove(t *testing.T) {
 
 	cursorStore := testCursorStore(t)
 	peer := uuid.New()
-	if err := cursorStore.save(peer, "old"); err != nil {
+	oldMark, newMark := uuid.NewString(), uuid.NewString()
+	if err := cursorStore.save(peer, oldMark); err != nil {
 		t.Fatal(err)
 	}
-	if err := cursorStore.save(peer, "new"); err != nil {
+	if err := cursorStore.save(peer, newMark); err != nil {
 		t.Fatal(err)
 	}
 	got, err := cursorStore.load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.lookup(peer) != "new" {
-		t.Fatalf("cursor = %q, want new", got.lookup(peer))
+	if got.lookup(peer) != newMark {
+		t.Fatalf("cursor = %q, want %q", got.lookup(peer), newMark)
 	}
 	if err := cursorStore.remove(peer); err != nil {
 		t.Fatal(err)
@@ -103,6 +105,43 @@ func TestCursorStoreOverwriteAndRemove(t *testing.T) {
 	}
 	if _, ok := got[peer]; ok {
 		t.Fatal("removed peer still present")
+	}
+}
+
+// Advance and save accept only UUID-shaped cursors (the transport
+// contract): garbage, empty, and nil-UUID values never overwrite a
+// good cursor, and valid non-canonical forms store canonicalized.
+func TestCursorValidationRejectsMalformed(t *testing.T) {
+	t.Parallel()
+
+	peer := uuid.New()
+	set := newCursorSet()
+	good := uuid.New()
+	if !set.advance(peer, good.String()) {
+		t.Fatal("advance valid cursor refused")
+	}
+	for _, bad := range []string{"", "mark-a", uuid.Nil.String(), "not-a-uuid-at-all", good.String() + "x"} {
+		if set.advance(peer, bad) {
+			t.Fatalf("advance(%q) accepted, want rejection", bad)
+		}
+		if set.lookup(peer) != good.String() {
+			t.Fatalf("cursor after advance(%q) = %q, want unchanged %q", bad, set.lookup(peer), good.String())
+		}
+	}
+	// Non-canonical valid UUID forms canonicalize on store.
+	other := uuid.New()
+	if !set.advance(peer, "{"+other.String()+"}") {
+		t.Fatal("advance braced UUID refused")
+	}
+	if set.lookup(peer) != other.String() {
+		t.Fatalf("canonical cursor = %q, want %q", set.lookup(peer), other.String())
+	}
+
+	store := testCursorStore(t)
+	for _, bad := range []string{"", "mark-a", uuid.Nil.String()} {
+		if err := store.save(peer, bad); err == nil {
+			t.Fatalf("save(%q) succeeded, want error", bad)
+		}
 	}
 }
 

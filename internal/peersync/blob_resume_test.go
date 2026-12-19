@@ -5,12 +5,15 @@ package peersync
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -395,8 +398,9 @@ func TestBlobFetchMissingChunksWindowedResume(t *testing.T) {
 	}
 	bad := resumePeer(t, storeA, m.Chunks, 6, nil)
 	syncer := New(storeB, nil, nil)
+	dm := mustManifestDigest(t, storeA, root)
 
-	err := syncer.fetchMissingChunks(ctx, bad, m.Chunks, 0, root)
+	err := syncer.fetchMissingChunks(ctx, bad, m.Chunks, 0, root, dm)
 	if err == nil {
 		t.Fatal("expected fetch error from flaky peer at chunk 6")
 	}
@@ -415,7 +419,7 @@ func TestBlobFetchMissingChunksWindowedResume(t *testing.T) {
 	}
 
 	good := testPeer(t, storeA)
-	ferr := syncer.fetchMissingChunks(ctx, good, m.Chunks[next:], next, root)
+	ferr := syncer.fetchMissingChunks(ctx, good, m.Chunks[next:], next, root, dm)
 	if ferr != nil {
 		t.Fatalf("resume fetch: %v", ferr)
 	}
@@ -430,6 +434,185 @@ func TestBlobFetchMissingChunksWindowedResume(t *testing.T) {
 		if !storeB.HasRaw(c) {
 			t.Fatalf("chunk %s missing after resume", c)
 		}
+	}
+}
+
+// mustManifestDigest resolves the manifest digest published
+// under root's tag in store, failing the test when absent.
+func mustManifestDigest(t *testing.T, store *blob.Store, root string) string {
+	t.Helper()
+	dm, ok := store.ResolveTag(transport.BlobRepo, strings.TrimPrefix(root, "sha256:"))
+	if !ok {
+		t.Fatalf("no manifest tag for %s", root)
+	}
+	return dm
+}
+
+// publishAliasManifest stores data's chunks and true-root
+// manifest in store, publishes the manifest under the alias
+// (content-digest) tag, and returns the alias, the manifest
+// digest, and the split manifest.
+func publishAliasManifest(t *testing.T, store *blob.Store, data []byte) (string, string, blob.Manifest) {
+	t.Helper()
+	ctx := context.Background()
+	chunks, m := blob.Split(data)
+	dataSum := sha256.Sum256(data)
+	alias := "sha256:" + hex.EncodeToString(dataSum[:])
+	rawManifest, err := json.Marshal(m) //nolint:errchkjson // fixed struct shape
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	manifestSum := sha256.Sum256(rawManifest)
+	dm := "sha256:" + hex.EncodeToString(manifestSum[:])
+	for i, piece := range chunks {
+		if err := store.PutRaw(ctx, m.Chunks[i], piece); err != nil {
+			t.Fatalf("PutRaw chunk %d: %v", i, err)
+		}
+	}
+	if err := store.PutRaw(ctx, dm, rawManifest); err != nil {
+		t.Fatalf("PutRaw manifest: %v", err)
+	}
+	if err := store.PutTag(blobSyncRepo, strings.TrimPrefix(alias, "sha256:"), dm); err != nil {
+		t.Fatalf("PutTag alias: %v", err)
+	}
+	return alias, dm, m
+}
+
+// seedLocalChunks copies the listed chunk indexes from src to dst.
+func seedLocalChunks(t *testing.T, src, dst *blob.Store, m blob.Manifest, indexes []int) {
+	t.Helper()
+	ctx := context.Background()
+	for _, idx := range indexes {
+		digest := m.Chunks[idx]
+		buf, err := src.GetRaw(digest)
+		if err != nil {
+			t.Fatalf("GetRaw chunk %d: %v", idx, err)
+		}
+		if err := dst.PutRaw(ctx, digest, buf); err != nil {
+			t.Fatalf("PutRaw chunk %d: %v", idx, err)
+		}
+	}
+}
+
+// chunkCountingRegistry serves a store like blobTestRegistry but
+// counts blob GETs per digest so resume tests can prove which
+// chunks were (not) fetched.
+type chunkCountingRegistry struct {
+	store *blob.Store
+	mu    sync.Mutex
+	gets  map[string]int
+}
+
+// ServeHTTP routes one counting registry request.
+func (s *chunkCountingRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rest, ok := testBlobRest(w, r)
+	if !ok {
+		return
+	}
+	dispatchTestServe(w, rest,
+		func(digest string) { s.serveCountingBlob(w, digest) },
+		func(tag string) { serveRegistryManifest(w, s.store, tag) },
+		func() { serveResumeTagsFor(w, s.store) },
+	)
+}
+
+// serveCountingBlob answers one blob GET and counts it.
+func (s *chunkCountingRegistry) serveCountingBlob(w http.ResponseWriter, digest string) {
+	s.mu.Lock()
+	if s.gets == nil {
+		s.gets = make(map[string]int)
+	}
+	s.gets[digest]++
+	s.mu.Unlock()
+	data, err := s.store.GetRaw(digest)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data) //nolint:errcheck,gosec // test writes store bytes, no XSS sink
+}
+
+// getsFor returns how many blob GETs digest received.
+func (s *chunkCountingRegistry) getsFor(digest string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gets[digest]
+}
+
+// serveResumeTagsFor answers the tag listing for store.
+func serveResumeTagsFor(w http.ResponseWriter, store *blob.Store) {
+	body, err := json.Marshal(map[string]any{"name": transport.BlobRepo, "tags": store.ListTags(transport.BlobRepo)})
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body) //nolint:errcheck // test stub
+}
+
+// Alias-manifest resume: the cursor is bound to the manifest
+// digest (dm), so a resume for an alias tag (manifest root != tag
+// root) keeps its offset instead of resetting to chunk zero every
+// tick. Proven by a deliberately missing prefix chunk: with the
+// cursor retained at chunk 4, the missing chunk 2 is never
+// re-fetched and the fetch fails missing-chunk instead of
+// silently rewinding; once chunk 2 is restored locally, the same
+// cursor finishes and publishes the alias tag.
+func TestBlobAliasResumeCursorBoundToManifest(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	data := testBlobData(8*blob.ChunkSize + 123)
+	// Publish the true-root manifest under the alias (content)
+	// tag, the shape raw conversion produces.
+	alias, dm, m := publishAliasManifest(t, storeA, data)
+	if m.Root == alias {
+		t.Fatal("test setup: alias equals true root, not an alias case")
+	}
+
+	registry := &chunkCountingRegistry{store: storeA}
+	srv := httptest.NewServer(registry)
+	t.Cleanup(srv.Close)
+	peer := blobPeer{id: uuid.New(), base: srv.URL + "/v2"}
+
+	// Local prefix: chunks 0,1,3 present, chunk 2 deliberately
+	// missing, cursor bound to dm at offset 4.
+	seedLocalChunks(t, storeA, storeB, m, []int{0, 1, 3})
+	syncer := New(storeB, nil, nil)
+	if err := syncer.cursors.saveBound(peer.id, alias, dm, 4); err != nil {
+		t.Fatalf("seed bound cursor: %v", err)
+	}
+
+	if syncer.fetchOneRoot(ctx, alias, []blobPeer{peer}) {
+		t.Fatal("fetch succeeded with prefix chunk 2 missing (cursor must have rewound)")
+	}
+	if got := registry.getsFor(m.Chunks[2]); got != 0 {
+		t.Fatalf("chunk 2 fetched %d times, want 0 (cursor retained at 4)", got)
+	}
+	if got := registry.getsFor(m.Chunks[4]); got == 0 {
+		t.Fatal("chunk 4 never fetched, resume did not progress from cursor")
+	}
+
+	// Restore chunk 2 locally; the retained cursor now finishes.
+	buf, err := storeA.GetRaw(m.Chunks[2])
+	if err != nil {
+		t.Fatalf("GetRaw chunk 2: %v", err)
+	}
+	if err := storeB.PutRaw(ctx, m.Chunks[2], buf); err != nil {
+		t.Fatalf("PutRaw chunk 2: %v", err)
+	}
+	if !syncer.fetchOneRoot(ctx, alias, []blobPeer{peer}) {
+		t.Fatal("fetch failed after chunk 2 restored")
+	}
+	complete, err := syncer.isComplete(ctx, alias)
+	if err != nil {
+		t.Fatalf("isComplete: %v", err)
+	}
+	if !complete {
+		t.Fatal("alias root incomplete after resume finish")
 	}
 }
 
@@ -449,5 +632,58 @@ func assertFetchFails(t *testing.T, ctx context.Context, store *blob.Store, root
 	}
 	if _, ok := store.ResolveTag(transport.BlobRepo, strings.TrimPrefix(root, "sha256:")); ok {
 		t.Fatalf("manifest tag published after mismatch")
+	}
+}
+
+// A legacy (unbound) save on a cold store must preserve the
+// persisted dm binding and monotonic counter instead of demoting
+// the bound cursor written before the restart.
+func TestBlobLegacySavePreservesBoundCursorColdKV(t *testing.T) {
+	t.Parallel()
+	kv, err := kvstore.OpenDBPath(filepath.Join(t.TempDir(), "bbolt.db"))
+	if err != nil {
+		t.Fatalf("open kv: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kv.Close() //nolint:errcheck // test cleanup
+	})
+	peer := uuid.New()
+	root := "sha256:" + strings.Repeat("a", 64)
+	dm := "sha256:" + strings.Repeat("b", 64)
+
+	warm := newBlobCursorStore(kv)
+	if err := warm.saveBound(peer, root, dm, 4); err != nil {
+		t.Fatalf("saveBound: %v", err)
+	}
+
+	// Cold store: nothing cached in memory, same KV underneath.
+	cold := newBlobCursorStore(kv)
+	if err := cold.save(peer, root, 2); err != nil {
+		t.Fatalf("legacy save on cold store: %v", err)
+	}
+
+	restarted := newBlobCursorStore(kv)
+	next, bound, err := restarted.loadBound(peer, root, dm)
+	if err != nil {
+		t.Fatalf("loadBound after restart: %v", err)
+	}
+	if !bound {
+		t.Fatal("bound cursor demoted to unbound by legacy cold save")
+	}
+	if next != 4 {
+		t.Fatalf("cursor after legacy save = %d, want 4 (monotonic bound value preserved)", next)
+	}
+
+	// A legacy save past the stored counter advances but stays bound.
+	if err := cold.save(peer, root, 6); err != nil {
+		t.Fatalf("legacy save advancing: %v", err)
+	}
+	restarted2 := newBlobCursorStore(kv)
+	next, bound, err = restarted2.loadBound(peer, root, dm)
+	if err != nil {
+		t.Fatalf("loadBound after advancing save: %v", err)
+	}
+	if !bound || next != 6 {
+		t.Fatalf("after advancing legacy save: next=%d bound=%v, want 6/true", next, bound)
 	}
 }

@@ -8,10 +8,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -397,6 +402,311 @@ func TestBlobCursorMonotonic(t *testing.T) {
 	}
 }
 
+// A verified-cache hit must not survive deletion of a chunk: the
+// tagged manifest is still present, but one chunk is gone, so
+// isComplete reports incomplete (and drops the cache entry)
+// instead of serving the stale verification.
+func TestBlobVerifiedCacheMissesDeletedChunk(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := testBlobStore(t)
+	data := testBlobData(600*1024 + 123)
+	root := publishChunked(t, store, data)
+	_, m := blob.Split(data)
+	// Simulate post-verification chunk deletion: rebuild the store
+	// state without chunks[1] in a second store, tag included.
+	partial := testBlobStore(t)
+	for i, chunk := range m.Chunks {
+		if i == 1 {
+			continue
+		}
+		buf, err := store.GetRaw(chunk)
+		if err != nil {
+			t.Fatalf("GetRaw chunk %s: %v", chunk, err)
+		}
+		if err := partial.PutRaw(ctx, chunk, buf); err != nil {
+			t.Fatalf("PutRaw chunk %s: %v", chunk, err)
+		}
+	}
+	dm, ok := store.ResolveTag(transport.BlobRepo, strings.TrimPrefix(root, "sha256:"))
+	if !ok {
+		t.Fatal("no manifest tag")
+	}
+	rawManifest, err := store.GetRaw(dm)
+	if err != nil {
+		t.Fatalf("GetRaw manifest: %v", err)
+	}
+	if err := partial.PutRaw(ctx, dm, rawManifest); err != nil {
+		t.Fatalf("PutRaw manifest: %v", err)
+	}
+	if err := partial.PutTag(blobSyncRepo, strings.TrimPrefix(root, "sha256:"), dm); err != nil {
+		t.Fatalf("PutTag: %v", err)
+	}
+
+	syncer := New(partial, nil, nil)
+	syncer.mu.Lock()
+	syncer.verified[root] = verifiedEntry{at: time.Now()}
+	syncer.mu.Unlock()
+
+	complete, err := syncer.isComplete(ctx, root)
+	if err != nil {
+		t.Fatalf("isComplete: %v", err)
+	}
+	if complete {
+		t.Fatal("isComplete true with a deleted chunk (stale verified cache)")
+	}
+	syncer.mu.Lock()
+	_, cached := syncer.verified[root]
+	syncer.mu.Unlock()
+	if cached {
+		t.Fatal("verified cache entry kept after missing chunk")
+	}
+}
+
+// A cancelled context fails isComplete even on a fresh verified
+// cache hit: cancelled callers must never report success.
+func TestBlobIsCompleteCancelledContext(t *testing.T) {
+	t.Parallel()
+
+	store := testBlobStore(t)
+	root := publishChunked(t, store, testBlobData(1024))
+	syncer := New(store, nil, nil)
+	syncer.mu.Lock()
+	syncer.verified[root] = verifiedEntry{at: time.Now()}
+	syncer.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	complete, err := syncer.isComplete(ctx, root)
+	if err == nil {
+		t.Fatal("isComplete with cancelled context succeeded")
+	}
+	if complete {
+		t.Fatal("isComplete true on cancelled context")
+	}
+}
+
+// Expired verified entries sweep only on insert past the cache
+// cap: a cache hit leaves expired entries in place, and inserting
+// a newly verified root past maxVerifiedEntries sweeps them.
+func TestBlobVerifiedCacheSweepsExpiredOnInsertPastCap(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := testBlobStore(t)
+	root := publishChunked(t, store, testBlobData(1024))
+	root2 := publishChunked(t, store, testBlobData(2048))
+	syncer := New(store, nil, nil)
+
+	syncer.mu.Lock()
+	syncer.verified[root] = verifiedEntry{at: time.Now()}
+	for i := range maxVerifiedEntries + 1 {
+		key := fmt.Sprintf("sha256:bogus-%d", i)
+		syncer.verified[key] = verifiedEntry{at: time.Now().Add(-2 * verifiedRootTTL)}
+	}
+	syncer.mu.Unlock()
+
+	// Cache hit: no sweep runs on the hit path.
+	complete, err := syncer.isComplete(ctx, root)
+	if err != nil {
+		t.Fatalf("isComplete cached root: %v", err)
+	}
+	if !complete {
+		t.Fatal("isComplete false for cached complete root")
+	}
+	syncer.mu.Lock()
+	_, hitStale := syncer.verified["sha256:bogus-0"]
+	syncer.mu.Unlock()
+	if !hitStale {
+		t.Fatal("expired entry swept on a cache hit; sweep must be insert-only past cap")
+	}
+
+	// Inserting a newly verified root past the cap sweeps expired.
+	complete, err = syncer.isComplete(ctx, root2)
+	if err != nil {
+		t.Fatalf("isComplete root2: %v", err)
+	}
+	if !complete {
+		t.Fatal("isComplete false for complete root2")
+	}
+	syncer.mu.Lock()
+	_, stale := syncer.verified["sha256:bogus-0"]
+	_, rootKept := syncer.verified[root]
+	_, root2Kept := syncer.verified[root2]
+	syncer.mu.Unlock()
+	if stale {
+		t.Fatal("expired verified entry not swept on insert past cap")
+	}
+	if !rootKept || !root2Kept {
+		t.Fatal("fresh verified entries swept past cap")
+	}
+}
+
+// assertCursorBound fails unless loadBound(peer, root, dm)
+// returns (wantNext, wantBound, nil).
+func assertCursorBound(t *testing.T, store *blobCursorStore, peer uuid.UUID, root, dm string, wantNext uint64, wantBound bool) {
+	t.Helper()
+	next, bound, err := store.loadBound(peer, root, dm)
+	if err != nil || bound != wantBound || next != wantNext {
+		t.Fatalf("loadBound(%s) = (%d, %v, %v), want (%d, %v, nil)", dm, next, bound, err, wantNext, wantBound)
+	}
+}
+
+// Cursor saves bind to the manifest digest: the same dm resumes,
+// a different dm resets to zero, and a legacy save preserves the
+// bound dm.
+func TestBlobCursorBoundToManifest(t *testing.T) {
+	t.Parallel()
+
+	store := newBlobCursorStore(nil)
+	peer := uuid.New()
+	root := "sha256:" + strings.Repeat("a", 64)
+	dm1 := "sha256:" + strings.Repeat("b", 64)
+	dm2 := "sha256:" + strings.Repeat("c", 64)
+
+	if err := store.saveBound(peer, root, dm1, 4); err != nil {
+		t.Fatalf("saveBound dm1: %v", err)
+	}
+	assertCursorBound(t, store, peer, root, dm1, 4, true)
+	assertCursorBound(t, store, peer, root, dm2, 0, false)
+
+	// Legacy save preserves the dm1 binding and stays monotonic.
+	if err := store.save(peer, root, 7); err != nil {
+		t.Fatalf("legacy save: %v", err)
+	}
+	assertCursorBound(t, store, peer, root, dm1, 7, true)
+
+	// A save for a new dm overwrites regardless of the old counter.
+	if err := store.saveBound(peer, root, dm2, 2); err != nil {
+		t.Fatalf("saveBound dm2: %v", err)
+	}
+	assertCursorBound(t, store, peer, root, dm2, 2, true)
+	assertCursorBound(t, store, peer, root, dm1, 0, false)
+}
+
+// garbageRegistry serves fixed garbage bytes for every blob GET
+// (manifests 404) and counts blob requests.
+type garbageRegistry struct {
+	payload  []byte
+	blobGets atomic.Int64
+}
+
+// ServeHTTP routes one garbage registry request.
+func (g *garbageRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rest, ok := testBlobRest(w, r)
+	if !ok {
+		return
+	}
+	dispatchTestServe(w, rest,
+		func(string) {
+			g.blobGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(g.payload) //nolint:errcheck // fixed garbage test body
+		},
+		func(string) { w.WriteHeader(http.StatusNotFound) },
+		func() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"name":"concord-blobs","tags":[]}`)) //nolint:errcheck // fixed test body
+		},
+	)
+}
+
+// Garbage served for a wanted digest fails the whole-stream hash:
+// staged pieces are discarded (nothing promoted), no tag
+// publishes, and the (peer, root) raw fallback backs off so the
+// next attempt does not re-stream the garbage.
+func TestBlobRawGarbageNotPromotedAndBacksOff(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeB := testBlobStore(t)
+	garbage := testBlobData(2*blob.ChunkSize + 100)
+	for i := range garbage {
+		garbage[i] ^= 0x5a
+	}
+	realSum := sha256.Sum256(testBlobData(12345))
+	root := "sha256:" + hex.EncodeToString(realSum[:])
+	registry := &garbageRegistry{payload: garbage}
+	srv := httptest.NewServer(registry)
+	t.Cleanup(srv.Close)
+	peer := blobPeer{id: uuid.New(), base: srv.URL + "/v2"}
+
+	syncer := New(storeB, nil, nil)
+	if syncer.fetchOneRoot(ctx, root, []blobPeer{peer}) {
+		t.Fatal("fetchOneRoot succeeded on garbage raw bytes")
+	}
+	// No staged piece may be promoted: the store must not hold
+	// any chunk of the garbage stream.
+	for off := 0; off < len(garbage); off += blob.ChunkSize {
+		end := min(off+blob.ChunkSize, len(garbage))
+		sum := sha256.Sum256(garbage[off:end])
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		if storeB.HasRaw(digest) {
+			t.Fatalf("garbage piece %s promoted into store", digest)
+		}
+	}
+	if _, ok := storeB.ResolveTag(blobSyncRepo, strings.TrimPrefix(root, "sha256:")); ok {
+		t.Fatal("manifest tag published for garbage stream")
+	}
+	if !syncer.rawBackoffActive(peer, root) {
+		t.Fatal("raw fallback not backing off after garbage failure")
+	}
+
+	// Backoff: an immediate retry must not stream the blob again.
+	before := registry.blobGets.Load()
+	if syncer.fetchOneRoot(ctx, root, []blobPeer{peer}) {
+		t.Fatal("fetchOneRoot succeeded on backed-off retry")
+	}
+	if got := registry.blobGets.Load(); got != before {
+		t.Fatalf("blob GETs during backoff: %d -> %d, want no new stream", before, got)
+	}
+}
+
+// A raw fallback under a small cap (the discovered-root policy)
+// fails and promotes nothing; the same bytes under the full cap
+// convert and publish.
+func TestBlobRawDiscoveredCap(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	data := testBlobData(200 * 1024)
+	sum := sha256.Sum256(data)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	if err := storeA.PutRaw(ctx, digest, data); err != nil {
+		t.Fatalf("PutRaw raw: %v", err)
+	}
+	peer := testPeer(t, storeA)
+
+	capped := New(storeB, nil, nil)
+	if capped.fetchOneRootMode(ctx, digest, []blobPeer{peer}, 64*1024) {
+		t.Fatal("fetch under discovered cap succeeded for 200KiB raw blob")
+	}
+	_, splitManifest := blob.Split(data)
+	for _, chunk := range splitManifest.Chunks {
+		if storeB.HasRaw(chunk) {
+			t.Fatalf("chunk %s promoted under capped raw fetch", chunk)
+		}
+	}
+	if _, ok := storeB.ResolveTag(blobSyncRepo, strings.TrimPrefix(digest, "sha256:")); ok {
+		t.Fatal("tag published under capped raw fetch")
+	}
+
+	full := New(storeB, nil, nil)
+	if !full.fetchOneRootMode(ctx, digest, []blobPeer{peer}, maxBlobRawBytes) {
+		t.Fatal("fetch under full cap failed for valid raw blob")
+	}
+	complete, err := full.isComplete(ctx, digest)
+	if err != nil {
+		t.Fatalf("isComplete: %v", err)
+	}
+	if !complete {
+		t.Fatal("incomplete after full-cap raw conversion")
+	}
+}
+
 // A saved cursor claiming a complete chunk set does not publish the tag
 // when the bytes are gone: disk loss, GC, or operator action between
 // fetch and publish must fail the fetch instead of tagging air.
@@ -412,8 +722,16 @@ func TestBlobStaleCursorMissingChunksFails(t *testing.T) {
 
 	syncer := New(storeB, nil, nil)
 	m := assertStoredManifest(t, storeA, root)
+	dm, ok := storeA.ResolveTag(blobSyncRepo, strings.TrimPrefix(root, "sha256:"))
+	if !ok {
+		t.Fatal("no manifest tag in storeA")
+	}
 	cursor := syncer.cursorStore()
-	if err := cursor.save(peer.id, root, uint64(len(m.Chunks))); err != nil {
+	// Bound to this manifest (dm): the cursor claims completion
+	// for exactly the chunk list being fetched, so no chunk is
+	// re-fetched and publish must catch the missing bytes. (An
+	// unbound legacy cursor instead resets and refetches.)
+	if err := cursor.saveBound(peer.id, root, dm, uint64(len(m.Chunks))); err != nil {
 		t.Fatalf("seed cursor: %v", err)
 	}
 	if syncer.fetchOneRoot(ctx, root, []blobPeer{peer}) {
@@ -441,5 +759,229 @@ func TestBlobCancelledDispatchFailsUnproven(t *testing.T) {
 	failed := syncer.fetchWantedRoots(ctx, []string{root}, []blobPeer{peer})
 	if err, ok := failed[root]; !ok || err == nil {
 		t.Fatalf("failed = %v, want root marked failed on cancel", failed)
+	}
+}
+
+// The raw-failure map is capped on insert even when every entry
+// is still backing off: the soonest-expiring entry evicts and the
+// just-recorded failure stays.
+func TestBlobRawFailCapEvictsSoonestExpiring(t *testing.T) {
+	t.Parallel()
+
+	syncer := New(testBlobStore(t), nil, nil)
+	now := time.Now()
+	syncer.mu.Lock()
+	syncer.rawFail = make(map[string]*rawFailure, maxRawFailEntries)
+	for i := range maxRawFailEntries {
+		key := fmt.Sprintf("peer-%d|root", i)
+		syncer.rawFail[key] = &rawFailure{failures: 1, nextOK: now.Add(time.Duration(i+1) * time.Second)}
+	}
+	syncer.mu.Unlock()
+
+	peer := blobPeer{id: uuid.New()}
+	syncer.noteRawFailure(peer, "sha256:newroot")
+
+	syncer.mu.Lock()
+	size := len(syncer.rawFail)
+	_, oldestKept := syncer.rawFail["peer-0|root"]
+	_, newestKept := syncer.rawFail["peer-1023|root"]
+	_, freshKept := syncer.rawFail[rawFailKey(peer, "sha256:newroot")]
+	syncer.mu.Unlock()
+	if size != maxRawFailEntries {
+		t.Fatalf("rawFail size = %d, want cap %d", size, maxRawFailEntries)
+	}
+	if oldestKept {
+		t.Fatal("soonest-expiring raw failure kept past cap")
+	}
+	if !newestKept {
+		t.Fatal("latest raw failure evicted past cap")
+	}
+	if !freshKept {
+		t.Fatal("just-recorded raw failure evicted past cap")
+	}
+}
+
+// A tag root's verified entry caches the parsed chunk list: the
+// entry holds the manifest chunks, and deleting a chunk file
+// still misses the cache because presence stats the cached list.
+func TestBlobVerifiedCacheStoresChunkList(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := blob.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := testBlobData(600 * 1024)
+	root := publishChunked(t, store, data)
+	syncer := New(store, nil, nil)
+
+	complete, err := syncer.isComplete(ctx, root)
+	if err != nil {
+		t.Fatalf("isComplete: %v", err)
+	}
+	if !complete {
+		t.Fatal("isComplete false for complete root")
+	}
+	syncer.mu.Lock()
+	entry := syncer.verified[root]
+	syncer.mu.Unlock()
+	if len(entry.chunks) == 0 {
+		t.Fatal("verified entry holds no chunk list for a tag root")
+	}
+	if entry.dm == "" {
+		t.Fatal("verified entry holds no manifest digest for a tag root")
+	}
+
+	// Delete one chunk file: the cached chunk list drives the
+	// presence check to a miss, and the entry drops.
+	victim := entry.chunks[0]
+	hexPart := strings.TrimPrefix(victim, "sha256:")
+	if err := os.Remove(filepath.Join(dir, "chunks", hexPart[:2], hexPart[2:])); err != nil {
+		t.Fatal(err)
+	}
+	complete, err = syncer.isComplete(ctx, root)
+	if err != nil {
+		t.Fatalf("isComplete after chunk delete: %v", err)
+	}
+	if complete {
+		t.Fatal("isComplete true with a deleted chunk (cached chunk list not statted)")
+	}
+	syncer.mu.Lock()
+	_, cached := syncer.verified[root]
+	syncer.mu.Unlock()
+	if cached {
+		t.Fatal("verified entry kept after chunk deletion")
+	}
+}
+
+// Raw staging lives under the blob store filesystem, not the OS
+// temp dir: the split writer's stage dir is a child of the pinned
+// stage root, and finish removes every staged piece (per-piece
+// after promotion) leaving no staging dirs behind.
+func TestBlobStagingUnderStoreFilesystem(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := blob.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := New(store, nil, nil)
+	syncer.SetStageDir(root)
+	if got := syncer.stageRoot(); got != root {
+		t.Fatalf("stageRoot = %q, want pinned store root %q", got, root)
+	}
+
+	sw, err := newSplitWriter(ctx, store, syncer.stageRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(sw.stageDir) != root {
+		t.Fatalf("stage dir = %q, want direct child of store root %q", sw.stageDir, root)
+	}
+	if !strings.HasPrefix(filepath.Base(sw.stageDir), blobStagePrefix) {
+		t.Fatalf("stage dir base = %q, want %s prefix", filepath.Base(sw.stageDir), blobStagePrefix)
+	}
+	data := testBlobData(300 * 1024)
+	writeAndFinishStage(t, sw, ctx, data)
+	assertNoStageDirsRemain(t, root)
+}
+
+// writeAndFinishStage writes data through sw and finishes it,
+// failing the test on any error or a wrong total.
+func writeAndFinishStage(t *testing.T, sw *splitWriter, ctx context.Context, data []byte) {
+	t.Helper()
+	if _, err := sw.Write(data); err != nil { //nolint:contextcheck // splitWriter.Write takes no ctx; ctx binds via newSplitWriter
+		t.Fatal(err)
+	}
+	chunks, total, err := sw.finish(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != int64(len(data)) || len(chunks) == 0 {
+		t.Fatalf("finish chunks=%d total=%d, want chunks>0 total=%d", len(chunks), total, len(data))
+	}
+}
+
+// assertNoStageDirsRemain fails when any staging dir remains
+// under root after finish.
+func assertNoStageDirsRemain(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), blobStagePrefix) {
+			t.Fatalf("staging dir %q left behind after finish", e.Name())
+		}
+	}
+}
+
+// The startup orphan sweep removes only old concord-blob-stage-*
+// dirs: fresh staging dirs, unrelated dirs, and files stay.
+func TestBlobStageOrphanSweep(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	now := time.Now()
+	oldDir := filepath.Join(root, blobStagePrefix+"old123")
+	freshDir := filepath.Join(root, blobStagePrefix+"fresh123")
+	otherDir := filepath.Join(root, "unrelated-old")
+	oldFile := filepath.Join(root, blobStagePrefix+"afile")
+	for _, d := range []string{oldDir, freshDir, otherDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(oldFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-2 * blobStageMaxAge)
+	for _, p := range []string{oldDir, otherDir, oldFile} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if removed := sweepStaleStageDirs(root, now, blobStageMaxAge); removed != 1 {
+		t.Fatalf("sweep removed = %d, want 1", removed)
+	}
+	for _, gone := range []string{oldDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("old staging dir %q still present (stat err %v)", gone, err)
+		}
+	}
+	for _, kept := range []string{freshDir, otherDir, oldFile} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("kept path %q missing: %v", kept, err)
+		}
+	}
+}
+
+// Run (syncer startup) sweeps orphans before its first tick.
+func TestBlobStageOrphanSweepAtStartup(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	now := time.Now()
+	old := now.Add(-2 * blobStageMaxAge)
+	syncer := New(testBlobStore(t), nil, nil)
+	syncer.SetStageDir(root)
+	orphan := filepath.Join(root, blobStagePrefix+"orphan456")
+	if err := os.MkdirAll(orphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	syncer.Run(ctx)
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("startup sweep left orphan %q (stat err %v)", orphan, err)
 	}
 }
