@@ -36,8 +36,9 @@ Sync tick
 
 Anti-entropy runs every 5s, mirroring the journal pull cadence
 (internal/peersync blobPullInterval). Each tick tries wanted digests first,
-then peer-published tags (discovery skipped on ticks where every
-wanted root is already complete), against alive peers in rotated order. Worker starts
+then peer-published tags (discovery skipped on ticks that want at
+least one root and already hold every wanted root complete),
+against alive peers in rotated order. Worker starts
 stagger by 100ms slots plus 0-200ms jitter, with at most 4 concurrent fetches
 and 8 roots per tick, so one far-behind peer cannot starve the loop.
 

@@ -40,7 +40,7 @@ Data Flow Diagrams
        │         │
        │         ▼
        │    Embedded OCI Registry
-       │    (blob store localhost:8444)
+       │    (blob store :8444)
        │
        └──► (6) Lifecycle Control
                  │
@@ -99,13 +99,14 @@ Data Flow Diagrams
                    │
                    ▼
               Embedded OCI Registry
-              (localhost:8444)
+              (:8444)
 
 ---
 
 Embedded registry
 
-Each node runs a blob-backed OCI registry on loopback. Wire stays
+Each node runs a blob-backed OCI registry; local clients reach it
+over loopback. Wire stays
 monolithic OCI for compat: HEAD and GET blobs, POST uploads with
 digest query, PUT and GET manifests, GET tags list. Store splits
 blobs into 256KB chunks with per-chunk sha plus root; peersync moves

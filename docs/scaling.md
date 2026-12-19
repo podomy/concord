@@ -37,7 +37,7 @@ Measured on this tree (loopback)
 
 | What | Result |
 | Gossip metadata per node | 292 bytes of the 512 cap (43% headroom left) |
-| Pressure update visible on a peer | ~200 ms |
+| Pressure update visible on a peer | ~200 ms typical, ~700 ms worst case (500 ms publish beat plus a gossip round) |
 | 8-node join storm | full mesh in 1.6 s |
 | 10-node join storm, no rejoin | one viewer blind to one joiner for ~25 s, then healed, zero suspects |
 | Same storm with production 5s rejoin | full mesh in 7.2 s |
@@ -99,17 +99,21 @@ Per node per tick that is N-1 sync requests/applies (199 at N=200);
 steady-state handshakes amortize to roughly (N-1)/12 per tick per
 node over the 60s reuse window. The tick wall past ~200 nodes is the
 request/apply and membership-scan load in every subsystem that reads
-membership, several full metadata unmarshallings per tick per node.
+membership. Members() itself serves a one-second cached snapshot
+(invalidated on publish and join), so repeated reads within the
+second share one metadata unmarshal pass instead of paying per call.
 
 Practical single-segment ceiling: low hundreds of nodes, around 200
 with margin. Behind it, those O(N) costs: one WireGuard tunnel per
-peer per node, and Members() unmarshalling the full metadata set
-several times per tick in every subsystem that reads membership.
+peer per node, and membership scans in every subsystem that reads
+membership (the one-second Members() cache caps the unmarshalling
+those scans trigger, not the scans themselves).
 
 Decision log
 
-* No multi-segment hierarchy. Fleets of tens (or ambitious low
-  hundreds) sit 10-50x below the practical ceiling.
+* No multi-segment hierarchy. Fleets of tens sit comfortably below
+  the ~200-node practical ceiling; ambitious low-hundreds fleets
+  sit at it and should watch pull-tick saturation metrics.
 * If pressure ever builds, levers in order: debounce pressure
   publishing on flapping values; stagger pulls across the tick instead
   of all-peers-every-tick; scale the pull interval with N the way
