@@ -2,15 +2,15 @@
 
 ## Go style
 
-- Error handling: explicit `err :=` / `err =` assignments followed by `if err != nil { return ... }`. Do not use the inline `if err := foo(); err != nil {` style.
+- Error handling (non-test code): explicit `err :=` / `err =` assignments followed by `if err != nil { return ... }`. Do not use the inline `if err := foo(); err != nil {` style. In `_test.go` files, inline init is permitted; the AST ratchet in `check/` enforces this rule in non-test code only.
 - Wrap errors from external packages with `fmt.Errorf("context: %w", err)` for `wrapcheck` compliance.
-- Add a concise doc comment on every function, exported and unexported.
+- Add a concise doc comment on every function, exported and unexported (non-test code). In `_test.go` files, doc comments on tests and test helpers are encouraged but not required.
 - Verify APIs before writing code that uses an external package: read `go doc` or the library source to confirm types, function signatures, and behavior. Do not write code based on memory or assumptions.
 
 ## Commits and gates
 
 - Follow the `COMMITS` file for commit message format.
-- Run `go run ./check/` before committing. It runs tidy, format, lint, and the full test suite, and fails on unstaged changes, so stage everything before the first commit attempt; unstaged leftovers fail the hook's final `git diff --exit-code` step and can silently merge a second batch into the wrong commit message. On a hook failure: fix, restage, recommit. Never recommit unchanged to probe.
+- Run `go run ./check/` before committing. It runs tidy, format, lint, the non-test inline-if ratchet, and the full test suite, and fails fast upfront on unstaged or untracked changes (porcelain check), so stage everything before the first commit attempt; formatter changes are caught by the end status-snapshot compare (the `git diff` shown there is display-only diagnostics). On a hook failure: fix, restage, recommit. Never recommit unchanged to probe.
 - Fetch before pushing. Origin regularly gains CI badge bot commits (`chore(ci): update CI status badge`) after successful CI; fetch first and rebase onto them, never force-push.
 - Testing split: unit-test error paths, integration-test happy paths. On a test failure, rerun only the failing package first; run the full suite once per batch, not per edit.
 - Concord, weld, and resonance share one Go version. Check a dependency's `go` directive before building, and never set `GOTOOLCHAIN=local` in a Dockerfile unless the base image Go is at least every module's version in the build.
