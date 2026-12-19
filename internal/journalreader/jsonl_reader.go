@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,9 +23,9 @@ import (
 // A crash-torn final line is dropped with EOF: at most one line is
 // ever lost, the committed prefix always reads back.
 type JSONLReader struct {
-	file    *os.File
-	scanner *bufio.Scanner
-	offset  int64
+	file   *os.File
+	reader *bufio.Reader
+	offset int64
 }
 
 // maxJournalLineBytes caps one journal line. Events are small, but a cap
@@ -32,11 +33,11 @@ type JSONLReader struct {
 // loudly at 10MB instead of mysteriously at 64KB.
 const maxJournalLineBytes = 10 * 1024 * 1024
 
-// newJournalScanner scans one event per line with room for large payloads.
-func newJournalScanner(file *os.File) *bufio.Scanner {
-	scanner := bufio.NewScanner(bufio.NewReader(file))
-	scanner.Buffer(make([]byte, 64*1024), maxJournalLineBytes)
-	return scanner
+// newJournalReader returns a buffered reader for raw line reads.
+// Raw lines (not Scanner tokens) keep CRLF journals' byte offsets
+// exact: the scanner would strip the CR and drift every later offset.
+func newJournalReader(file *os.File) *bufio.Reader {
+	return bufio.NewReaderSize(file, 64*1024)
 }
 
 // getJournalPath returns the auto-determined path for the local journal file.
@@ -74,9 +75,7 @@ func OpenJSONLReaderPath(path string) (*JSONLReader, error) {
 		return nil, fmt.Errorf("open journal for reading: %w", err)
 	}
 
-	scanner := newJournalScanner(file)
-
-	return &JSONLReader{file: file, scanner: scanner}, nil
+	return &JSONLReader{file: file, reader: newJournalReader(file)}, nil
 }
 
 // Read reads the next event from the journal.
@@ -108,35 +107,67 @@ func (r *JSONLReader) ReadWithOffset(ctx context.Context) (*journal.Event, int64
 	default:
 	}
 
-	for {
-		if !r.scanner.Scan() {
-			serr := r.scanner.Err()
-			if serr != nil {
-				return nil, 0, fmt.Errorf("scan journal: %w", serr)
-			}
+	text, start, err := r.nextLine()
+	if err != nil {
+		return nil, 0, err
+	}
+	var event journal.Event
+	err = json.Unmarshal([]byte(text), &event)
+	if err != nil {
+		if isTornTail(r.file, start, int64(len(text))) {
+			r.offset = start
 			return nil, 0, io.EOF
 		}
+		return nil, 0, fmt.Errorf("unmarshal journal event at offset %d: %w (repair: remove or fix the line, then restart)", start, err)
+	}
+	return &event, start, nil
+}
 
-		text := r.scanner.Text()
-		start := r.offset
-		// One newline byte follows every line; the writer always appends it.
-		r.offset += int64(len(text)) + 1
-
-		if strings.TrimSpace(text) == "" {
+// nextLine returns the next non-blank line text (terminator stripped)
+// and its start offset, advancing the offset by the raw bytes
+// consumed including any CR.
+func (r *JSONLReader) nextLine() (string, int64, error) {
+	for {
+		raw, readErr := r.readLine()
+		if len(raw) == 0 {
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					return "", 0, io.EOF
+				}
+				return "", 0, fmt.Errorf("scan journal: %w", readErr)
+			}
 			continue
 		}
-
-		var event journal.Event
-		err := json.Unmarshal([]byte(text), &event)
-		if err != nil {
-			if isTornTail(r.file, start, int64(len(text))) {
-				r.offset = start
-				return nil, 0, io.EOF
+		text := strings.TrimRight(raw, "\r\n")
+		start := r.offset
+		r.offset += int64(len(raw))
+		if strings.TrimSpace(text) == "" {
+			if errors.Is(readErr, io.EOF) {
+				return "", 0, io.EOF
 			}
-			return nil, 0, fmt.Errorf("unmarshal journal event at offset %d: %w (repair: remove or fix the line, then restart)", start, err)
+			continue
 		}
+		return text, start, nil
+	}
+}
 
-		return &event, start, nil
+// readLine reads one raw line including its terminator, reassembling
+// fragments past the buffer size and enforcing the line cap on the
+// raw byte count (terminator included).
+func (r *JSONLReader) readLine() (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.reader.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxJournalLineBytes {
+				return "", fmt.Errorf("journal line exceeds %d bytes", maxJournalLineBytes)
+			}
+			buf = append(buf, frag...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return string(buf), err
 	}
 }
 
@@ -160,7 +191,7 @@ func (r *JSONLReader) SeekTo(offset int64) error {
 	if err != nil {
 		return fmt.Errorf("seek journal: %w", err)
 	}
-	r.scanner = newJournalScanner(r.file)
+	r.reader = newJournalReader(r.file)
 	r.offset = offset
 	return nil
 }

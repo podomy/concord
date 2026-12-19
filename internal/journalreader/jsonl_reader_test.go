@@ -66,10 +66,25 @@ func TestJSONLReaderInvalidJSON(t *testing.T) {
 // from a reported offset.
 func TestJSONLReaderOffsetsAndSeek(t *testing.T) {
 	t.Parallel()
+	runOffsetsAndSeek(t, "\n")
+}
+
+// CRLF line endings keep offsets exact: the CR counts as a consumed
+// byte, so the second line starts after line1 plus CRLF, and seeking
+// there re-reads the same event.
+func TestJSONLReaderCRLFOffsets(t *testing.T) {
+	t.Parallel()
+	runOffsetsAndSeek(t, "\r\n")
+}
+
+// runOffsetsAndSeek exercises offset reporting and seek-back for one
+// line ending style.
+func runOffsetsAndSeek(t *testing.T, ending string) {
+	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "journal.jsonl")
 	line1, line2 := `{"a":1}`, `{"b":22}`
-	if err := os.WriteFile(path, []byte(line1+"\n"+line2+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(line1+ending+line2+ending), 0o600); err != nil {
 		t.Fatalf("write journal: %v", err)
 	}
 
@@ -85,7 +100,7 @@ func TestJSONLReaderOffsetsAndSeek(t *testing.T) {
 
 	ctx := context.Background()
 	mustReadOffset(t, reader, ctx, 0)
-	off2 := mustReadOffset(t, reader, ctx, int64(len(line1)+1))
+	off2 := mustReadOffset(t, reader, ctx, int64(len(line1)+len(ending)))
 	mustReadEOF(t, reader, ctx)
 
 	if err := reader.SeekTo(off2); err != nil {

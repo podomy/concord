@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/podomy/concord/internal/blob"
 )
@@ -55,7 +56,16 @@ type BlobManifest = blob.Manifest
 // use a separate 32GB disk cap and stream, so the cap below bounds
 // disk, never RAM. Raw reads held fully in memory use MaxRawGet
 // (32MB, matching blob.Store GetRaw) instead.
-const MaxManifestJSON = 1 << 20
+const MaxManifestJSON = 16 << 20
+
+// Per-request fetch deadlines. Small requests (manifests, tags,
+// chunks) fail fast against trickling peers; whole-blob fetches get
+// a generous absolute bound. Callers pass tick contexts that can
+// stall far longer than either.
+const (
+	blobSmallFetchTimeout = 30 * time.Second
+	blobLargeFetchTimeout = 10 * time.Minute
+)
 
 // MaxRawGet bounds one raw blob held fully in memory (32MB, matching
 // blob.Store GetRaw and maxRawBytes). Larger payloads must use
@@ -179,6 +189,15 @@ func (c *BlobClient) FetchManifestTag(ctx context.Context, base, repo, tag strin
 	return raw, "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
+// blobFetchContext bounds one blob fetch: small requests fail fast,
+// whole-blob fetches get the generous bound.
+func blobFetchContext(ctx context.Context, maxBytes int64) (context.Context, context.CancelFunc) {
+	if maxBytes > 64<<20 {
+		return context.WithTimeout(ctx, blobLargeFetchTimeout)
+	}
+	return context.WithTimeout(ctx, blobSmallFetchTimeout)
+}
+
 // FetchBlob streams the blob at digest from repo into w and verifies
 // the sha256 matches digest. maxBytes caps the transfer; chunk fetches
 // pass just over the blob chunk size, raw conversions pass the total
@@ -198,7 +217,9 @@ func (c *BlobClient) FetchBlob(ctx context.Context, base, repo, digest string, w
 		return 0, fmt.Errorf("invalid fetch cap %d", maxBytes)
 	}
 	url := base + "/" + repo + "/blobs/" + digest
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	fetchCtx, cancel := blobFetchContext(ctx, maxBytes)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, fmt.Errorf("create request: %w", err)
 	}
@@ -386,6 +407,8 @@ func BlobRoot(chunks []string) (string, error) {
 // getCapped performs one GET with an Accept header and returns at most
 // maxBytes+1 bytes so the caller can tell truncation apart from a full body.
 func (c *BlobClient) getCapped(ctx context.Context, url, accept string, maxBytes int64) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, blobSmallFetchTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)

@@ -91,11 +91,17 @@ type BlobSyncer struct {
 	logger  *logs.Logger
 	client  *transport.BlobClient
 	mu      sync.Mutex
-	wanted  map[string]struct{}
-	cursors *blobCursorStore
-	ticks   uint64
-	absent  map[uuid.UUID]int
-	live    func() []workload.Spec
+	// verified caches roots proven complete by a full content
+	// verification in this process, keyed by digest. A cached root
+	// is re-trusted only while the store still reports it present;
+	// any failed recheck clears the entry, so disk corruption after
+	// the caching verification still heals instead of latching.
+	verified map[string]struct{}
+	wanted   map[string]struct{}
+	cursors  *blobCursorStore
+	ticks    uint64
+	absent   map[uuid.UUID]int
+	live     func() []workload.Spec
 }
 
 // Blob pull cadence mirrors the journal loop defaultPullInterval so blob
@@ -142,7 +148,7 @@ const maxBlobRawBytes = 32 << 30
 
 // maxManifestStored caps manifest JSON read back from the local store.
 // Manifests are small by construction; anything larger is corrupt.
-const maxManifestStored = 1 << 20
+const maxManifestStored = 16 << 20
 
 // blobCursorDepartedTicks counts consecutive ticks a peer may stay absent
 // from membership before its cursors are deleted. Completed roots are
@@ -166,13 +172,14 @@ func New(store blobIface, members *peerdiscovery.MemberService, logger *logs.Log
 		logger = logs.NewNop()
 	}
 	return &BlobSyncer{
-		store:   store,
-		members: members,
-		logger:  logger,
-		client:  transport.NewBlobClient(),
-		wanted:  make(map[string]struct{}),
-		cursors: newBlobCursorStore(nil),
-		absent:  make(map[uuid.UUID]int),
+		store:    store,
+		members:  members,
+		logger:   logger,
+		client:   transport.NewBlobClient(),
+		wanted:   make(map[string]struct{}),
+		cursors:  newBlobCursorStore(nil),
+		absent:   make(map[uuid.UUID]int),
+		verified: make(map[string]struct{}),
 	}
 }
 
@@ -1479,6 +1486,29 @@ func (w *splitWriter) finish(ctx context.Context) ([]string, int64, error) {
 	return w.chunks, w.total, nil
 }
 
+// isComplete reports whether digest needs no fetch, serving
+// process-cached verifications while the store still holds the blob.
+func (b *BlobSyncer) isComplete(ctx context.Context, digest string) (bool, error) {
+	b.mu.Lock()
+	_, cached := b.verified[digest]
+	b.mu.Unlock()
+	if cached && (b.store.HasBlob(digest) || b.store.HasRaw(digest)) {
+		return true, nil
+	}
+	complete, err := b.isCompleteUncached(ctx, digest)
+	b.mu.Lock()
+	if complete && err == nil {
+		if b.verified == nil {
+			b.verified = make(map[string]struct{})
+		}
+		b.verified[digest] = struct{}{}
+	} else {
+		delete(b.verified, digest)
+	}
+	b.mu.Unlock()
+	return complete, err
+}
+
 // isComplete reports whether digest needs no fetch. HasBlob and HasRaw
 // are existence only, so each hit hash verifies before returning true:
 // OpenBlob streams true blobs and GetRaw verifies raw bytes. A corrupt
@@ -1489,7 +1519,7 @@ func (w *splitWriter) finish(ctx context.Context) ([]string, int64, error) {
 // surfaces it instead of retrying as silent incomplete; tick callers log
 // warn once per tick and retry next tick. Error text for corrupt
 // manifests changed from silent incomplete to surfaced decode failure.
-func (b *BlobSyncer) isComplete(ctx context.Context, digest string) (bool, error) {
+func (b *BlobSyncer) isCompleteUncached(ctx context.Context, digest string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("context cancelled: %w", err)
 	}

@@ -178,21 +178,22 @@ func normalizeCursor(cursor string) string {
 // unknown-cursor path must serve from one handle, never two.
 var openJournalReader = journalreader.OpenJSONLReader
 
-// minFullScanInterval is the minimum gap between full journal scans for
-// one cursor. Sequential pagination uses a fresh cursor per page and never
-// trips; a peer stuck on one bogus cursor gets one scan per interval
+// minFullScanInterval is the minimum gap between full journal scans
+// process-wide. Sequential pagination uses a fresh cursor per page and never
+// trips; peers stuck on bogus cursors share one scan per interval
 // instead of one per tick. Indexed seeks are cheap and never gated.
 const minFullScanInterval = 30 * time.Second
 
-// maxScanGateEntries bounds the throttle table. Expired entries are swept
-// opportunistically past this size, so forgotten cursors cannot grow it.
-const maxScanGateEntries = 1024
-
-// scanGate throttles repeat full journal scans per cursor. The zero value
-// is not usable; build one with newScanGate. It is safe for concurrent use.
+// scanGate throttles full journal scans process-wide. Unknown
+// cursors are the expensive path (a full scan to EOF), and an
+// authenticated peer minting a fresh cursor per request would walk
+// straight past a per-cursor gate, so the throttle is global: one
+// full scan per interval regardless of cursor. The zero value is
+// not usable; build one with newScanGate. It is safe for concurrent use.
 type scanGate struct {
 	mu       sync.Mutex
-	last     map[string]time.Time
+	last     time.Time
+	hasRun   bool
 	interval time.Duration
 	now      func() time.Time
 }
@@ -200,13 +201,14 @@ type scanGate struct {
 // newScanGate builds a throttle with the given minimum interval and clock.
 // The clock is injectable so tests can prove throttling without sleeping.
 func newScanGate(interval time.Duration, now func() time.Time) *scanGate {
-	return &scanGate{last: make(map[string]time.Time), interval: interval, now: now}
+	return &scanGate{interval: interval, now: now}
 }
 
-// allow reports whether a full journal scan for cursor may proceed. The
-// empty cursor always passes: from-start is the honest bootstrap path,
-// not a miss. Other cursors pass once per interval; repeats are denied
-// until the interval lapses, and the caller serves an empty echo instead.
+// allow reports whether a full journal scan may proceed. The empty
+// cursor always passes: from-start is the honest bootstrap path, not
+// a miss. Other cursors pass once per interval process-wide; repeats
+// are denied until the interval lapses, and the caller serves an
+// empty echo instead.
 func (g *scanGate) allow(cursor string) bool {
 	if cursor == "" {
 		return true
@@ -214,17 +216,11 @@ func (g *scanGate) allow(cursor string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
-	if at, ok := g.last[cursor]; ok && now.Sub(at) < g.interval {
+	if g.hasRun && now.Sub(g.last) < g.interval {
 		return false
 	}
-	g.last[cursor] = now
-	if len(g.last) > maxScanGateEntries {
-		for c, at := range g.last {
-			if now.Sub(at) >= g.interval {
-				delete(g.last, c)
-			}
-		}
-	}
+	g.last = now
+	g.hasRun = true
 	return true
 }
 

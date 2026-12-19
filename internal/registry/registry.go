@@ -57,7 +57,7 @@ import (
 var Port = 8444
 
 // maxManifestBytes caps manifest PUT and GET bodies.
-const maxManifestBytes = 10 << 20
+const maxManifestBytes = 16 << 20
 
 // maxBlobBytes caps one blob upload or raw blob fetch. It matches
 // transport maxBlobFetchBytes and peersync maxBlobRawBytes so no

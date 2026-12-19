@@ -38,7 +38,7 @@ const digestPrefix = "sha256:"
 const manifestVersion = 1
 
 // maxManifestBytes caps stored manifest size before read and decode.
-const maxManifestBytes = 1 << 20
+const maxManifestBytes = 16 << 20
 
 // maxRawBytes caps PutRaw and GetRaw at 32MB to bound memory.
 // Large bytes must use PutBlob chunked plus OpenBlob streaming.

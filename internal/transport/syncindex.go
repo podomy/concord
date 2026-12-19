@@ -4,6 +4,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -94,12 +95,22 @@ func decodeOffset(stored []byte) (int64, bool) {
 }
 
 // record stores offsets in one write transaction. An empty set skips the
-// transaction entirely.
+// transaction entirely, and offsets already stored at the same value
+// are filtered out in a read transaction first, so steady-state empty
+// pulls (which re-observe the cursor offset) cost no write commit.
 func (s *offsetIndex) record(offsets map[uuid.UUID]int64) error {
 	if len(offsets) == 0 {
 		return nil
 	}
-	err := s.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	changed, err := s.changedOffsets(offsets)
+	if err != nil {
+		return err
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	offsets = changed
+	err = s.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, berr := tx.CreateBucketIfNotExists([]byte(bucketNameSyncIndex))
 		if berr != nil {
 			return fmt.Errorf("kv bucket creation: %w", berr)
@@ -116,6 +127,39 @@ func (s *offsetIndex) record(offsets map[uuid.UUID]int64) error {
 		return fmt.Errorf("record offsets: %w", err)
 	}
 	return nil
+}
+
+// changedOffsets returns the subset of offsets not already stored
+// at the same value.
+func (s *offsetIndex) changedOffsets(offsets map[uuid.UUID]int64) (map[uuid.UUID]int64, error) {
+	changed := make(map[uuid.UUID]int64, len(offsets))
+	err := s.kvStore.DB().View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(bucketNameSyncIndex))
+		for id, offset := range offsets {
+			if b == nil {
+				changed[id] = offset
+				continue
+			}
+			key, merr := id.MarshalBinary()
+			if merr != nil {
+				return fmt.Errorf("serialization: %w", merr)
+			}
+			if offset < 0 {
+				changed[id] = offset
+				continue
+			}
+			var raw [offsetSize]byte
+			binary.BigEndian.PutUint64(raw[:], uint64(offset))
+			if !bytes.Equal(b.Get(key), raw[:]) {
+				changed[id] = offset
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read sync index: %w", err)
+	}
+	return changed, nil
 }
 
 // putOffset encodes one offset and stores it in the bucket. A negative

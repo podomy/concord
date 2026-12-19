@@ -97,6 +97,15 @@ func checkImageArgv(argv []string) error {
 	return nil
 }
 
+// maxImageEnvEntries and maxImageEnvBytes bound merged image env.
+// Per-entry checks bound key and value size; without count and
+// total caps a crafted image config (up to the 10 MiB fetch cap)
+// could encode ~1M short entries rebuilt on every start attempt.
+const (
+	maxImageEnvEntries = 256
+	maxImageEnvBytes   = 64 << 10
+)
+
 // MergeImageEnv overlays spec env over image env per key: the spec
 // wins on conflict, image order is kept, spec-only keys append sorted
 // so the result is deterministic. Every entry on both sides meets spec
@@ -127,8 +136,16 @@ func MergeImageEnv(imageEnv []string, specEnv map[string]string) ([]string, erro
 		}
 		vals[key] = specEnv[key]
 	}
+	if len(keys) > maxImageEnvEntries {
+		return nil, fmt.Errorf("image env has %d entries, over cap %d", len(keys), maxImageEnvEntries)
+	}
 	out := make([]string, 0, len(keys))
+	total := 0
 	for _, key := range keys {
+		total += len(key) + 1 + len(vals[key])
+		if total > maxImageEnvBytes {
+			return nil, fmt.Errorf("image env exceeds %d bytes", maxImageEnvBytes)
+		}
 		out = append(out, key+"="+vals[key])
 	}
 	return out, nil
