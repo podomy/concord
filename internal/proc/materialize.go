@@ -54,18 +54,29 @@ func BinaryPath(spec workload.Spec) (workload.FileRef, error) {
 //
 // The swap is atomic: files land in dest.new, then dest moves aside to
 // dest.old and dest.new takes its place, so a crash never leaves a half
-// binary behind. A zero mode means 0600, except on the binary itself,
+// binary behind. Duplicate staged paths are rejected before any fetch.
+// A zero mode means 0600, except on the binary itself,
 // which means 0700: the CLI default flow stages `--file` entries without
 // a mode and must still produce a runnable binary.
 func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, dest string) error, spec workload.Spec, dest string) (string, error) {
+	// The cap is checked before any per-file validation or map
+	// allocation sized by the spec, so an oversized spec costs one
+	// comparison instead of work proportional to its length.
+	if len(spec.Files) > maxStageFiles {
+		return "", fmt.Errorf("stage files: %d files exceed cap %d", len(spec.Files), maxStageFiles)
+	}
+	hint := min(len(spec.Files), maxStageFiles)
+	seenPaths := make(map[string]struct{}, hint)
 	for _, f := range spec.Files {
 		err := f.Validate()
 		if err != nil {
 			return "", fmt.Errorf("stage files: %w", err)
 		}
-	}
-	if len(spec.Files) > maxStageFiles {
-		return "", fmt.Errorf("stage files: %d files exceed cap %d", len(spec.Files), maxStageFiles)
+		_, dup := seenPaths[f.Path]
+		if dup {
+			return "", fmt.Errorf("stage files: duplicate path %q", f.Path)
+		}
+		seenPaths[f.Path] = struct{}{}
 	}
 	bin, err := BinaryPath(spec)
 	if err != nil {
@@ -81,31 +92,52 @@ func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, des
 	if err != nil {
 		return "", fmt.Errorf("stage files make staging: %w", err)
 	}
-	if err := stageAllFiles(ctx, fetch, spec, bin, staging); err != nil {
+	err = stageAllFiles(ctx, fetch, spec, bin, staging)
+	if err != nil {
 		_ = os.RemoveAll(staging) //nolint:errcheck // best-effort cleanup of the failed stage
 		return "", err
 	}
-	err = os.RemoveAll(old)
+	err = publishStagingTree("stage files", staging, dest, old)
 	if err != nil {
-		return "", fmt.Errorf("stage files clear retired: %w", err)
+		return "", err
 	}
-	if _, err := os.Lstat(dest); err == nil {
+	binRel := strings.TrimPrefix(filepath.Clean(bin.Path), string(filepath.Separator))
+	return filepath.Join(dest, binRel), nil
+}
+
+// publishStagingTree swaps staging into dest: dest retires to old, staging
+// takes its place, and old is removed. On publish failure the retired
+// tree rolls back to dest. The retired tree is deleted only once dest
+// holds a tree (published or rolled back): when rollback also fails, old
+// stays as the sole last-good copy for the caller's retry instead of
+// being deleted out from under it. Errors carry the caller's prefix.
+func publishStagingTree(prefix, staging, dest, old string) error {
+	_, statErr := os.Lstat(dest)
+	destExists := statErr == nil
+	if destExists {
+		// A retired tree beside a live dest is redundant: clear it.
+		// When dest is missing, old may be the sole last-good copy
+		// from a crashed publish, so it survives until staging lands.
+		err := os.RemoveAll(old)
+		if err != nil {
+			return fmt.Errorf("%s clear retired: %w", prefix, err)
+		}
 		err = os.Rename(dest, old)
 		if err != nil {
-			return "", fmt.Errorf("stage files retire live: %w", err)
+			return fmt.Errorf("%s retire live: %w", prefix, err)
 		}
 	}
-	err = os.Rename(staging, dest)
+	err := os.Rename(staging, dest)
 	if err != nil {
 		// Roll the retired tree back: callers retry the whole stage,
 		// and without this dest stays missing while old still holds
-		// the last good tree.
+		// the last good tree. A failed rollback leaves old in place
+		// (see the doc comment); cleanup must not delete it.
 		_ = os.Rename(old, dest) //nolint:errcheck // best-effort restore on failed publish
-		return "", fmt.Errorf("stage files publish: %w", err)
+		return fmt.Errorf("%s publish: %w", prefix, err)
 	}
 	_ = os.RemoveAll(old) //nolint:errcheck // best-effort cleanup of the retired stage
-	binRel := strings.TrimPrefix(filepath.Clean(bin.Path), string(filepath.Separator))
-	return filepath.Join(dest, binRel), nil
+	return nil
 }
 
 // maxStageFiles caps staged files per workload. Validate enforces the
@@ -129,16 +161,20 @@ func stageTargetPath(f workload.FileRef, staging string) (string, error) {
 	if target != staging && !strings.HasPrefix(target, staging+string(filepath.Separator)) {
 		return "", fmt.Errorf("stage file escapes staging: %q", f.Path)
 	}
-	if err := rejectSymlinkPrefix(filepath.Dir(target), staging); err != nil {
+	err := rejectSymlinkPrefix(filepath.Dir(target), staging)
+	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	err = os.MkdirAll(filepath.Dir(target), 0o700)
+	if err != nil {
 		return "", fmt.Errorf("stage file make parent: %w", err)
 	}
-	if err := rejectSymlinkPrefix(filepath.Dir(target), staging); err != nil {
+	err = rejectSymlinkPrefix(filepath.Dir(target), staging)
+	if err != nil {
 		return "", err
 	}
-	if err := checkTargetClear(target, f.Path); err != nil {
+	err = checkTargetClear(target, f.Path)
+	if err != nil {
 		return "", err
 	}
 	return target, nil
@@ -230,14 +266,16 @@ func stageAllFiles(ctx context.Context, fetch func(ctx context.Context, digest, 
 	seen := make(map[string]stagedDigest, len(spec.Files))
 	var total int64
 	for _, f := range spec.Files {
-		if first, ok := seen[f.Digest]; ok {
+		first, ok := seen[f.Digest]
+		if ok {
 			// Copies count toward the budget too: it bounds
 			// staged disk bytes, not fetches.
 			if total+first.size > maxStageBytes {
 				return fmt.Errorf("stage files exceed %d bytes", maxStageBytes)
 			}
 			total += first.size
-			if err := copyStagedFile(first.path, f, staging, f == bin); err != nil {
+			err := copyStagedFile(first.path, f, staging, f == bin)
+			if err != nil {
 				return err
 			}
 			continue

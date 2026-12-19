@@ -93,7 +93,14 @@ func assembleRootfsWithCap(ctx context.Context, open func(digest string) (io.Rea
 			return
 		}
 		_ = os.RemoveAll(staging) //nolint:errcheck // best-effort cleanup of the failed stage
-		_ = os.RemoveAll(old)     //nolint:errcheck // best-effort cleanup of the retired tree
+		// Delete the retired tree only when dest holds a tree again
+		// (never moved, or rollback restored it). When dest is missing
+		// after a failed publish and rollback, old is the sole
+		// last-good copy and must survive for the retry.
+		_, statErr := os.Lstat(dest)
+		if statErr == nil {
+			_ = os.RemoveAll(old) //nolint:errcheck // best-effort cleanup of the retired tree
+		}
 	}()
 	err = extractBundleLayers(ctx, open, layers, staging, capBytes)
 	if err != nil {
@@ -203,26 +210,11 @@ func prepareBundleStaging(dest string) (string, string, error) {
 
 // publishBundleStaging retires dest to dest.old and renames dest.new to
 // dest. On publish failure it rolls dest.old back so callers retry a
-// whole stage and dest never stays missing.
+// whole stage and dest never stays missing. It shares the staging-tree
+// publish rules with file staging (see publishStagingTree), including
+// keeping the retired tree when rollback cannot restore it.
 func publishBundleStaging(staging, dest, old string) error {
-	err := os.RemoveAll(old)
-	if err != nil {
-		return fmt.Errorf("bundle clear retired: %w", err)
-	}
-	_, err = os.Lstat(dest)
-	if err == nil {
-		err = os.Rename(dest, old)
-		if err != nil {
-			return fmt.Errorf("bundle retire live: %w", err)
-		}
-	}
-	err = os.Rename(staging, dest)
-	if err != nil {
-		_ = os.Rename(old, dest) //nolint:errcheck // best-effort restore on failed publish
-		return fmt.Errorf("bundle publish: %w", err)
-	}
-	_ = os.RemoveAll(old) //nolint:errcheck // best-effort cleanup of the retired tree
-	return nil
+	return publishStagingTree("bundle", staging, dest, old)
 }
 
 // extractBundleLayers extracts each layer in order into staging, sharing

@@ -267,6 +267,35 @@ func TestStageFilesRejectsSwappedTarget(t *testing.T) {
 	}
 }
 
+// Duplicate staged paths refuse before any fetch runs: two entries for
+// one path would race the same destination.
+func TestStageFilesRejectsDuplicatePaths(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	fetch := func(_ context.Context, _, _ string) error {
+		calls++
+		return nil
+	}
+	spec := workload.Spec{
+		ID: uuid.New(), Image: "x", Command: []string{"/app/bin"},
+		Files: []workload.FileRef{
+			{Path: "/app/bin", Digest: testDigest},
+			{Path: "/app/bin", Digest: "sha256:" + strings.Repeat("b", 64)},
+		},
+	}
+	_, err := proc.StageFiles(context.Background(), fetch, spec, t.TempDir()+"/stage")
+	if err == nil {
+		t.Fatal("expected duplicate path error, got nil")
+	}
+	if !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("error = %q, want duplicate path", err)
+	}
+	if calls != 0 {
+		t.Fatalf("fetched %d files before rejecting duplicates", calls)
+	}
+}
+
 // More than the cap refuses before any fetch runs.
 func TestStageFilesRejectsTooMany(t *testing.T) {
 	t.Parallel()
@@ -283,6 +312,34 @@ func TestStageFilesRejectsTooMany(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), Image: "x", Files: files}
 	if _, err := proc.StageFiles(context.Background(), fetch, spec, t.TempDir()+"/stage"); err == nil {
 		t.Fatal("expected file count error")
+	}
+	if calls != 0 {
+		t.Fatalf("fetched %d files before rejecting", calls)
+	}
+}
+
+// The cap refuses before any per-file validation runs: an oversized
+// spec whose first entry is also invalid still fails with the cap
+// error, proving no validation loop or fetch-sized allocation ran.
+func TestStageFilesCapBeforeValidation(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	fetch := func(_ context.Context, _, _ string) error {
+		calls++
+		return nil
+	}
+	files := []workload.FileRef{{Path: "relative", Digest: "not-a-digest"}}
+	for i := range 64 {
+		files = append(files, workload.FileRef{Path: fmt.Sprintf("/f%d", i), Digest: "sha256:" + strings.Repeat("a", 64)})
+	}
+	spec := workload.Spec{ID: uuid.New(), Image: "x", Files: files}
+	_, err := proc.StageFiles(context.Background(), fetch, spec, t.TempDir()+"/stage")
+	if err == nil {
+		t.Fatal("expected file count error, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceed cap") {
+		t.Fatalf("error = %q, want cap rejection before validation", err)
 	}
 	if calls != 0 {
 		t.Fatalf("fetched %d files before rejecting", calls)

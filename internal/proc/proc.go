@@ -115,7 +115,8 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 	if cfg.BinPath == "" {
 		return nil, fmt.Errorf("start workload %s: empty binary path", cfg.ID)
 	}
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return nil, fmt.Errorf("start workload %s: %w", cfg.ID, err)
 	}
 	// Deliberately not CommandContext: the reconciler owns graceful
@@ -133,7 +134,7 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 	if cfg.Stderr != nil {
 		cmd.Stderr = cfg.Stderr
 	}
-	err := cmd.Start()
+	err = cmd.Start()
 	if err != nil {
 		return nil, fmt.Errorf("start workload %s: %w", cfg.ID, err)
 	}
@@ -147,7 +148,8 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 		code := 0
 		if werr != nil {
 			code = -1
-			if exitErr, ok := errors.AsType[*exec.ExitError](werr); ok {
+			exitErr, ok := errors.AsType[*exec.ExitError](werr)
+			if ok {
 				code = exitErr.ExitCode()
 			}
 		}
