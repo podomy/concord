@@ -161,7 +161,7 @@ List Cluster Nodes
 
 Output:
   NODE ID                                ADDRESS             STATE    WIREGUARD PUBLIC KEY    PRESSURE    LAT       LON        ANCHOR
-  a1b2c3d4-e5f6-7890-abcd-ef1234567890   192.168.1.10:17946  alive    +abc123xyz...           23%         47.6000   8.9000     yes
+  a1b2c3d4-e5f6-7890-abcd-ef1234567890   192.168.1.10:7946  alive    +abc123xyz...           23%         47.6000   8.9000     yes
 
 PRESSURE is the highest of the node's gossiped CPU, memory, and disk
 utilization: the number the scheduler places by. Each percent is 0-100

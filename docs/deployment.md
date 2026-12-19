@@ -58,6 +58,15 @@ Before starting any Concord node for the first time, upload your cluster's share
   cp /path/to/shared/ca.key ~/.config/concord/certs/ca.key
   chmod 600 ~/.config/concord/certs/ca.key
 
+The CA certificate must have this shape, or startup refuses it: IsCA true with valid basic constraints (critical), keyCertSign key usage, an RSA key of at least 2048 bits, and a validity window covering now. The matching ca.key must be the private half of ca.crt.
+
+Mint a compliant CA once, offline, then copy ca.crt and ca.key to every node:
+
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 3650 -subj "/CN=Concord CA" -addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  chmod 600 ca.key
+
+Migration: pre-existing CAs minted without critical basic constraints, without keyCertSign, or with an RSA key under 2048 bits are rejected at startup. Reprovisioning is mandatory for those fleets: mint a fresh CA with the recipe above, place the new ca.crt and ca.key on every node, restart the fleet, and rotate each node key so the new CA signs the binding (see CA Expiry and Rotation below).
+
   Custom Config Directory: Concord adheres to the XDG Base Directory specification. You can override the base configuration directory by setting the XDG_CONFIG_HOME environment variable (e.g. export XDG_CONFIG_HOME=/etc will store certificates in /etc/concord/certs).
 
   Workload stages unpack under config/concord/stages; keep XDG_CONFIG_HOME on the system volume.
@@ -75,7 +84,7 @@ Peers pin the first valid key they see for each node ID. A different key at the 
 
 CA Expiry and Rotation
 
-CA lifetime is 10 years from minting, shared fleet-wide so expiry is correlated. Startup warns within 30 days of NotAfter (ca certificate expiring soon) and fails closed past expiry. Rotation is manual with no CRL or reissue: mint a fresh CA offline with WriteCA, place the same ca.crt and ca.key on every node (mode 0600), restart the fleet, then rotate each node key to bump NoiseGeneration so the new CA signs the binding. Highest generation seen wins and supersedes the old binding without a revocation list.
+CA lifetime is 10 years from minting, shared fleet-wide so expiry is correlated. Startup warns within 30 days of NotAfter (ca certificate expiring soon) and fails closed past expiry. Rotation is manual with no CRL or reissue: mint a fresh CA offline with WriteCA, place the same ca.crt and ca.key on every node (mode 0600), restart the fleet, then rotate each node key to bump NoiseGeneration so the new CA signs the binding. Highest generation seen wins and supersedes the old binding without a revocation list. WriteCA keeps the superseded pair at ca.crt.bak and ca.key.bak (mode 0600): if a provisioning run is interrupted between the two renames, restore both .bak files together as a pair (they must match each other), restore ca.key to mode 0600, and rerun provisioning.
 
 Gossip Encryption Key Provisioning
 
@@ -187,6 +196,6 @@ role from its next start. No memberlist addresses on the command
 line: off-LAN anchor addresses live in the file only, keeping swarm
 addressing out of process invocations. The MQTT broker URL is the one
 exception: provision it with concord --mqtt-broker, which persists
-mqtt_broker into the same file (empty is a no-op and does not clear
-an existing value; remove mqtt_broker from config.json and restart
-to clear it).
+mqtt_broker into the same file (passing --mqtt-broker="" explicitly
+clears an existing value; omitting the flag is a no-op that leaves any
+existing value in place).
