@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/podomy/concord/internal/dataplane/types"
 )
 
 // paramsTestGUID returns a fixed service GUID for wire tests.
@@ -700,6 +702,74 @@ func TestParameterEventWire(t *testing.T) {
 	if err == nil {
 		t.Fatalf("relative node encoded, want error")
 	}
+}
+
+// TestParamWireRejectsHugeCounts checks corrupt sequence counts fail
+// against the remaining bytes before any allocation sized by the count.
+func TestParamWireRejectsHugeCounts(t *testing.T) {
+	t.Parallel()
+
+	wire := hugeServiceWire(t)
+	decoders := []struct {
+		name   string
+		decode func([]byte) error
+	}{
+		{name: "get request", decode: func(b []byte) error { _, _, _, err := DecodeGetParametersRequest(b); return err }},
+		{name: "get response", decode: func(b []byte) error { _, _, _, err := DecodeGetParametersResponse(b); return err }},
+		{name: "set request", decode: func(b []byte) error { _, _, _, err := DecodeSetParametersRequest(b); return err }},
+		{name: "set response", decode: func(b []byte) error { _, _, _, err := DecodeSetParametersResponse(b); return err }},
+		{name: "describe response", decode: func(b []byte) error { _, _, _, err := DecodeDescribeParametersResponse(b); return err }},
+	}
+	for _, tc := range decoders {
+		if err := tc.decode(wire); err == nil {
+			t.Errorf("%s with huge count accepted, want error", tc.name)
+		}
+	}
+
+	arrays := []struct {
+		name   string
+		decode func(*types.Decoder) error
+	}{
+		{name: "bool array", decode: func(d *types.Decoder) error { _, err := decodeParamBoolArray(d); return err }},
+		{name: "integer array", decode: func(d *types.Decoder) error { _, err := decodeParamIntArray(d); return err }},
+		{name: "double array", decode: func(d *types.Decoder) error { _, err := decodeParamDoubleArray(d); return err }},
+		{name: "string array", decode: func(d *types.Decoder) error { _, err := decodeParamStringArray(d); return err }},
+	}
+	for _, tc := range arrays {
+		if err := tc.decode(hugeCountDecoder(t)); err == nil {
+			t.Errorf("%s with huge count accepted, want error", tc.name)
+		}
+	}
+}
+
+// hugeServiceWire builds a service wire carrying one huge count.
+func hugeServiceWire(t *testing.T) []byte {
+	t.Helper()
+	enc := types.NewEncoder(true)
+	err := enc.WriteServiceHeader(paramsTestGUID(), 1)
+	if err != nil {
+		t.Fatalf("write service header: %v", err)
+	}
+	err = enc.WriteSequenceLength(1000000)
+	if err != nil {
+		t.Fatalf("write huge count: %v", err)
+	}
+	return enc.Bytes()
+}
+
+// hugeCountDecoder returns a decoder positioned at one huge count.
+func hugeCountDecoder(t *testing.T) *types.Decoder {
+	t.Helper()
+	enc := types.NewEncoder(true)
+	err := enc.WriteSequenceLength(1000000)
+	if err != nil {
+		t.Fatalf("write huge count: %v", err)
+	}
+	dec, err := types.NewDecoder(enc.Bytes())
+	if err != nil {
+		t.Fatalf("new decoder: %v", err)
+	}
+	return dec
 }
 
 // TestParamWireRejectsTrailing checks strict consumption.

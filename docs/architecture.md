@@ -10,7 +10,7 @@ Data Flow Diagrams
 
   CLI / Go SDK
        │
-       │ (1) POST /workload/submit
+       │ (1) POST /v1/workloads
        │     (JSON Workload Spec)
        ▼
   Unix IPC Server
@@ -79,7 +79,7 @@ Data Flow Diagrams
          │
          │ (8) Noise Pull Events
          │ (10) P2P Image/Blob Sync
-         │ (Over WireGuard Mesh)
+         │ (Over peer underlay addresses: journal :8443, blobs :8444)
          ▼
   [ Local Node A ]
   Peer Sync Loop (internal/peersync)
@@ -112,9 +112,12 @@ blobs into 256KB chunks with per-chunk sha plus root; peersync moves
 only missing chunks peer to peer with no new control plane. File
 artifacts use concord-files on the wire and index sync state under
 concord-blobs; serving answers by digest no matter the repo. Clients
-use 127.0.0.1 loopback; the registry binds 0.0.0.0 so peers sync on
-the same port. Store shape, wire verbs, caps, and sync details live in
-docs/blob.md.
+use 127.0.0.1 loopback; the registry binds 0.0.0.0:8444
+unauthenticated, so peers fetch over plain HTTP to the member's
+underlay address on the same port. Reachability is the only gate:
+digest checks protect integrity, not confidentiality or
+authorization. Store shape, wire verbs, caps, and sync details live
+in docs/blob.md.
 
 ---
 
@@ -247,7 +250,7 @@ reachable is the whole requirement. Robots sharing no routable path
 need nothing at all: they are separate fleets by definition, and no
 discovery mechanism fixes physics.
 
-The embedded DNS server (:15353) serves names to workloads, not to
+The embedded DNS server (:8053) serves names to workloads, not to
 discovery. Nodes find each other through the ways above; nothing
 queries anyone's DNS to bootstrap, and no external DNS is ever required.
 
@@ -269,9 +272,10 @@ failure model.
 
 Concrete example. A depot anchor serves a 40-truck pit: the anchor
 holds still with backhaul, trucks join through it or over depot-LAN
-mDNS, gossip costs each truck ~2 KB/s, and a pressure update reaches
-every truck in ~200ms. A surveyor robot 50km out in the exploration
-field joins the same segment through the same anchor over its long
+mDNS, gossip costs each truck ~3 KB/s, and a pressure update is
+visible to a peer in ~200ms and fleet-wide in several hundred ms
+(log3(N) gossip rounds of 200ms each). A surveyor robot 50km out in
+the exploration field joins the same segment through the same anchor over its long
 link: it dials one address, learns the mesh, syncs the journal, and
 runs. Distance changes nothing about membership. A hierarchy would
 insert a representative layer between the surveyor and the pit to save
@@ -283,7 +287,7 @@ nothing.
 
 Scheduling
 
-In each connected segment, the alive node with the lowest UUID string is the leader. It assigns unassigned workloads highest class first to the alive peer with the lowest pressure that fits the workload's memory request, breaking ties by fewest active workloads. A request nothing fits waits unassigned for the next tick instead of landing where it cannot run, unless a higher class displaces a lower one (see docs/qos.md). When segments reunite, journals sync and state converges. Orphaned workloads are reassigned as described below. Pressure sampling and placement order are detailed in docs/metrics.md.
+In each connected segment, the alive node with the lowest UUID string is the leader. It handles orphans first (specs whose owner is no longer alive), then assigns unassigned workloads highest class first, each to the alive peer pickNode returns: lowest pressure among members that fit the workload's memory request, breaking ties by fewest active workloads. A request nothing fits waits unassigned for the next tick instead of landing where it cannot run, unless a higher class displaces a lower one (see docs/qos.md). When segments reunite, journals sync and state converges. Pressure sampling and placement order are detailed in docs/metrics.md.
 
 The scheduler reads pressure only from gossip, never from the local
 sampler, and that indirection is intentional. The leader sees exactly
@@ -301,11 +305,11 @@ An orphan is a live spec (Removed=false) with AssignedNodeID != Nil whose owner 
 Only the segment leader acts, via internal/reconciler/scheduler.go:scheduleWorkloads, invoked leader-only from RunLoop on each tick. Each tick does exactly this:
 
 1. Read members and build the alive set. Zero alive members is a no-op; nothing is assigned or reassigned.
-2. Skip tombstones. A spec with Removed=true is never reassigned; a stop wins over any spec copy at any epoch.
-3. Assign unassigned. A spec with AssignedNodeID == Nil is assigned to the pickNode choice (alive preferred, then lowest pressure, then fewest active workloads) and recorded as one new workload.spec event. Initial assignments carry epoch zero.
-4. Skip healthy owners. A spec whose AssignedNodeID is in the alive set is left alone.
-5. Reassign orphans. The owner is not alive, so the spec is pointed at the alive pickNode choice, AssignmentEpoch is incremented by one, and one new workload.spec event is recorded through RecordEventAndLog. The next tick reads the new copy from the view, so each orphan is rewritten once per epoch.
-6. Guard the target. If the pickNode choice is not alive, the spec is skipped this tick.
+2. Classify specs (pendingIndexes). A spec with Removed=true is skipped - a stop wins over any spec copy at any epoch. A spec whose AssignedNodeID is in the alive set is healthy and left alone. Orphans (owner not alive) come first; unassigned specs (AssignedNodeID == Nil) follow, highest QoS class first, view order within a class.
+3. Reassign orphans first. The owner is not alive, so the spec is pointed at the pickNode choice, AssignmentEpoch is incremented by one, and one new workload.spec event is recorded through RecordEventAndLog. The next tick reads the new copy from the view, so each orphan is rewritten once per epoch.
+4. Assign unassigned. A spec with AssignedNodeID == Nil is assigned to the pickNode choice and recorded as one new workload.spec event. Initial assignments carry epoch zero.
+
+pickNode only returns alive members that fit the request (lowest pressure, then fewest active workloads), so there is no separate liveness guard to apply after the choice: a spec pickNode cannot place waits for the next tick.
 
 Convergence follows the view rules in internal/journalview/workloads.go (putEvent, keepStored): the higher epoch always supersedes the stored copy, equal epochs fall back to byte-larger serialization, and tombstones dominate both. Concurrent reassignments from opposite partitions therefore converge on the highest epoch, and stale copies never resurrect a stopped workload. Execution stays at-most-once per partition: the reconciler runs a spec only on its assigned node.
 
@@ -393,7 +397,7 @@ Each additional kind would multiply the expensive surfaces: its own view with me
 
 What dies with the workload
 
-A stop reaps everything the workload owns, storage included. The tombstone (Removed=true) dominates every live copy at any epoch, and nothing attached to the workload survives it. No storage survives tombstoning the workload, and this follows from failover rather than simplicity: a workload can be reassigned to another node at any time, so node-local data that outlives it strands itself where nothing runs. Making such data useful would require replicated volumes, a consistency subsystem of its own that contradicts local-first. Durable needs already have homes: shared mission state belongs in the journal where it converges, images and models in the registry, logs streamed out. What remains is scratch space, workload-scoped by nature, provisioned with the workload and deleted with it.
+A stop reaps everything the workload owns, storage included. The tombstone (Removed=true) dominates every live copy at any epoch, and nothing attached to the workload survives it as workload-owned storage: stage directories are reaped with the workload, while blob chunks stay in the content-addressed store until operator GC (see Garbage in docs/files.md), where dedup may keep them alive for other specs. This follows from failover rather than simplicity: a workload can be reassigned to another node at any time, so node-local data that outlives it strands itself where nothing runs. Making such data useful would require replicated volumes, a consistency subsystem of its own that contradicts local-first. Durable needs already have homes: shared mission state belongs in the journal where it converges, images and models in the registry, logs streamed out. What remains is scratch space, workload-scoped by nature, provisioned with the workload and deleted with it.
 
 When a kind splits out
 

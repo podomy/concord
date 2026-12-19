@@ -54,6 +54,10 @@ type WorkloadEntry struct {
 	Spec         workload.Spec
 	Stopping     bool
 	restartCount int
+	// exitedAt records when this run exited, so the next launch can
+	// tell a crash-loop streak from a long healthy run (which resets
+	// the restart count) when it inherits the count.
+	exitedAt time.Time
 	// unhealthyReported is edge-triggered dedup for workload.unhealthy: the
 	// fast beat runs every 500ms, so without it a still-sick workload would
 	// append one journal event per beat. Set on first report, cleared on
@@ -372,7 +376,10 @@ func reapDisplaced(
 			logger.Debug("reap lookup failed, leaving entry", logs.String("id", id.String()), logs.Error(err))
 			continue
 		}
-		if spec == nil || spec.Removed || spec.AssignedNodeID == nodeID {
+		if spec == nil {
+			continue
+		}
+		if !spec.Removed && spec.AssignedNodeID == nodeID {
 			continue
 		}
 		if entry.ExitStatus == nil && !entry.Stopping {
@@ -542,16 +549,19 @@ func reconcileWorkloadSpec(
 	sampler *node.Sampler,
 	specs map[uuid.UUID]workload.Spec,
 ) {
-	if spec.AssignedNodeID != nodeID {
-		return
-	}
-
 	entry, exists := running[spec.ID]
 
 	// 1. Spec was removed -> stop process if running, or purge entry if exited.
+	// Checked before the assignment guard: a tombstone retains the
+	// deleter's copy of AssignedNodeID, which may name another node
+	// after a reassignment, and the local duplicate must still stop.
 	if spec.Removed {
 		delete(blocked, spec.ID)
 		reconcileRemovedSpec(logger, spec, running, entry, peerService)
+		return
+	}
+
+	if spec.AssignedNodeID != nodeID {
 		return
 	}
 
@@ -684,7 +694,8 @@ func handleExitedEntry(entry *WorkloadEntry, spec workload.Spec, running map[uui
 		if entry.restartAfter.After(clock.Now()) {
 			return false
 		}
-		delete(running, spec.ID)
+		// Keep the exited entry until launchWithConfig overwrites
+		// it: the restart streak carries over through it.
 		peerService.SetWorkloadCount(countLiveEntries(running))
 		return true
 	}
@@ -703,7 +714,8 @@ func evaluateRestart(entry *WorkloadEntry, spec workload.Spec, running map[uuid.
 		return false
 	}
 
-	delete(running, spec.ID) // Policy allows restart; clear old entry for new process start.
+	// Keep the exited entry until launchWithConfig overwrites it:
+	// the restart streak carries over through it.
 	peerService.SetWorkloadCount(countLiveEntries(running))
 	return true
 }
@@ -769,6 +781,15 @@ func launchWithConfig(ctx context.Context, logger *logs.Logger, launcher proc.La
 		Spec:      spec,
 		startedAt: clock.Now(),
 		done:      make(chan struct{}),
+	}
+	// Carry the crash-loop streak across entry replacement: an
+	// exited predecessor's count escalates backOff until a run
+	// survives a minute, which resets the streak.
+	if old := running[spec.ID]; old != nil && old.ExitStatus != nil {
+		entry.restartCount = old.restartCount
+		if old.exitedAt.Sub(old.startedAt) > time.Minute {
+			entry.restartCount = 0
+		}
 	}
 	running[spec.ID] = &entry
 	peerService.SetWorkloadCount(countLiveEntries(running))
@@ -972,7 +993,9 @@ func handleExitEvent(
 
 	entry.ExitStatus = &status
 	entry.restartCount++
-	entry.restartAfter = clock.Now().Add(backOff(entry.restartCount))
+	now := clock.Now()
+	entry.exitedAt = now
+	entry.restartAfter = now.Add(backOff(entry.restartCount))
 	if entry.done != nil {
 		select {
 		case <-entry.done:
@@ -1170,18 +1193,22 @@ func stageDirPath(specID uuid.UUID) (string, error) {
 	return filepath.Join(dir, "concord", "stages", specID.String()), nil
 }
 
-// backOff computes an exponential backoff duration based on restart attempts, capped at 60s.
+// backOff computes an exponential backoff duration based on restart
+// attempts: 2s, 4s, 8s, 16s, 32s, then capped at 60s. The streak
+// itself is carried across entry replacement by launchWithConfig
+// and reset by a run that survives over a minute.
 func backOff(restartCount int) time.Duration {
 	maxBackoff := time.Second * 60
-	if restartCount > 30 {
+	if restartCount < 1 {
+		restartCount = 1
+	}
+	shift := restartCount - 1
+	if shift > 5 {
 		return maxBackoff
 	}
-
-	duration := time.Duration(restartCount*2) * time.Second
-
+	duration := time.Second << (1 + shift) // 2s, 4s, 8s, 16s, 32s, 64s capped below
 	if duration > maxBackoff {
 		return maxBackoff
 	}
-
 	return duration
 }

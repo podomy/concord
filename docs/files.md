@@ -114,21 +114,26 @@ Size, secrets, garbage: documented, not solved
   only), so store growth is disk planning. The distribution
   doctrine still applies to large models: stage at the depot, pre-warm
   while charging, stagger rollouts (docs/deployment.md).
-- Secrets. Blobs replicate in plaintext to every node. The mesh
-  is trusted, so fleet credentials ride fine as-is. Anything with a
-  narrower audience than the fleet (customer data, per-tenant keys)
-  should be encrypted before the push and decrypted inside the
-  workload at start: Concord stays a byte store that never sees the
-  key, and the application owns its secrecy end to end.
+- Secrets. Blobs replicate in plaintext to every node over peer
+  underlay addresses. The registry binds 0.0.0.0:8444 with no
+  authentication, so reachability is the only gate: anyone who can
+  dial the port can fetch. Digest checks protect integrity, not
+  confidentiality or authorization, so fleet credentials ride only
+  where the LAN itself is trusted. Anything with a narrower
+  audience than the fleet (customer data, per-tenant keys) should
+  be encrypted before the push and decrypted inside the workload
+  at start: Concord stays a byte store that never sees the key,
+  and the application owns its secrecy end to end.
 - Garbage. Stopped workloads leave their chunks; dedup softens it,
   cleanup is operator-owned like track rotation and journal archival.
   Store-side collection is a later lever with numbers behind it.
 
-Blob transport posture. File and image bytes move as plaintext HTTP on
-the mesh port between members; integrity comes from digest
-verification on receipt, not from the channel. Confidentiality is an
-assumption, not a mechanism: it rests on physical and network trust in
-the fleet LAN, so the posture is fleet-only by design.
+Blob transport posture. File and image bytes move as plaintext HTTP
+to peer underlay addresses on port 8444; the registry binds
+0.0.0.0:8444 unauthenticated. Integrity comes from digest
+verification on receipt, not from the channel. Reachability is the
+only gate - there is no confidentiality or authorization mechanism -
+so treat blob bytes as visible to anything that can reach the port.
 
 Image workloads
 

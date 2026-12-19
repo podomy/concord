@@ -2000,6 +2000,14 @@ func guidBytes(guid GUID) []byte {
 	return out
 }
 
+// spdpRemoteCap bounds RemoteTable entries and tombstones each.
+//
+// It mirrors sedpAuxCap (1024) so unauthenticated SPDP churn cannot grow
+// either map without bound before the lease sweep runs. At cap a new
+// prefix drops loudly instead of evicting a live entry; existing prefixes
+// refresh and update in place past the cap as before.
+const spdpRemoteCap = 1024
+
 // RemoteTable tracks remote participants by GUID prefix.
 //
 // It is the partition local index for SPDP: entries expire by lease,
@@ -2268,6 +2276,28 @@ func (t *RemoteTable) TombstoneSeq(prefix GUIDPrefix) (uint64, bool) {
 	return tomb.seq, true
 }
 
+// installTombstoneLocked stores one tombstone unless a new prefix would
+// exceed spdpRemoteCap. Caller holds the lock.
+//
+// An existing prefix updates in place at any size. A new prefix at
+// cap drops loudly: callers still
+// complete the entry removal that produced the tombstone, so a dispose,
+// remove, or sweep at cap deletes the entry without growing the map.
+func (t *RemoteTable) installTombstoneLocked(prefix GUIDPrefix, tomb spdpTombstone) {
+	if _, seen := t.tombstones[prefix]; !seen && len(t.tombstones) >= spdpRemoteCap {
+		n := spdpParseDrops.Add(1)
+		log.Printf("dds: spdp tombstone table full drop prefix=%x dropping %d", prefix, n)
+
+		return
+	}
+
+	if t.tombstones == nil {
+		t.tombstones = make(map[GUIDPrefix]spdpTombstone)
+	}
+
+	t.tombstones[prefix] = tomb
+}
+
 // handleDisposeLocked removes one prefix. Caller holds the lock.
 //
 // A dispose at the stored sequence is a routine multicast duplicate and
@@ -2305,7 +2335,7 @@ func (t *RemoteTable) handleDisposeLocked(ann Announcement, now time.Time) (bool
 		}
 		tomb.seq = ann.Sequence
 		tomb.expiresAt = now.Add(maxSPDPLease)
-		t.tombstones[ann.GUID.Prefix] = tomb
+		t.installTombstoneLocked(ann.GUID.Prefix, tomb)
 
 		return false, 0, nil, nil
 	}
@@ -2322,7 +2352,7 @@ func (t *RemoteTable) handleDisposeLocked(ann Announcement, now time.Time) (bool
 	}
 
 	delete(t.entries, ann.GUID.Prefix)
-	t.tombstones[ann.GUID.Prefix] = spdpTombstone{seq: ann.Sequence, expiresAt: now.Add(maxSPDPLease)}
+	t.installTombstoneLocked(ann.GUID.Prefix, spdpTombstone{seq: ann.Sequence, expiresAt: now.Add(maxSPDPLease)})
 	t.generation++
 
 	return true, t.generation, t.onChange, nil
@@ -2358,7 +2388,9 @@ func spdpManualExpiry(ann Announcement, expiry time.Time) time.Time {
 //
 // A tombstone sequence match is a duplicate and returns silently; a
 // strictly older sequence fails loudly; only a newer sequence deletes
-// the tombstone and installs. Caller holds the lock.
+// the tombstone and installs. A new prefix at spdpRemoteCap drops loudly
+// without deleting its tombstone, bumping generation, or firing the hook:
+// only accepted installs count as changes. Caller holds the lock.
 func (t *RemoteTable) installAliveLocked(ann Announcement, expiry time.Time) (bool, uint64, func(uint64), error) {
 	err := t.spdp2CheckDomainLocked(ann)
 	if err != nil {
@@ -2370,7 +2402,9 @@ func (t *RemoteTable) installAliveLocked(ann Announcement, expiry time.Time) (bo
 		return false, 0, nil, err
 	}
 
-	if tomb, seen := t.tombstones[ann.GUID.Prefix]; seen {
+	tomb, tombSeen := t.tombstones[ann.GUID.Prefix]
+
+	if tombSeen {
 		if ann.Sequence == tomb.seq {
 			return false, 0, nil, nil
 		}
@@ -2380,6 +2414,16 @@ func (t *RemoteTable) installAliveLocked(ann Announcement, expiry time.Time) (bo
 
 			return false, 0, nil, fmt.Errorf("dds: spdp stale alive seq=%d last=%d: %w", ann.Sequence, tomb.seq, ErrStaleSPDP)
 		}
+	}
+
+	if _, present := t.entries[ann.GUID.Prefix]; !present && len(t.entries) >= spdpRemoteCap {
+		n := spdpParseDrops.Add(1)
+		log.Printf("dds: spdp remote table full drop prefix=%x dropping %d", ann.GUID.Prefix, n)
+
+		return false, 0, nil, nil
+	}
+
+	if tombSeen {
 		delete(t.tombstones, ann.GUID.Prefix)
 	}
 	t.entries[ann.GUID.Prefix] = ParticipantInfo{
@@ -2465,7 +2509,7 @@ func spdpPeerDescriptor(ann Announcement) ddssecurity.PeerDescriptor {
 func (t *RemoteTable) evictHostileLocked(ann Announcement, expiry time.Time, secErr error) (bool, uint64, func(uint64), error) {
 	now := expiry.Add(-ann.Lease)
 	delete(t.entries, ann.GUID.Prefix)
-	t.tombstones[ann.GUID.Prefix] = spdpTombstone{seq: ann.Sequence, expiresAt: now.Add(maxSPDPLease)}
+	t.installTombstoneLocked(ann.GUID.Prefix, spdpTombstone{seq: ann.Sequence, expiresAt: now.Add(maxSPDPLease)})
 	t.generation++
 
 	return true, t.generation, t.onChange, fmt.Errorf("dds: spdp refuse hostile refresh: %w", secErr)
@@ -2661,7 +2705,7 @@ func (t *RemoteTable) Remove(prefix GUIDPrefix) bool {
 	}
 
 	delete(t.entries, prefix)
-	t.tombstones[prefix] = spdpTombstone{seq: existing.LastSeq, expiresAt: existing.LeaseExpiry.Add(maxSPDPLease)}
+	t.installTombstoneLocked(prefix, spdpTombstone{seq: existing.LastSeq, expiresAt: existing.LeaseExpiry.Add(maxSPDPLease)})
 	t.generation++
 
 	gen := t.generation
@@ -2689,7 +2733,7 @@ func (t *RemoteTable) RemoveSpdp2At(prefix GUIDPrefix, now time.Time) bool {
 	}
 
 	delete(t.entries, prefix)
-	t.tombstones[prefix] = spdpTombstone{seq: existing.LastSeq, expiresAt: now.Add(maxSPDPLease)}
+	t.installTombstoneLocked(prefix, spdpTombstone{seq: existing.LastSeq, expiresAt: now.Add(maxSPDPLease)})
 	t.generation++
 
 	gen := t.generation
@@ -2743,7 +2787,7 @@ func (t *RemoteTable) Sweep(now time.Time) int {
 		}
 
 		delete(t.entries, prefix)
-		t.tombstones[prefix] = spdpTombstone{seq: info.LastSeq, expiresAt: now.Add(maxSPDPLease)}
+		t.installTombstoneLocked(prefix, spdpTombstone{seq: info.LastSeq, expiresAt: now.Add(maxSPDPLease)})
 		removed++
 	}
 

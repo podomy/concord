@@ -202,6 +202,8 @@ func schedulePending(
 	if !initial && chosenMember.State != peerdiscovery.NodeStateAlive {
 		return
 	}
+	prevAssigned := spec.AssignedNodeID
+	prevEpoch := spec.AssignmentEpoch
 	spec.AssignedNodeID = chosenMember.ID
 	if spec.Resources.MemoryMB > 0 {
 		reserved[chosenMember.ID] += reservationBytes(spec.Resources.MemoryMB)
@@ -209,6 +211,7 @@ func schedulePending(
 	if initial {
 		if err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec assigned"); err != nil {
 			reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
+			spec.AssignedNodeID = prevAssigned
 			return
 		}
 		return
@@ -216,7 +219,8 @@ func schedulePending(
 	spec.AssignmentEpoch++
 	if err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec reassigned"); err != nil {
 		reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
-		spec.AssignmentEpoch--
+		spec.AssignmentEpoch = prevEpoch
+		spec.AssignedNodeID = prevAssigned
 		return
 	}
 }

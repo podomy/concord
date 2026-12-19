@@ -1814,6 +1814,8 @@ func TestSEDPOverlongLengthPrefix(t *testing.T) {
 		{name: "string overlong BE", raw: sedpEncodeBECDRString(long), isString: true, littleEndian: false, wantErr: true},
 		{name: "string at cap", raw: sedpEncodeCDRString(atCap), isString: true, littleEndian: true, wantErr: false},
 		{name: "sequence overlong LE", raw: sedpEncodeOctetSequence([]byte(long)), littleEndian: true, wantErr: true},
+		{name: "sequence max uint32 LE", raw: []byte{0xff, 0xff, 0xff, 0xff}, littleEndian: true, wantErr: true},
+		{name: "sequence max uint32 BE", raw: []byte{0xff, 0xff, 0xff, 0xff}, littleEndian: false, wantErr: true},
 		{name: "sequence overlong BE", raw: sedpEncodeBEOctetSequence(long), littleEndian: false, wantErr: true},
 		{name: "sequence at cap", raw: sedpEncodeOctetSequence([]byte(atCap)), littleEndian: true, wantErr: false},
 		{name: "string short prefix", raw: []byte{0x01}, isString: true, littleEndian: true, wantErr: true},

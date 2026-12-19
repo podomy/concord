@@ -823,6 +823,10 @@ func decodeStringSlice(dec *types.Decoder) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dds: decode string count: %w", err)
 	}
+	err = dec.CheckSequenceAllocation(n, 4)
+	if err != nil {
+		return nil, fmt.Errorf("dds: decode string count: %w", err)
+	}
 	out := make([]string, 0, n)
 	for range n {
 		v, err := dec.ReadString()
@@ -940,6 +944,10 @@ func decodeParamBoolArray(dec *types.Decoder) ([]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dds: decode bool array count: %w", err)
 	}
+	err = dec.CheckSequenceAllocation(count, 1)
+	if err != nil {
+		return nil, fmt.Errorf("dds: decode bool array count: %w", err)
+	}
 	out := make([]bool, 0, count)
 	for range count {
 		v, err := dec.ReadBool()
@@ -954,6 +962,10 @@ func decodeParamBoolArray(dec *types.Decoder) ([]bool, error) {
 // decodeParamIntArray reads an int64 sequence for one ParameterValue.
 func decodeParamIntArray(dec *types.Decoder) ([]int64, error) {
 	count, err := dec.ReadSequenceLength()
+	if err != nil {
+		return nil, fmt.Errorf("dds: decode integer array count: %w", err)
+	}
+	err = dec.CheckSequenceAllocation(count, 8)
 	if err != nil {
 		return nil, fmt.Errorf("dds: decode integer array count: %w", err)
 	}
@@ -974,6 +986,10 @@ func decodeParamDoubleArray(dec *types.Decoder) ([]float64, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dds: decode double array count: %w", err)
 	}
+	err = dec.CheckSequenceAllocation(count, 8)
+	if err != nil {
+		return nil, fmt.Errorf("dds: decode double array count: %w", err)
+	}
 	out := make([]float64, 0, count)
 	for range count {
 		v, err := dec.ReadFloat64()
@@ -988,6 +1004,10 @@ func decodeParamDoubleArray(dec *types.Decoder) ([]float64, error) {
 // decodeParamStringArray reads a string sequence for one ParameterValue.
 func decodeParamStringArray(dec *types.Decoder) ([]string, error) {
 	count, err := dec.ReadSequenceLength()
+	if err != nil {
+		return nil, fmt.Errorf("dds: decode string array count: %w", err)
+	}
+	err = dec.CheckSequenceAllocation(count, 4)
 	if err != nil {
 		return nil, fmt.Errorf("dds: decode string array count: %w", err)
 	}
@@ -1129,6 +1149,10 @@ func encodeParameterSeq(enc *types.Encoder, params []Parameter) error {
 // decodeParameterSeq reads a Parameter sequence.
 func decodeParameterSeq(dec *types.Decoder) ([]Parameter, error) {
 	n, err := dec.ReadSequenceLength()
+	if err != nil {
+		return nil, fmt.Errorf("dds: decode parameter count: %w", err)
+	}
+	err = dec.CheckSequenceAllocation(n, 6)
 	if err != nil {
 		return nil, fmt.Errorf("dds: decode parameter count: %w", err)
 	}
@@ -1464,14 +1488,20 @@ func encodeServiceItems[T any](guid [8]byte, seq uint64, littleEndian bool, item
 }
 
 // decodeServiceItems decodes one service response carrying a sequence.
-// countMsg names the count field for wrapped errors.
-func decodeServiceItems[T any](wire []byte, countMsg string, decodeItem func(*types.Decoder) (T, error)) ([]T, [8]byte, uint64, error) {
+// countMsg names the count field for wrapped errors. elemSize is the
+// conservative minimum wire bytes per item, checked against the remaining
+// bytes before allocation so a corrupt count cannot force a huge make.
+func decodeServiceItems[T any](wire []byte, countMsg string, elemSize int, decodeItem func(*types.Decoder) (T, error)) ([]T, [8]byte, uint64, error) {
 	var guid [8]byte
 	dec, gotGUID, seq, err := newServiceDecoder(wire)
 	if err != nil {
 		return nil, guid, 0, err
 	}
 	n, err := dec.ReadSequenceLength()
+	if err != nil {
+		return nil, guid, 0, fmt.Errorf("%s: %w", countMsg, err)
+	}
+	err = dec.CheckSequenceAllocation(n, elemSize)
 	if err != nil {
 		return nil, guid, 0, fmt.Errorf("%s: %w", countMsg, err)
 	}
@@ -1534,6 +1564,10 @@ func DecodeGetParametersResponse(wire []byte) ([]ParamValue, [8]byte, uint64, er
 		return nil, guid, 0, err
 	}
 	n, err := dec.ReadSequenceLength()
+	if err != nil {
+		return nil, guid, 0, fmt.Errorf("dds: decode get response count: %w", err)
+	}
+	err = dec.CheckSequenceAllocation(n, 21)
 	if err != nil {
 		return nil, guid, 0, fmt.Errorf("dds: decode get response count: %w", err)
 	}
@@ -1671,7 +1705,7 @@ func EncodeSetParametersResponse(results []SetParametersResult, guid [8]byte, se
 
 // DecodeSetParametersResponse decodes a SetParameters response.
 func DecodeSetParametersResponse(wire []byte) ([]SetParametersResult, [8]byte, uint64, error) {
-	return decodeServiceItems(wire, "dds: decode set response count", decodeResult)
+	return decodeServiceItems(wire, "dds: decode set response count", 5, decodeResult)
 }
 
 // EncodeSetAtomicallyRequest encodes a SetParametersAtomically request.
@@ -1825,7 +1859,7 @@ func EncodeDescribeParametersResponse(descs []ParamDescriptor, guid [8]byte, seq
 
 // DecodeDescribeParametersResponse decodes a DescribeParameters response.
 func DecodeDescribeParametersResponse(wire []byte) ([]ParamDescriptor, [8]byte, uint64, error) {
-	return decodeServiceItems(wire, "dds: decode describe response count", decodeDescriptor)
+	return decodeServiceItems(wire, "dds: decode describe response count", 23, decodeDescriptor)
 }
 
 // validateParameterEventNode rejects empty, relative, or whitespace node names.

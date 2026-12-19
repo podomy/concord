@@ -51,9 +51,12 @@ Key inventory
 
 The cluster has exactly one CA keypair, created once by the operator and
 shared to every node. ca.crt carries the CA public key and is storage only:
-Concord never performs X.509 verification and never checks dates. ca.key
-holds the CA private key, which produces one RSA signature per node over that
-node's parcel. That signature is the node's membership credential.
+the handshake performs no X.509 chain verification and ignores dates, but
+boot validateCA still checks the CA validity window, warns 30 days before
+expiry, and fails closed outside it, so node clocks must sit inside the CA
+window. ca.key holds the CA private key, which produces one RSA signature
+per node over that node's parcel. That signature is the node's membership
+credential.
 
 Each node generates its own X25519 static keypair on first boot, stored as 32
 raw bytes in noise/secret.key. The private half never leaves disk. Beside
@@ -189,9 +192,10 @@ sends anything readable to an unverified peer: the responder sends no reply
 bytes before verifying, and the dialer sends no sync bytes before verifying.
 
 After the handshake, sync runs as plain HTTP/1.1 over the encrypted channel:
-same POST /v1/sync, same cursors, same idempotent apply. One
-connection carries one sync; session keys are discarded on close, so recorded
-traffic cannot be decrypted later from a stolen static key.
+same POST /v1/sync, same cursors, same idempotent apply. Sessions are
+pooled and reused per peer for up to 60s (transport/client.go
+maxSessionAge), so one session may carry several syncs before it is closed
+and its keys discarded.
 
 Verification rules
 

@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -35,6 +36,10 @@ type KeyPinner struct {
 	pins    *journalview.PinnedKeys
 	verify  transport.Verifier
 	logger  *logs.Logger
+	// mu serializes check-and-pin so two concurrent handshakes
+	// presenting different keys at one generation cannot both pass
+	// the first-sight gap before either records.
+	mu sync.Mutex
 }
 
 // newKeyPinner builds the transport verifier for this node: CA signature
@@ -76,6 +81,8 @@ func newKeyPinner(
 // Verify checks a presented Noise parcel: CA signature first, so an unsigned
 // key is never pinned, then the pin table.
 func (p *KeyPinner) Verify(ctx context.Context, id uuid.UUID, generation uint64, pub, sig []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.verify(id, generation, pub, sig); err != nil {
 		return fmt.Errorf("verify peer %s generation %d: %w", id, generation, err)
 	}

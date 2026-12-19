@@ -1250,6 +1250,140 @@ func TestRemoteTableRemove(t *testing.T) {
 	}
 }
 
+// seedGUIDPrefix builds the i-th seeded participant prefix.
+func seedGUIDPrefix(i int) GUIDPrefix {
+	var prefix GUIDPrefix
+
+	binary.BigEndian.PutUint64(prefix[4:12], uint64(i+1)) //nolint:gosec // G115: seed indexes stay small in this test.
+
+	return prefix
+}
+
+// fillEntriesAtCap seeds the entry table to its cap.
+func fillEntriesAtCap(table *RemoteTable, now time.Time) {
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	for i := range spdpRemoteCap {
+		table.entries[seedGUIDPrefix(i)] = ParticipantInfo{
+			GUID:        GUID{Prefix: seedGUIDPrefix(i), EntityID: participantEntityID},
+			LeaseExpiry: now.Add(time.Minute),
+			LastSeq:     1,
+		}
+	}
+}
+
+// fillTombstonesAtCap seeds the tombstone table to its cap.
+func fillTombstonesAtCap(table *RemoteTable, now time.Time) {
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	for i := range spdpRemoteCap {
+		var prefix GUIDPrefix
+
+		binary.BigEndian.PutUint64(prefix[4:12], uint64(100000+i))
+		table.tombstones[prefix] = spdpTombstone{seq: 1, expiresAt: now.Add(time.Hour)}
+	}
+}
+
+// TestRemoteTableCaps checks entry and tombstone caps drop new prefixes
+// without evicting live entries or bumping generation on dropped installs.
+func TestRemoteTableCaps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(7000, 0).UTC()
+	table := NewRemoteTable(nil)
+
+	fillEntriesAtCap(table, now)
+
+	overflow := testGUID(0xEE)
+	alive := mustMarshalAlive(t, overflow, 0, 1, 10*time.Second)
+
+	err := table.HandlePacket(alive, now)
+	if err != nil {
+		t.Fatalf("overflow alive at cap: %v, want ignored", err)
+	}
+
+	if _, ok := table.Get(overflow.Prefix); ok {
+		t.Fatalf("overflow prefix installed at cap")
+	}
+
+	if table.Len() != spdpRemoteCap {
+		t.Fatalf("len = %d, want %d", table.Len(), spdpRemoteCap)
+	}
+
+	if table.Generation() != 0 {
+		t.Fatalf("gen = %d, want 0 after dropped install", table.Generation())
+	}
+
+	existing := GUID{Prefix: seedGUIDPrefix(0), EntityID: participantEntityID}
+	refresh := mustMarshalAlive(t, existing, 0, 2, 10*time.Second)
+
+	err = table.HandlePacket(refresh, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("existing refresh at cap: %v", err)
+	}
+
+	if table.Generation() != 1 {
+		t.Fatalf("gen = %d, want 1 after accepted refresh", table.Generation())
+	}
+}
+
+// TestRemoteTableTombstoneCaps checks the tombstone cap drops new
+// tombstones without blocking entry removal or generation bumps.
+func TestRemoteTableTombstoneCaps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(7000, 0).UTC()
+	table := NewRemoteTable(nil)
+
+	fillEntriesAtCap(table, now)
+	fillTombstonesAtCap(table, now)
+
+	victim := GUID{Prefix: seedGUIDPrefix(1), EntityID: participantEntityID}
+	bye := mustMarshalDispose(t, victim, 0, 2)
+
+	err := table.HandlePacket(bye, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("dispose at tombstone cap: %v", err)
+	}
+
+	if _, ok := table.Get(victim.Prefix); ok {
+		t.Fatalf("victim entry remains after dispose at tombstone cap")
+	}
+
+	if _, ok := table.TombstoneSeq(victim.Prefix); ok {
+		t.Fatalf("victim tombstone installed past cap")
+	}
+
+	if table.Generation() != 1 {
+		t.Fatalf("gen = %d, want 1 after accepted dispose removal", table.Generation())
+	}
+
+	table.mu.Lock()
+
+	stale := table.entries[seedGUIDPrefix(2)]
+	stale.LeaseExpiry = now
+	table.entries[seedGUIDPrefix(2)] = stale
+
+	table.mu.Unlock()
+
+	removed := table.Sweep(now.Add(time.Second))
+	if removed != 1 {
+		t.Fatalf("sweep removed = %d, want 1", removed)
+	}
+
+	if _, ok := table.TombstoneSeq(seedGUIDPrefix(2)); ok {
+		t.Fatalf("swept tombstone installed past cap")
+	}
+
+	table.mu.Lock()
+	nTomb := len(table.tombstones)
+	table.mu.Unlock()
+
+	if nTomb != spdpRemoteCap {
+		t.Fatalf("tombstones = %d, want %d", nTomb, spdpRemoteCap)
+	}
+}
+
 // TestRemoteTableStaleIgnored checks stale sequences fail loudly without bumping.
 func TestRemoteTableStaleIgnored(t *testing.T) {
 	t.Parallel()

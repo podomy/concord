@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"testing"
@@ -377,6 +378,46 @@ func TestSecGapsRekeyOnEnableKeyRevisionacc9(t *testing.T) {
 
 	if RekeyOnEnableKeyRevision(nil, 7, "") {
 		t.Fatalf("nil governance must not request rekey")
+	}
+}
+
+// TestSuitePeersCap pins the recorded-decision bound: new identities past
+// the cap stop recording, existing identities still update, and refusals
+// still return their decision error.
+func TestSuitePeersCap(t *testing.T) {
+	t.Parallel()
+
+	suite, err := NewSuite(SuiteConfig{})
+	if err != nil {
+		t.Fatalf("new suite: %v", err)
+	}
+
+	for i := range suitePeersCap + 5 {
+		suite.record(fmt.Sprintf("peer-%d", i), PeerUnsecured, "allow", "reason")
+	}
+
+	if got := len(suite.Peers()); got != suitePeersCap {
+		t.Fatalf("peers = %d, want %d", got, suitePeersCap)
+	}
+
+	if _, ok := suite.Peer(fmt.Sprintf("peer-%d", suitePeersCap+4)); ok {
+		t.Fatalf("overflow peer recorded past cap")
+	}
+
+	suite.record("peer-0", PeerUnsecured, "deny", "updated")
+
+	state, ok := suite.Peer("peer-0")
+	if !ok || state.Decision != "deny" {
+		t.Fatalf("existing peer = %+v ok=%v, want updated deny", state, ok)
+	}
+
+	err = suite.refuse("peer-overflow", PeerUnsecured, RefusalUnsecurePeer, "reason", "op", ErrNotAllowedBySecurity)
+	if err == nil {
+		t.Fatalf("refuse past cap returned nil, want decision error")
+	}
+
+	if _, ok := suite.Peer("peer-overflow"); ok {
+		t.Fatalf("overflow refusal recorded past cap")
 	}
 }
 

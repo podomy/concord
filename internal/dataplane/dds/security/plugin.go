@@ -2842,13 +2842,27 @@ func (s *Suite) count(refusal RefusalClass) {
 	}
 }
 
+// suitePeersCap bounds recorded peer decisions per suite.
+//
+// Identities are peer-controlled, so the audit table cannot grow without
+// bound: past the cap new identities stop recording while existing ones
+// still update, and every caller still returns its auth decision.
+const suitePeersCap = 1024
+
 // record stores the last decision for one identity.
+//
+// A new identity past suitePeersCap is not recorded; the decision itself
+// is unaffected because callers compute it independently of this table.
 func (s *Suite) record(identity string, class PeerClass, decision, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.peers == nil {
 		s.peers = make(map[string]PeerState)
+	}
+
+	if _, seen := s.peers[identity]; !seen && len(s.peers) >= suitePeersCap {
+		return
 	}
 
 	s.peers[identity] = PeerState{
