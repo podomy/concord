@@ -346,8 +346,9 @@ func reconcileTick(
 		return
 	}
 
+	specs := specsByID(workloadSpecs)
 	for _, spec := range workloadSpecs {
-		reconcileWorkloadSpec(ctx, logger, nodeID, launcher, j, spec, running, blocked, exitEvents, peerService, views, sampler, specsByID(workloadSpecs))
+		reconcileWorkloadSpec(ctx, logger, nodeID, launcher, j, spec, running, blocked, exitEvents, peerService, views, sampler, specs)
 	}
 	pruneBlocked(blocked, workloadSpecs)
 
@@ -527,9 +528,13 @@ func removeStageDir(logger *logs.Logger, spec workload.Spec) {
 		logger.Debug("stage dir path for removed workload", logs.String("id", spec.ID.String()), logs.Error(err))
 		return
 	}
-	err = os.RemoveAll(dir)
-	if err != nil {
-		logger.Debug("stage dir remove for removed workload", logs.String("id", spec.ID.String()), logs.Error(err))
+	// .new/.old siblings from an interrupted atomic publish retire
+	// with the live tree, or they accumulate one pair per failure.
+	for _, suffix := range []string{"", ".new", ".old"} {
+		err = os.RemoveAll(dir + suffix)
+		if err != nil {
+			logger.Debug("stage dir remove for removed workload", logs.String("id", spec.ID.String()), logs.Error(err))
+		}
 	}
 }
 

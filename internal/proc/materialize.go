@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/podomy/concord/internal/workload"
 )
@@ -80,6 +82,7 @@ func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, des
 		return "", fmt.Errorf("stage files make staging: %w", err)
 	}
 	if err := stageAllFiles(ctx, fetch, spec, bin, staging); err != nil {
+		_ = os.RemoveAll(staging) //nolint:errcheck // best-effort cleanup of the failed stage
 		return "", err
 	}
 	err = os.RemoveAll(old)
@@ -110,41 +113,40 @@ func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, des
 // unbounded staging fills the disk one fetch at a time.
 const maxStageFiles = 64
 
-// stageOne fetches one file ref into the staging root and sets its mode.
-// A zero mode means 0600, except on the binary itself, which means 0700
-// so the default CLI flow stages a runnable binary without a mode flag.
-// Every path component from the staging root down is symlink-checked
-// before writing and the target itself must not be a symlink after the
-// fetch: MkdirAll follows links, so a planted link would otherwise
-// redirect the write outside staging.
-func stageOne(ctx context.Context, fetch func(ctx context.Context, digest, dest string) error, f workload.FileRef, staging string, isBin bool) error {
+// maxStageBytes caps total staged bytes per workload, counting each
+// distinct digest once. It aligns with the blob/image byte budget
+// (32 GiB) so file staging cannot amplify one stored blob into many
+// copies past the same bound the image path enforces.
+const maxStageBytes int64 = 32 << 30
+
+// stageTargetPath maps one file ref to its path under staging with
+// the symlink-prefix and escape checks applied. It creates parent
+// directories and rechecks the prefix after MkdirAll, which follows
+// links a planted entry could hide behind.
+func stageTargetPath(f workload.FileRef, staging string) (string, error) {
 	rel := strings.TrimPrefix(filepath.Clean(f.Path), string(filepath.Separator))
 	target := filepath.Join(staging, rel)
 	if target != staging && !strings.HasPrefix(target, staging+string(filepath.Separator)) {
-		return fmt.Errorf("stage file escapes staging: %q", f.Path)
+		return "", fmt.Errorf("stage file escapes staging: %q", f.Path)
 	}
 	if err := rejectSymlinkPrefix(filepath.Dir(target), staging); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return fmt.Errorf("stage file make parent: %w", err)
+		return "", fmt.Errorf("stage file make parent: %w", err)
 	}
-	// Re-check after MkdirAll: it follows links, so a link planted
-	// between the prefix walk and the write would otherwise redirect the
-	// fetch outside staging.
 	if err := rejectSymlinkPrefix(filepath.Dir(target), staging); err != nil {
-		return err
+		return "", err
 	}
 	if err := checkTargetClear(target, f.Path); err != nil {
-		return err
+		return "", err
 	}
-	err := fetch(ctx, f.Digest, target)
-	if err != nil {
-		return fmt.Errorf("stage file fetch %q: %w", f.Path, err)
-	}
-	if err := verifyStagedFile(target, f.Path); err != nil {
-		return err
-	}
+	return target, nil
+}
+
+// stageMode picks the staged file mode: a zero mode means 0600,
+// except on the binary itself, which means 0700.
+func stageMode(f workload.FileRef, isBin bool) os.FileMode {
 	mode := os.FileMode(f.Mode)
 	if f.Mode == 0 {
 		mode = 0o600
@@ -152,7 +154,63 @@ func stageOne(ctx context.Context, fetch func(ctx context.Context, digest, dest 
 			mode = 0o700
 		}
 	}
-	err = os.Chmod(target, mode)
+	return mode
+}
+
+// stageOne fetches one file ref into the staging root, sets its
+// mode, and returns the staged byte count.
+func stageOne(ctx context.Context, fetch func(ctx context.Context, digest, dest string) error, f workload.FileRef, staging string, isBin bool) (int64, error) {
+	target, err := stageTargetPath(f, staging)
+	if err != nil {
+		return 0, err
+	}
+	err = fetch(ctx, f.Digest, target)
+	if err != nil {
+		return 0, fmt.Errorf("stage file fetch %q: %w", f.Path, err)
+	}
+	size, err := verifyStagedFile(target, f.Path)
+	if err != nil {
+		return 0, err
+	}
+	err = os.Chmod(target, stageMode(f, isBin))
+	if err != nil {
+		return 0, fmt.Errorf("stage file chmod %q: %w", f.Path, err)
+	}
+	return size, nil
+}
+
+// copyStagedFile copies an already-staged digest to another target
+// in staging, so one stored blob referenced by many paths is fetched
+// once and copied locally instead of amplified by repeated fetches.
+func copyStagedFile(src string, f workload.FileRef, staging string, isBin bool) error {
+	target, err := stageTargetPath(f, staging)
+	if err != nil {
+		return err
+	}
+	in, err := os.Open(src) //nolint:gosec // src is a path this stage created under staging
+	if err != nil {
+		return fmt.Errorf("stage file copy source %q: %w", f.Path, err)
+	}
+	defer func() {
+		_ = in.Close() //nolint:errcheck // read source; copy result already decided
+	}()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_CLOEXEC, 0o600) //nolint:gosec // target passed symlink-prefix and clear checks under staging
+	if err != nil {
+		return fmt.Errorf("stage file copy create %q: %w", f.Path, err)
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return fmt.Errorf("stage file copy %q: %w", f.Path, copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("stage file copy close %q: %w", f.Path, closeErr)
+	}
+	_, err = verifyStagedFile(target, f.Path)
+	if err != nil {
+		return err
+	}
+	err = os.Chmod(target, stageMode(f, isBin))
 	if err != nil {
 		return fmt.Errorf("stage file chmod %q: %w", f.Path, err)
 	}
@@ -162,10 +220,25 @@ func stageOne(ctx context.Context, fetch func(ctx context.Context, digest, dest 
 // stageAllFiles stages every file ref. Separated so StageFiles stays a
 // linear setup/publish flow while the per-file loop lives on its own.
 func stageAllFiles(ctx context.Context, fetch func(ctx context.Context, digest, dest string) error, spec workload.Spec, bin workload.FileRef, staging string) error {
+	seen := make(map[string]string, len(spec.Files))
+	var total int64
 	for _, f := range spec.Files {
-		if err := stageOne(ctx, fetch, f, staging, f == bin); err != nil {
+		if src, ok := seen[f.Digest]; ok {
+			if err := copyStagedFile(src, f, staging, f == bin); err != nil {
+				return err
+			}
+			continue
+		}
+		size, err := stageOne(ctx, fetch, f, staging, f == bin)
+		if err != nil {
 			return err
 		}
+		total += size
+		if total > maxStageBytes {
+			return fmt.Errorf("stage files exceed %d bytes", maxStageBytes)
+		}
+		rel := strings.TrimPrefix(filepath.Clean(f.Path), string(filepath.Separator))
+		seen[f.Digest] = filepath.Join(staging, rel)
 	}
 	return nil
 }
@@ -190,15 +263,15 @@ func checkTargetClear(target, display string) error {
 // verifyStagedFile verifies the fetched result is a plain regular file.
 // A swapped-in symlink, device, or directory fails here instead of
 // being chmodded and published into the live tree.
-func verifyStagedFile(target, display string) error {
+func verifyStagedFile(target, display string) (int64, error) {
 	fi, err := os.Lstat(target)
 	if err != nil {
-		return fmt.Errorf("stage target missing after fetch %q: %w", display, err)
+		return 0, fmt.Errorf("stage target missing after fetch %q: %w", display, err)
 	}
 	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("stage target not a regular file: %q", display)
+		return 0, fmt.Errorf("stage target not a regular file: %q", display)
 	}
-	return nil
+	return fi.Size(), nil
 }
 
 // rejectSymlinkPrefix walks dir upward to stop, refusing if any

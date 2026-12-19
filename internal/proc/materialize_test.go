@@ -190,7 +190,7 @@ func TestStageFilesFetchFailureKeepsLive(t *testing.T) {
 		Command: []string{"/app/bin"},
 		Files: []workload.FileRef{
 			{Path: "/app/bin", Digest: testDigest, Mode: 0o755},
-			{Path: "/app/missing", Digest: testDigest},
+			{Path: "/app/missing", Digest: "sha256:" + strings.Repeat("b", 64)},
 		},
 	}
 	dest := filepath.Join(t.TempDir(), "stage")

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
@@ -206,6 +207,10 @@ func TestLoadSyncPageIndexMismatchFallsBackAndHeals(t *testing.T) {
 
 // Nil index serves exactly as before: full scan, correct page.
 func TestLoadSyncPageNilIndex(t *testing.T) {
+	prevGate := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prevGate })
+
 	dir := t.TempDir()
 	events := []journal.Event{testEvent("1"), testEvent("2")}
 	writeEnvJournal(t, dir, events...)

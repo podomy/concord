@@ -180,10 +180,10 @@ func TestBlobDigestMismatch(t *testing.T) {
 	}
 }
 
-// TestOversizeManifest covers PUT bodies over the 10MB cap.
+// TestOversizeManifest covers PUT bodies over the manifest cap.
 func TestOversizeManifest(t *testing.T) {
 	reg := newTestRegistry(t)
-	pad := strings.Repeat("a", (10<<20)+1)
+	pad := strings.Repeat("a", maxManifestBytes+1)
 	raw := []byte(`{"data":"` + pad + `"}`)
 	rec := serve(t, reg, http.MethodPut, "/v2/testrepo/big/manifests/latest", raw)
 	requireCode(t, rec, http.StatusRequestEntityTooLarge)

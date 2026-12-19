@@ -242,6 +242,10 @@ func TestCheckOutboundPageFaults(t *testing.T) {
 // An unknown UUID serves from-start through exactly one journal open: the
 // miss scan and the from-start page share one handle via seek-back.
 func TestLoadSyncPageUnknownUUIDSingleOpen(t *testing.T) {
+	prevGate := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prevGate })
+
 	dir := t.TempDir()
 	e1, e2 := testEvent("a"), testEvent("b")
 	writeEnvJournal(t, dir, e1, e2)
@@ -280,11 +284,11 @@ func TestFullScanGateThrottlesRepeats(t *testing.T) {
 	if g.allow("c1") {
 		t.Fatal("repeat scan allowed within interval")
 	}
-	if !g.allow("c2") {
-		t.Fatal("fresh cursor denied")
+	if g.allow("c2") {
+		t.Fatal("fresh cursor allowed within global interval")
 	}
 	now = now.Add(2 * time.Minute)
-	if !g.allow("c1") {
+	if !g.allow("c2") {
 		t.Fatal("scan denied after interval")
 	}
 
@@ -323,6 +327,10 @@ func TestFullScanGateThrottlesRepeats(t *testing.T) {
 // Pages stop past the byte budget with NextCursor on the last shipped
 // event; the over-budget event is rewound, not skipped.
 func TestReadPageForwardByteBudget(t *testing.T) {
+	prev := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prev })
+
 	mk := func() journal.Event {
 		// A JSON string literal: valid payload bytes without a marshal.
 		// Three ~150 KiB events fit the ~512 KiB page budget; the

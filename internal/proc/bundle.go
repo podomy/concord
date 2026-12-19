@@ -40,6 +40,13 @@ var ErrBundleInvalid = errors.New("bundle invalid")
 // malicious layer cannot fill the disk beyond the blob budget.
 const maxRootfsBytes int64 = blob.MaxImageBytes
 
+// maxBundleEntries caps total tar entries (files, dirs, whiteouts)
+// across all layers of one bundle. Zero-size entries cost no bytes
+// against maxRootfsBytes, so without an entry cap a crafted layer
+// of millions of empty files exhausts inodes and stalls assembly
+// inside the byte budget.
+const maxBundleEntries = 100_000
+
 // bundleGzipMagic0 and bundleGzipMagic1 are the two gzip magic bytes.
 // Decoding is chosen by peeking for these bytes, never by MediaType.
 const (
@@ -221,13 +228,14 @@ func publishBundleStaging(staging, dest, old string) error {
 // extractBundleLayers extracts each layer in order into staging, sharing
 // one running byte total across layers.
 func extractBundleLayers(ctx context.Context, open func(digest string) (io.ReadCloser, error), layers []BundleLayer, staging string, capBytes int64) error {
+	entries := 0
 	var total int64
 	for _, l := range layers {
 		err := ctx.Err()
 		if err != nil {
 			return fmt.Errorf("bundle layers context: %w", err)
 		}
-		err = extractOneBundleLayer(ctx, open, l, staging, &total, capBytes)
+		err = extractOneBundleLayer(ctx, open, l, staging, &total, capBytes, &entries)
 		if err != nil {
 			return err
 		}
@@ -238,7 +246,7 @@ func extractBundleLayers(ctx context.Context, open func(digest string) (io.ReadC
 // extractOneBundleLayer opens one layer stream and pumps its tar entries
 // into staging. The manifest Size field is advisory only and never used
 // for allocation.
-func extractOneBundleLayer(ctx context.Context, open func(digest string) (io.ReadCloser, error), layer BundleLayer, staging string, total *int64, capBytes int64) error {
+func extractOneBundleLayer(ctx context.Context, open func(digest string) (io.ReadCloser, error), layer BundleLayer, staging string, total *int64, capBytes int64, entries *int) error {
 	rc, err := open(layer.Digest)
 	if err != nil {
 		return fmt.Errorf("bundle open layer %s: %w", layer.Digest, err)
@@ -257,7 +265,7 @@ func extractOneBundleLayer(ctx context.Context, open func(digest string) (io.Rea
 		_ = rc.Close() //nolint:errcheck // close layer stream after extract
 	}()
 	tr := tar.NewReader(ungzipped)
-	err = pumpBundleEntries(ctx, tr, staging, total, capBytes)
+	err = pumpBundleEntries(ctx, tr, staging, total, capBytes, entries)
 	if err != nil {
 		return err
 	}
@@ -287,13 +295,19 @@ func wrapBundleStream(rc io.ReadCloser) (io.Reader, *gzip.Reader, error) {
 
 // pumpBundleEntries iterates tar headers, honoring ctx cancellation
 // between entries. Streaming keeps memory flat at one entry.
-func pumpBundleEntries(ctx context.Context, tr *tar.Reader, staging string, total *int64, capBytes int64) error {
+func pumpBundleEntries(ctx context.Context, tr *tar.Reader, staging string, total *int64, capBytes int64, entries *int) error {
 	for {
 		err := ctx.Err()
 		if err != nil {
 			return fmt.Errorf("bundle entries context: %w", err)
 		}
 		hdr, err := tr.Next()
+		if err == nil {
+			*entries++
+			if *entries > maxBundleEntries {
+				return fmt.Errorf("bundle exceeds %d entries: %w", maxBundleEntries, ErrBundleInvalid)
+			}
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
