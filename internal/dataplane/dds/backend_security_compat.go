@@ -57,7 +57,8 @@ func (b *Backend) SetSecuritySuite(suite *ddssecurity.Suite, manager *auth.Manag
 	if suite != nil && manager != nil {
 		suite.SetHandshakeManager(manager)
 
-		if pool := suite.IdentityTrustPool(); pool != nil {
+		pool := suite.IdentityTrustPool()
+		if pool != nil {
 			manager.SetTrustPool(pool)
 		}
 		// Populate revocation alongside trust: without this the
@@ -98,6 +99,22 @@ func (b *Backend) SetSecuritySuite(suite *ddssecurity.Suite, manager *auth.Manag
 // the material to sign handshake replies and finals; the SPDP provider
 // advertises identity plus permissions tokens whenever the suite is
 // enabled. Errors fail closed without touching existing material.
+//
+// The certificate-derived GUID prefix (AdjustedGUIDPrefix) is recorded
+// so Join creates the local participant with that prefix instead of a
+// random one, binding the wire GUID to this certificate. Install
+// before Join: installing after Join with a different prefix refuses
+// loudly because the SEDP index and publisher GUIDs already derived
+// from the joined prefix cannot be rebound safely.
+//
+// Stored material arms announces in two places: Join (installLiveLocked)
+// applies it to the freshly created local participant, and an install
+// that lands after Join with a matching prefix applies it to the live
+// local participant at once. Both go through
+// applySecureIdentityToLocalLocked. Arming the announce does not by
+// itself enable secure mode end to end: egress and ingress gates
+// still fail closed without verified governance and negotiated keys,
+// and a stub Join creates no local participant to arm.
 func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubject string) error {
 	if len(certDER) == 0 {
 		return fmt.Errorf("dds: secure identity without certificate: %w", ErrSecuredTransformUnavailable)
@@ -112,7 +129,8 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 		return fmt.Errorf("dds: secure identity certificate: %w", err)
 	}
 
-	if err := checkSecureIdentityMaterial(cert, privPEM); err != nil {
+	err = checkSecureIdentityMaterial(cert, privPEM)
+	if err != nil {
 		return err
 	}
 
@@ -125,8 +143,10 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 	suite := b.secSuite
 	b.mu.RUnlock()
 	if suite != nil {
-		if pool := suite.IdentityTrustPool(); pool != nil {
-			if err := auth.ValidateIdentity(cert, pool, time.Now(), ""); err != nil {
+		pool := suite.IdentityTrustPool()
+		if pool != nil {
+			err := auth.ValidateIdentity(cert, pool, time.Now(), "")
+			if err != nil {
 				return fmt.Errorf("dds: secure identity chain: %w", err)
 			}
 		}
@@ -161,10 +181,74 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 	}
 
 	b.mu.Lock()
+	if b.securePrefixConflictsLocked(prefix) {
+		b.mu.Unlock()
+
+		return fmt.Errorf("dds: secure identity installed after join with mismatched prefix, install before join: %w", ErrSecuredTransformUnavailable)
+	}
 	b.secureIdentity = identity
+	b.secureGUIDPrefix = prefix
+	b.secureGUIDSet = true
+	b.applySecureIdentityToLocalLocked(b.local)
 	b.mu.Unlock()
 
 	return nil
+}
+
+// applySecureIdentityToLocalLocked arms secure SPDP announces on one
+// local participant from the stored identity material.
+//
+// The caller must hold b.mu. A nil local or no stored identity is a
+// no-op (stub joins create no participant). The allow-list comes from
+// verified governance when an enabled suite supplies one; an enabled
+// suite without verified governance yields no list so negotiation
+// fails closed. With no enabled suite (handshake-only wiring) the
+// list derives from the certificate curve capability. The setter
+// itself only snapshots material under the participant lock; whether
+// announces actually leave still passes the backend egress gates.
+func (b *Backend) applySecureIdentityToLocalLocked(local *LocalParticipant) {
+	if local == nil || b.secureIdentity == nil {
+		return
+	}
+
+	local.SetSpdp2SecurityMaterial(b.secureAnnounceAllowedLocked(), b.secureIdentity.cert, b.secureIdentity.caSubject)
+}
+
+// secureAnnounceAllowedLocked selects the governance allow-list for
+// secure announces from the stored identity.
+//
+// The caller must hold b.mu (read or write). Enabled suites use
+// verified governance only; suite-less installs derive the P-256
+// capability names from the certificate.
+func (b *Backend) secureAnnounceAllowedLocked() []string {
+	suite := b.secSuite
+	if suite != nil && suite.Enabled() {
+		allowed, err := suite.AllowedAlgorithmsInDomain(b.domainID)
+		if err != nil {
+			return nil
+		}
+
+		return allowed
+	}
+
+	return spdp2GovernanceNamesForCert(b.secureIdentity.cert)
+}
+
+// securePrefixConflictsLocked reports whether prefix mismatches a joined local.
+//
+// Caller holds b.mu. No local yet means no conflict: Join applies the
+// recorded prefix when it creates the participant.
+func (b *Backend) securePrefixConflictsLocked(prefix [12]byte) bool {
+	if b.local == nil {
+		return false
+	}
+
+	localGUID := b.local.GUID()
+
+	var localPrefix [12]byte
+	copy(localPrefix[:], localGUID.Prefix[:])
+
+	return localPrefix != prefix
 }
 
 // checkSecureIdentityMaterial validates the local identity before it
@@ -187,7 +271,8 @@ func checkSecureIdentityMaterial(cert *x509.Certificate, privPEM []byte) error {
 	}
 	pub, ok := cert.PublicKey.(ecdsa.PublicKey)
 	if !ok {
-		if ptr, ok := cert.PublicKey.(*ecdsa.PublicKey); ok {
+		ptr, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		if ok {
 			pub = *ptr
 		} else {
 			return fmt.Errorf("dds: secure identity certificate has no ECDSA public key: %w", ErrSecuredTransformUnavailable)
@@ -225,7 +310,8 @@ func (b *Backend) checkPlainEgressAllowed(topic string, domain uint32) error {
 	if err != nil {
 		return fmt.Errorf("dds: plain egress without verified governance for %q: %w", topic, err)
 	}
-	if err := checkTopicProtection(topic, cfg); err != nil {
+	err = checkTopicProtection(topic, cfg)
+	if err != nil {
 		return err
 	}
 

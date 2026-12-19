@@ -100,7 +100,8 @@ func smimeBoundary(data []byte) (string, error) {
 
 	for line := range strings.SplitSeq(string(head), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if after, ok := strings.CutPrefix(trimmed, "Content-Type:"); ok {
+		after, ok := strings.CutPrefix(trimmed, "Content-Type:")
+		if ok {
 			ctype = strings.TrimSpace(after)
 			break
 		}
@@ -460,7 +461,7 @@ func finishPKCS7Verify(certs []*x509.Certificate, si *pkcs7SignerInfo, sd *pkcs7
 		return nil, err
 	}
 
-	err = checkSignerRevocation(sd, certs, cert)
+	err = checkSignerRevocation(sd, certs, cert, caPool)
 	if err != nil {
 		return nil, err
 	}
@@ -682,11 +683,13 @@ func checkSignerUsage(cert *x509.Certificate) error {
 
 // checkSignerRevocation refuses a signer listed in a stapled CRL.
 //
-// Each stapled CRL must carry a signature that verifies against one of
-// the envelope certificates; a CRL that verifies against none of them
-// refuses the document fail-closed instead of being ignored. Only
-// entries from a verified CRL are enforced.
-func checkSignerRevocation(sd *pkcs7SignedData, certs []*x509.Certificate, signer *x509.Certificate) error {
+// Each stapled CRL must carry a signature that verifies against an
+// envelope certificate chaining to the trust pool; a CRL whose
+// authority is merely an attacker-supplied envelope certificate
+// refuses the document fail-closed instead of being ignored, and a
+// CRL from a pool-chained authority listing the signer refuses it as
+// revoked. Only entries from a pool-authoritative CRL are enforced.
+func checkSignerRevocation(sd *pkcs7SignedData, certs []*x509.Certificate, signer *x509.Certificate, caPool *x509.CertPool) error {
 	if sd == nil || len(sd.CRLs.Bytes) == 0 {
 		return nil
 	}
@@ -701,7 +704,7 @@ func checkSignerRevocation(sd *pkcs7SignedData, certs []*x509.Certificate, signe
 	}
 
 	for i := range lists {
-		err = enforceStapledCRL(lists[i], certs, signer)
+		err = enforceStapledCRL(lists[i], certs, signer, caPool)
 		if err != nil {
 			return err
 		}
@@ -710,19 +713,28 @@ func checkSignerRevocation(sd *pkcs7SignedData, certs []*x509.Certificate, signe
 	return nil
 }
 
-// enforceStapledCRL verifies one stapled CRL against the envelope
-// certificates and refuses a listed signer.
+// enforceStapledCRL verifies one stapled CRL against pool-chained
+// envelope certificates and refuses a listed signer.
 //
-// A CRL that verifies against none of the envelope certificates
-// refuses the document fail-closed instead of being ignored.
-func enforceStapledCRL(list *x509.RevocationList, certs []*x509.Certificate, signer *x509.Certificate) error {
+// A CRL that verifies against no pool-chained envelope certificate
+// refuses the document fail-closed instead of being ignored: envelope
+// certificates are sender-supplied, so signature validity alone would
+// let any sender mint CRL authority over arbitrary serials.
+func enforceStapledCRL(list *x509.RevocationList, certs []*x509.Certificate, signer *x509.Certificate, caPool *x509.CertPool) error {
 	authority := false
 
 	for _, cert := range certs {
-		if list.CheckSignatureFrom(cert) == nil {
-			authority = true
-			break
+		if list.CheckSignatureFrom(cert) != nil {
+			continue
 		}
+		if !bytes.Equal(cert.RawSubject, list.RawIssuer) {
+			continue
+		}
+		if !certChainsToPool(cert, caPool) {
+			continue
+		}
+		authority = true
+		break
 	}
 
 	if !authority {
@@ -736,6 +748,21 @@ func enforceStapledCRL(list *x509.RevocationList, certs []*x509.Certificate, sig
 	}
 
 	return nil
+}
+
+// certChainsToPool reports whether cert verifies against the trust pool.
+//
+// A nil pool trusts nothing, so stapled CRLs refuse fail-closed when
+// no pool is configured. ExtKeyUsageAny keeps the check about chain
+// authority only; key usage is enforced by the signer path.
+func certChainsToPool(cert *x509.Certificate, caPool *x509.CertPool) bool {
+	if cert == nil || caPool == nil {
+		return false
+	}
+
+	_, err := cert.Verify(x509.VerifyOptions{Roots: caPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+
+	return err == nil
 }
 
 // parseStapledCRLs splits concatenated DER CRLs from the SignedData set.

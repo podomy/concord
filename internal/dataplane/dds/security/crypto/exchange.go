@@ -135,7 +135,8 @@ func (e *KeyExchange) SealVolatile(envelope tokens.VolatileEnvelope) ([]byte, er
 		return nil, fmt.Errorf("crypto: seal volatile gcm: %w", err)
 	}
 	var nonce [12]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
+	_, err = rand.Read(nonce[:])
+	if err != nil {
 		return nil, fmt.Errorf("crypto: seal volatile nonce: %w", err)
 	}
 	var aad [32]byte

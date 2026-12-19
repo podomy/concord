@@ -219,7 +219,8 @@ func lexFilterIdent(expr string, start int) (filterToken, int) {
 	word := expr[start:i]
 	kind := tokIdent
 
-	if kw, ok := filterKeyword[strings.ToLower(word)]; ok {
+	kw, ok := filterKeyword[strings.ToLower(word)]
+	if ok {
 		kind = kw
 	}
 
@@ -440,7 +441,8 @@ func lexFilterBang(expr string, i int) (filterToken, int, bool) {
 func lexFilterSymbol(expr string, i int) (filterToken, int, bool) {
 	c := expr[i]
 
-	if tok, next, ok := lexFilterSingle(c, i); ok {
+	tok, next, ok := lexFilterSingle(c, i)
+	if ok {
 		return tok, next, true
 	}
 
@@ -702,6 +704,12 @@ func (p *filterParser) parseNotSuffix(left filterNode) (filterNode, error) {
 	}
 }
 
+// parsePredicate parses one predicate operand plus its operator suffix.
+//
+// A parenthesized group delegates to parseParenPredicate. Comparison
+// operators build a comparison node, BETWEEN/IN/LIKE delegate to the
+// suffix parsers, and NOT delegates to parseNotSuffix; a bare operand
+// with no operator returns itself.
 func (p *filterParser) parsePredicate() (filterNode, error) {
 	if p.peek().kind == tokLParen {
 		return p.parseParenPredicate()
@@ -1762,6 +1770,12 @@ func compareFilterBool(op filterTokenKind, left, right bool) (bool, error) {
 	}
 }
 
+// compareFilterValues applies one comparison operator to two values.
+//
+// Null operands and mismatched kinds are errors, never silent
+// falsehoods. Numbers compare through the ordered numeric path,
+// strings through lexicographic order, and booleans through the
+// equality-only path; unsupported kinds refuse loudly.
 func compareFilterValues(op filterTokenKind, left, right filterValue) (bool, error) {
 	if left.kind == fvNull || right.kind == fvNull {
 		return false, errors.New("dds: content filter eval null comparison") //nolint:wrapcheck // new error, nothing to wrap

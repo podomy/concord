@@ -3,20 +3,17 @@
 
 // Package dds implements the DDS/RTPS wire transport.
 //
-// SECURITY_GAP: this file is honest tolerance only. It is NOT security.
-// Concord implements no DDS Security crypto and must never be described as
-// secured. The following are explicitly NOT implemented here or anywhere
-// else in this repo:
-//   - Authentication handshake. No DDS:Auth:PKI-DH challenge or response,
-//     no identity certificate verification, no shared secret establishment.
-//   - Crypto transforms. No AES-GCM or other decryption of SEC_BODY or
-//     SRTPS payloads, no session keys, no key exchange, no crypto tokens.
-//   - Access-control enforcement. Governance and permissions files are
-//     never read for decisions; topic allow or deny rules are not applied.
-//   - Revocation. No CRL or OCSP checks, no expiry-driven eviction of
-//     compromised identities.
-//   - Secure discovery. Protected SPDP or SEDP builtin writers stay
-//     unreadable; see ErrSecuredDiscoveryRequiresCrypto.
+// SECURITY_GAP: this file is honest tolerance only. It is NOT security
+// by itself, and secured mode must never be described as working end to
+// end: the security subpackages implement handshake, transforms, and
+// access decisions, but production wiring from config to an
+// authenticated exchange does not exist yet (no PeerConfig or CLI path
+// builds a suite, drives the handshake from discovery, or installs
+// derived secrets), so every secured gate currently fails closed
+// unless a caller wires the pieces by hand. SRTPS whole-message
+// opening is not implemented anywhere; SRTPS-wrapped datagrams drop
+// whole at dispatch. Protected discovery stays limited; see
+// ErrSecuredDiscoveryRequiresCrypto.
 //
 // What this file does instead: parse and tolerate every DDS Security
 // discovery PID so secured peers never break unsecured discovery,
@@ -34,6 +31,7 @@ import (
 
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
+	"github.com/podomy/concord/internal/dataplane/dds/security/tokens"
 )
 
 // DDS Security discovery parameter ids.
@@ -170,6 +168,21 @@ type SecurityInfo struct {
 	Properties map[string]string
 	// Classification is the peer posture derived from markers and properties.
 	Classification SecurityClassification
+	// IdentityTokenHolder is the decoded PID 0x1001 DataHolder, zero
+	// when absent or undecodable.
+	IdentityTokenHolder tokens.DataHolder
+	// PermissionsTokenHolder is the decoded PID 0x1002 DataHolder.
+	PermissionsTokenHolder tokens.DataHolder
+	// IdentityTokenParsed reports the identity holder decoded.
+	IdentityTokenParsed bool
+	// PermissionsTokenParsed reports the permissions holder decoded.
+	PermissionsTokenParsed bool
+	// IdentityCertAlgo is the identity token cert algorithm, empty
+	// when the token did not parse as an identity token.
+	IdentityCertAlgo string
+	// IdentityCAAlgo is the identity token CA (key-exchange)
+	// algorithm, empty when unparsed.
+	IdentityCAAlgo string
 }
 
 // SecurityConfig carries DDS Security material for later SDK and CLI wiring.
@@ -408,7 +421,8 @@ func applySecurityPropertyFold(info *SecurityInfo, value []byte, parse func([]by
 	info.PropertyListPresent = true
 	props, err := parse(value)
 	if err != nil {
-		if hint, ok := securityRawCryptoHint(value); ok {
+		hint, ok := securityRawCryptoHint(value)
+		if ok {
 			info.Properties[hint] = "malformed-fail-closed"
 		}
 		return fmt.Errorf("dds: security property list: %w", err)
@@ -417,6 +431,10 @@ func applySecurityPropertyFold(info *SecurityInfo, value []byte, parse func([]by
 	return nil
 }
 
+// applySecurityParam folds one security param into info in little
+// endian order: masks, identity and permissions tokens, data-tags
+// and identity-status presence, and the property list. Unknown ids
+// are ignored.
 func applySecurityParam(info *SecurityInfo, p rtps.Param) error {
 	switch p.ID {
 	case PIDParticipantSecurityInfo:
@@ -424,9 +442,9 @@ func applySecurityParam(info *SecurityInfo, p rtps.Param) error {
 	case PIDEndpointSecurityInfo:
 		return applySecurityMask(&info.HasEndpointSecurityInfo, &info.EndpointSecurityAttributes, p.Value, parseSecurityAttributes, "endpoint info")
 	case PIDIdentityToken:
-		info.IdentityTokenPresent = true
+		return applyIdentityTokenParam(info, p.Value, true)
 	case PIDPermissionsToken:
-		info.PermissionsTokenPresent = true
+		return applyPermissionsTokenParam(info, p.Value, true)
 	case PIDDataTags:
 		info.DataTagsPresent = true
 	case PIDIdentityStatusToken:
@@ -454,9 +472,9 @@ func applySecurityParamEndian(info *SecurityInfo, p rtps.Param, littleEndian boo
 	case PIDEndpointSecurityInfo:
 		return applySecurityMaskEndian(&info.HasEndpointSecurityInfo, &info.EndpointSecurityAttributes, p.Value, littleEndian, parseSecurityAttributesEndian, "endpoint info")
 	case PIDIdentityToken:
-		info.IdentityTokenPresent = true
+		return applyIdentityTokenParam(info, p.Value, littleEndian)
 	case PIDPermissionsToken:
-		info.PermissionsTokenPresent = true
+		return applyPermissionsTokenParam(info, p.Value, littleEndian)
 	case PIDDataTags:
 		info.DataTagsPresent = true
 	case PIDIdentityStatusToken:
@@ -466,6 +484,69 @@ func applySecurityParamEndian(info *SecurityInfo, p rtps.Param, littleEndian boo
 	default:
 		return nil
 	}
+	return nil
+}
+
+// decodeTokenHolder decodes one DataHolder trying the param endianness first.
+//
+// Token bodies ride inside param values whose endianness is the
+// submessage endianness, while our own encoder emits big-endian
+// holders; trying the opposite order second accepts both spellings
+// without guessing silently on garbage (both must still decode).
+func decodeTokenHolder(value []byte, littleEndian bool) (tokens.DataHolder, error) {
+	holder, err := tokens.DecodeDataHolder(value, littleEndian)
+	if err == nil {
+		return holder, nil
+	}
+
+	other, otherErr := tokens.DecodeDataHolder(value, !littleEndian)
+	if otherErr == nil {
+		return other, nil
+	}
+
+	return tokens.DataHolder{}, fmt.Errorf("dds: token holder: %w", err)
+}
+
+// applyIdentityTokenParam decodes one PID 0x1001 token into the record.
+//
+// Presence records before decoding so malformed token bytes keep the
+// fail-closed presence flag with no holder. A decoded holder that
+// does not parse as an identity token warns loudly and leaves the
+// algorithm fields empty, which the admission gate treats as denied.
+func applyIdentityTokenParam(info *SecurityInfo, value []byte, littleEndian bool) error {
+	info.IdentityTokenPresent = true
+
+	holder, err := decodeTokenHolder(value, littleEndian)
+	if err != nil {
+		return fmt.Errorf("dds: security identity token: %w", errors.Join(err, ErrSecurityPropertyInvalid))
+	}
+
+	info.IdentityTokenHolder = holder
+	info.IdentityTokenParsed = true
+
+	parsed, err := tokens.ParseIdentityToken(holder)
+	if err != nil {
+		return fmt.Errorf("dds: security identity token contents: %w", errors.Join(err, ErrSecurityPropertyInvalid))
+	}
+
+	info.IdentityCertAlgo = parsed.CertAlgo
+	info.IdentityCAAlgo = parsed.CaAlgo
+
+	return nil
+}
+
+// applyPermissionsTokenParam decodes one PID 0x1002 token into the record.
+func applyPermissionsTokenParam(info *SecurityInfo, value []byte, littleEndian bool) error {
+	info.PermissionsTokenPresent = true
+
+	holder, err := decodeTokenHolder(value, littleEndian)
+	if err != nil {
+		return fmt.Errorf("dds: security permissions token: %w", errors.Join(err, ErrSecurityPropertyInvalid))
+	}
+
+	info.PermissionsTokenHolder = holder
+	info.PermissionsTokenParsed = true
+
 	return nil
 }
 
@@ -485,7 +566,8 @@ func applySecurityPropertyFoldEndian(info *SecurityInfo, value []byte, littleEnd
 	info.PropertyListPresent = true
 	props, err := ParseSecurityPropertyListEndian(value, littleEndian)
 	if err != nil {
-		if hint, ok := securityRawCryptoHintEndian(value, littleEndian); ok {
+		hint, ok := securityRawCryptoHintEndian(value, littleEndian)
+		if ok {
 			info.Properties[hint] = "malformed-fail-closed"
 		}
 		return fmt.Errorf("dds: security property list: %w", err)
@@ -497,7 +579,8 @@ func applySecurityPropertyFoldEndian(info *SecurityInfo, value []byte, littleEnd
 // mergeSecurityProperties keeps first-wins values like the SEDP endpoint parser.
 func mergeSecurityProperties(dst, src map[string]string) {
 	for key, value := range src {
-		if _, seen := dst[key]; !seen {
+		_, seen := dst[key]
+		if !seen {
 			dst[key] = value
 		}
 	}
@@ -518,11 +601,12 @@ func mergeSecurityProperties(dst, src map[string]string) {
 // hard-require prefix like governance_extra never misclassifies as
 // RequiresCrypto.
 func securityRawCryptoHint(value []byte) (string, bool) {
-	if hint, ok := securityRawCryptoHintEndian(value, true); ok {
+	hint, ok := securityRawCryptoHintEndian(value, true)
+	if ok {
 		return hint, true
 	}
 
-	hint, ok := securityRawCryptoHintEndian(value, false)
+	hint, ok = securityRawCryptoHintEndian(value, false)
 	if ok {
 		return hint, true
 	}
@@ -719,7 +803,8 @@ func parseSecurityPropertyListEndian(value []byte, littleEndian bool) (map[strin
 
 		next = securitySkipPropagateOptional(value, next, littleEndian)
 
-		if _, seen := props[name]; !seen {
+		_, seen := props[name]
+		if !seen {
 			props[name] = val
 		}
 
@@ -864,10 +949,16 @@ func DropProtectedSubmessage(r *DataReceiver, id byte) error {
 // sedpEndpointFields calls ExtractSecurityInfoEndian on inline plus
 // payload params with endianness threaded; SEDPIndex consults the same
 // suite through SetSecuritySuite, refusing remote installs and local
-// declares while enabled. backend.go dispatchRTPS calls
-// HandleProtectedSubmessage before DecodeSubmessage and continues loudly
-// on handled protected bytes. Remaining: no cli config plumbing;
-// SecurityConfig reaches the suite only through BuildSuite.
+// declares while enabled. backend.go dispatchRTPS resolves SEC triples
+// before routing (authenticateSender plus origin-bound open, whole
+// datagram dropped on failure) and never strips framing ahead of
+// delivery; this helper remains the drop-loudly hook for direct
+// callers that have no crypto context. Remaining wiring: no cli or
+// PeerConfig plumbing builds a suite in production (BuildSuite +
+// SetSecuritySuite have no prod callers), the secure announce path is
+// not driven by the announce loops, and no code drives the handshake
+// from discovery or installs derived secrets into the keystore, so
+// secured mode is not reachable end to end today.
 func HandleProtectedSubmessage(r *DataReceiver, sub rtps.RawSubmessage) (bool, error) {
 	if !IsProtectedSubmessageID(sub.ID) {
 		return false, nil

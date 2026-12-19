@@ -79,7 +79,8 @@ func (st *readerState) collectMatching(sampleMask SampleStateKind, viewMask View
 //
 // It returns the stored fallback when no instance tracks the handle.
 func (st *readerState) liveLife5ViewLocked(handle [16]byte, fallback ViewStateKind) ViewStateKind {
-	if rec, ok := st.instances[handle]; ok {
+	rec, ok := st.instances[handle]
+	if ok {
 		return rec.view
 	}
 
@@ -229,7 +230,8 @@ func (st *readerState) timeLife5PassForEntryLocked(entry *storedSample, take boo
 // must hold st.mu.
 func (st *readerState) verdictHistoryEntry(entry *storedSample, out []SampledMessage, sampleMask SampleStateKind, viewMask ViewStateKind, instanceMask InstanceStateKind, match func(SampledMessage) bool, take bool) historyVerdict {
 	liveView := entry.sample.Info.ViewState
-	if rec, ok := st.instances[entry.sample.Info.InstanceHandle]; ok {
+	rec, ok := st.instances[entry.sample.Info.InstanceHandle]
+	if ok {
 		liveView = rec.view
 	}
 	if viewMask != ViewStateAny && liveView != viewMask {
@@ -247,7 +249,8 @@ func (st *readerState) verdictHistoryEntry(entry *storedSample, out []SampledMes
 		return historyKeep
 	}
 
-	if verdict := st.timeLife5PassForEntryLocked(entry, take); verdict != historyDeliver {
+	verdict := st.timeLife5PassForEntryLocked(entry, take)
+	if verdict != historyDeliver {
 		return verdict
 	}
 
@@ -480,7 +483,8 @@ func (c ReadCondition) Trigger(r *DataReceiver) bool {
 			state = SampleStateNotRead
 		}
 		liveView := control.Info.ViewState
-		if rec, ok := st.instances[control.Info.InstanceHandle]; ok {
+		rec, ok := st.instances[control.Info.InstanceHandle]
+		if ok {
 			liveView = rec.view
 		}
 
@@ -673,7 +677,8 @@ func (r *DataReceiver) queryCollectLife5(c *QueryCondition, maxSamples int, take
 
 	out := st.collectMatching(c.SampleMask, c.ViewMask, c.InstanceMask, c.matches, maxSamples, take)
 	if len(out) == 0 {
-		if err := st.queryEvalLife5Err(c); err != nil {
+		err := st.queryEvalLife5Err(c)
+		if err != nil {
 			st.mu.Unlock()
 
 			return nil, err
@@ -702,7 +707,8 @@ func (st *readerState) queryEvalLife5Err(c *QueryCondition) error {
 		return nil
 	}
 
-	if err := st.queryLife5HistoryErrLocked(c); err != nil {
+	err := st.queryLife5HistoryErrLocked(c)
+	if err != nil {
 		return err
 	}
 

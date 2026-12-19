@@ -138,7 +138,8 @@ func (r *DataReceiver) NotifyData(topic string, sample SampledMessage) {
 
 		func() {
 			defer func() {
-				if recovered := recover(); recovered != nil {
+				recovered := recover()
+				if recovered != nil {
 					log.Printf("dds: listener OnData panic isolated: %v", recovered)
 				}
 			}()
@@ -162,7 +163,8 @@ func (r *DataReceiver) NotifyLiveliness(topic string, handle [16]byte, alive boo
 
 		func() {
 			defer func() {
-				if recovered := recover(); recovered != nil {
+				recovered := recover()
+				if recovered != nil {
 					log.Printf("dds: listener OnLiveliness panic isolated: %v", recovered)
 				}
 			}()
@@ -186,7 +188,8 @@ func (r *DataReceiver) NotifyDeadline(topic string) {
 
 		func() {
 			defer func() {
-				if recovered := recover(); recovered != nil {
+				recovered := recover()
+				if recovered != nil {
 					log.Printf("dds: listener OnDeadline panic isolated: %v", recovered)
 				}
 			}()

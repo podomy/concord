@@ -404,6 +404,11 @@ type SEDPEndpoint struct {
 	// RxOMalformed reports a failed remote QoS parse. Malformed peers
 	// never match, per fail-closed default.
 	RxOMalformed bool
+	// OwnershipStrength is the wire ownership strength (PID 0x0012)
+	// for remote writer endpoints, zero when absent.
+	OwnershipStrength int32
+	// HasOwnershipStrength reports whether PID 0x0012 was present.
+	HasOwnershipStrength bool
 }
 
 // SEDPSender sends SEDP DATA bytes toward the discovery bus.
@@ -557,7 +562,8 @@ func (idx *SEDPIndex) sedpCapHeartbeatLocked(except sedpWriterKey) {
 // Caller holds idx.mu for write. When the table holds sedpAuxCap entries
 // and the key is unseen, it evicts one arbitrary writer loudly.
 func (idx *SEDPIndex) sedpCapWriterHighLocked(except sedpWriterKey) {
-	if _, seen := idx.writerHigh[except]; seen {
+	_, seen := idx.writerHigh[except]
+	if seen {
 		return
 	}
 
@@ -575,6 +581,19 @@ func (idx *SEDPIndex) sedpCapWriterHighLocked(except sedpWriterKey) {
 
 		return
 	}
+}
+
+// sedpIsSelfPrefixLocked reports whether prefix is the local participant prefix.
+//
+// Caller holds idx.mu. A zero local prefix (zero-value indexes in
+// tests) never matches, so only a real local identity refuses: remote
+// upserts and provisional placeholders naming our own prefix are
+// loopback spoofs or misconfigurations and must never install as
+// remotes.
+func (idx *SEDPIndex) sedpIsSelfPrefixLocked(prefix SEDPGUIDPrefix) bool {
+	var zero SEDPGUIDPrefix
+
+	return idx.prefix != zero && prefix == idx.prefix
 }
 
 // sedpHasPrefixLocked reports whether one prefix has any remote endpoint.
@@ -694,6 +713,103 @@ func (idx *SEDPIndex) sedpCheckRemoteSecurityLocked(ep SEDPEndpoint) error {
 	}
 
 	return nil
+}
+
+// sedpDisposeSeqWindow bounds how far past the known writer high a
+// dispose or unregister may jump.
+//
+// SEDP builtin writer sequences advance by one per endpoint DATA on a
+// shared stream, so a legitimate jump stays within one batch plus
+// repair traffic past the writer high. Bounding against the writer
+// high (not the sparse per-endpoint last sequence) keeps a legitimate
+// dispose accepted after many interleaved sibling announces pushed
+// the writer stream far past this endpoint's own last sample. A
+// dispose claiming a sequence far past the writer high would poison
+// lastSeq and stale-reject every later legitimate alive from that
+// writer, so oversized jumps refuse before storing.
+const sedpDisposeSeqWindow uint64 = 1024
+
+// sedpCheckDisposeAllowed gates one SEDP dispose or unregister like alive.
+//
+// A nil or disabled suite keeps tolerance mode. An enabled suite allows
+// only when the sender is authenticated for the endpoint prefix:
+// either the stored (or wire, for unregister) endpoint passes
+// CheckRemoteEndpoint, or the prefix identity is authenticated. An
+// unauthenticated sender therefore cannot remove a victim endpoint or
+// plant a tombstone sequence. It self-locks and is safe for concurrent
+// use; callers must not hold idx.mu.
+func (idx *SEDPIndex) sedpCheckDisposeAllowed(id SEDPGUID, wireEp *SEDPEndpoint) error {
+	idx.mu.Lock()
+	suite := idx.sec
+	stored, known := idx.remotes[id]
+	idx.mu.Unlock()
+
+	if suite == nil || !suite.Enabled() {
+		return nil
+	}
+
+	ep := stored
+	haveEp := known
+	if !known && wireEp != nil {
+		ep = *wireEp
+		haveEp = true
+	}
+
+	if haveEp {
+		err := suite.CheckRemoteEndpoint(sedpPeerDescriptor(ep), ep.DDSTopic, ep.IsReader)
+		if err == nil {
+			return nil
+		}
+	}
+
+	identity := hex.EncodeToString(id.Prefix[:])
+	if suite.IsAuthenticated(identity) {
+		return nil
+	}
+
+	return fmt.Errorf("dds: sedp dispose refused for unauthenticated sender %s: %w", id.String(), ErrSEDPInvalidEndpoint)
+}
+
+// sedpDisposeSeqTooFar reports whether seq jumps past the known
+// writer high by more than sedpDisposeSeqWindow.
+//
+// The bound high is the greatest sequence known for the endpoint's
+// participant: its own stored endpoint sequence, the shared writer
+// high, and the heartbeat Last bound all count, because endpoints on
+// one builtin writer interleave on a single stream and a sibling's
+// newer samples prove the stream reached that far. Only a tracked
+// high gates: with nothing known there is no window to poison beyond
+// what sedpStoreSeq already refuses for unseen prefixes. It
+// self-locks and is safe for concurrent use.
+func (idx *SEDPIndex) sedpDisposeSeqTooFar(id SEDPGUID, seq uint64) bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	known, seen := idx.lastSeq[id]
+
+	for key, high := range idx.writerHigh {
+		if key.prefix == id.Prefix {
+			seen = true
+			if high > known {
+				known = high
+			}
+		}
+	}
+
+	for key, last := range idx.hbLast {
+		if key.prefix == id.Prefix {
+			seen = true
+			if last > known {
+				known = last
+			}
+		}
+	}
+
+	if !seen || seq <= known {
+		return false
+	}
+
+	return seq-known > sedpDisposeSeqWindow
 }
 
 // sedpCheckLocalSecurityLocked enforces the Phase 1 decision suite on one
@@ -1116,7 +1232,8 @@ func (idx *SEDPIndex) declareEndpointFull(isReader, keyed bool, rosTopic, idlNam
 	// record enters the index. A refused declare consumes the entity
 	// counter but installs nothing and bumps no generation. A nil or
 	// disabled suite skips the check with byte-identical behavior.
-	if err := idx.sedpCheckLocalSecurityLocked(ep); err != nil {
+	err = idx.sedpCheckLocalSecurityLocked(ep)
+	if err != nil {
 		return SEDPEndpoint{}, err
 	}
 
@@ -1287,7 +1404,7 @@ func (idx *SEDPIndex) UpsertRemote(ep SEDPEndpoint) error {
 func (idx *SEDPIndex) UpsertRemoteChecked(prefix SEDPGUIDPrefix, ep SEDPEndpoint) error {
 	if ep.ID.Prefix != prefix {
 		sedpTracef("upsert prefix mismatch guid=%s header=%x", ep.ID.String(), prefix)
-		log.Printf("dds: sedp guid prefix mismatches header, dropping")
+		sampleDropLog("dds: sedp guid prefix mismatches header, dropping")
 		return fmt.Errorf("dds: sedp guid prefix mismatches header: %w", ErrSEDPInvalidDATA)
 	}
 
@@ -1307,11 +1424,20 @@ func (idx *SEDPIndex) upsertRemote(ep SEDPEndpoint) error {
 
 	idx.mu.Lock()
 
+	if idx.sedpIsSelfPrefixLocked(ep.ID.Prefix) {
+		idx.mu.Unlock()
+		sedpTracef("upsert self-prefix reject guid=%s", ep.ID.String())
+		sampleDropLog("dds: sedp self-prefix endpoint refused")
+
+		return fmt.Errorf("dds: sedp upsert remote self prefix: %w", ErrSEDPInvalidEndpoint)
+	}
+
 	// Fail-closed remote gate: an enabled suite refuses before any
 	// mutation, so a refused re-announce neither cancels a scheduled
 	// dispose eviction nor installs nor bumps generation. A nil or
 	// disabled suite skips the check with byte-identical behavior.
-	if err := idx.sedpCheckRemoteSecurityLocked(ep); err != nil {
+	err = idx.sedpCheckRemoteSecurityLocked(ep)
+	if err != nil {
 		idx.mu.Unlock()
 		sedpTracef("upsert security refuse guid=%s ros=%q err=%v", ep.ID.String(), ep.ROSTopic, err)
 
@@ -1321,7 +1447,8 @@ func (idx *SEDPIndex) upsertRemote(ep SEDPEndpoint) error {
 	// Fail-closed domain tag gate per 8.5.5.1: exact match, no wildcards.
 	// A refused re-announce neither cancels a scheduled dispose eviction
 	// nor installs nor bumps generation, matching the security gate.
-	if err := idx.sedpCheckDomainTagLocked(ep); err != nil {
+	err = idx.sedpCheckDomainTagLocked(ep)
+	if err != nil {
 		idx.mu.Unlock()
 		sedpTracef("upsert tag refuse guid=%s ros=%q err=%v", ep.ID.String(), ep.ROSTopic, err)
 
@@ -1461,7 +1588,8 @@ func (idx *SEDPIndex) SchedulePrefixEvict(prefix SEDPGUIDPrefix, now time.Time) 
 		idx.pendingEvict = make(map[SEDPGUIDPrefix]time.Time)
 	}
 
-	if _, seen := idx.pendingEvict[prefix]; seen {
+	_, seen := idx.pendingEvict[prefix]
+	if seen {
 		return
 	}
 
@@ -1508,7 +1636,8 @@ func (idx *SEDPIndex) ExpirePendingEvictions(now time.Time) int {
 
 	var removedIDs []SEDPGUID
 	for id := range idx.remotes {
-		if _, ok := dueSet[id.Prefix]; ok {
+		_, ok := dueSet[id.Prefix]
+		if ok {
 			delete(idx.remotes, id)
 			delete(idx.lastSeq, id)
 			removedIDs = append(removedIDs, id)
@@ -1608,22 +1737,29 @@ func checkProvisionalArgs(ep SEDPEndpoint, seq uint64) error {
 // idx.mu. It reports whether the placeholder stored plus the hook and
 // generation to fire outside the lock when it did.
 func (idx *SEDPIndex) provisionalInstallLocked(ep SEDPEndpoint, seq uint64) (func(uint64), uint64, bool, error) {
+	if idx.sedpIsSelfPrefixLocked(ep.ID.Prefix) {
+		return nil, 0, false, fmt.Errorf("dds: sedp provisional install self prefix: %w", ErrSEDPInvalidEndpoint)
+	}
+
 	// Fail-closed fast-path gate: an enabled suite refuses the placeholder
 	// before it enters the index, so nothing installs and nothing bumps
 	// generation. A nil or disabled suite skips the check with
 	// byte-identical behavior.
-	if err := idx.sedpCheckRemoteSecurityLocked(ep); err != nil {
+	err := idx.sedpCheckRemoteSecurityLocked(ep)
+	if err != nil {
 		return nil, 0, false, fmt.Errorf("dds: sedp provisional install: %w", err)
 	}
 
 	// Fail-closed domain tag gate per 8.5.5.1: exact match, no wildcards.
-	if err := idx.sedpCheckDomainTagLocked(ep); err != nil {
+	err = idx.sedpCheckDomainTagLocked(ep)
+	if err != nil {
 		return nil, 0, false, fmt.Errorf("dds: sedp provisional install: %w", err)
 	}
 
 	// DATA sequence gate mirroring the confirmed path: stale or reordered
 	// samples never install and never advance the high.
-	if last, seen := idx.lastSeq[ep.ID]; seen && seq <= last {
+	last, seen := idx.lastSeq[ep.ID]
+	if seen && seq <= last {
 		return nil, 0, false, fmt.Errorf("dds: sedp provisional stale seq=%d last=%d: %w", seq, last, ErrSEDPStale)
 	}
 
@@ -1675,7 +1811,8 @@ func provisionalStoreLocked(idx *SEDPIndex, ep SEDPEndpoint, seen bool, seq uint
 	if idx.lastSeq == nil {
 		idx.lastSeq = make(map[SEDPGUID]uint64)
 	}
-	if last, tracked := idx.lastSeq[ep.ID]; !tracked || seq > last {
+	last, tracked := idx.lastSeq[ep.ID]
+	if !tracked || seq > last {
 		idx.lastSeq[ep.ID] = seq
 	}
 	idx.generation++
@@ -1916,11 +2053,12 @@ func (idx *SEDPIndex) ListenLoop(ctx context.Context, r SEDPReceiver) error {
 			// sample, matching the backend receiver which already
 			// continues on unparseable or off-domain DATA. Only a
 			// transport error or context cancel ends the loop.
-			if ctxErr := ctx.Err(); ctxErr != nil {
+			ctxErr := ctx.Err()
+			if ctxErr != nil {
 				return ctxErr //nolint:wrapcheck // cancel semantics require unwrapped ctx.Err
 			}
 			sedpTracef("ingest skip poison len=%d err=%v", len(data), err)
-			log.Printf("dds: sedp listen ingest dropped len=%d: %v", len(data), err)
+			sampleDropLog("dds: sedp listen ingest dropped len=%d: %v", len(data), err)
 			continue
 		}
 	}
@@ -1979,7 +2117,8 @@ func sedpValidateHeaderExtension(data []byte) error {
 		off = next
 	}
 	var drops rtps.Counter
-	if err := rtps.ValidateHeaderExtensionPlacement(data, raws, &drops); err != nil {
+	err = rtps.ValidateHeaderExtensionPlacement(data, raws, &drops)
+	if err != nil {
 		return fmt.Errorf("dds: sedp header extension: %w", errors.Join(err, ErrSEDPInvalidDATA))
 	}
 	return nil
@@ -2002,11 +2141,11 @@ func sedpCheckInfoDstUnicast(data []byte, local SEDPGUIDPrefix) error {
 	case rtps.InfoDstAbsent:
 		return nil
 	case rtps.InfoDstMismatch:
-		log.Printf("dds: sedp unicast INFO_DST mismatch, dropping")
+		sampleDropLog("dds: sedp unicast INFO_DST mismatch, dropping")
 
 		return fmt.Errorf("dds: sedp INFO_DST mismatch: %w", ErrSEDPInfoDst)
 	case rtps.InfoDstMalformed:
-		log.Printf("dds: sedp unicast INFO_DST malformed, dropping")
+		sampleDropLog("dds: sedp unicast INFO_DST malformed, dropping")
 
 		return fmt.Errorf("dds: sedp INFO_DST malformed body: %w", ErrSEDPInfoDst)
 	default:
@@ -2014,15 +2153,6 @@ func sedpCheckInfoDstUnicast(data []byte, local SEDPGUIDPrefix) error {
 	}
 }
 
-// sedpHeartbeatNote records one builtin writer heartbeat bound.
-//
-// It reports false for replays: a nonzero Count at or below the last Count
-// with no new LastSequence draws no further work. Last and Count only move
-// forward. Count==0 heartbeats carry no duplicate suppression, so the first
-// Count==0 per LastSequence updates the bound and repeats with the same
-// LastSequence are replays: single processing per LastSequence without a
-// NACK storm. The standalone index sends no ACKs; suppression here only
-// bounds GAP clamping and reprocessing.
 // sedpHeartbeatReplay reports whether a nonzero count heartbeat is a replay.
 func sedpHeartbeatReplay(count int32, last uint64, lastCount int32, lastLast uint64) bool {
 	return count != 0 && lastCount != 0 && count <= lastCount && last <= lastLast
@@ -2039,6 +2169,19 @@ func sedpNoteZeroHeartbeat(high map[sedpWriterKey]uint64, key sedpWriterKey, las
 	return true
 }
 
+// sedpHeartbeatNote records one builtin writer heartbeat bound.
+//
+// It reports false for replays: a nonzero Count at or below the last Count
+// with no new LastSequence draws no further work. Last and Count only move
+// forward. Count==0 heartbeats carry no duplicate suppression, so the first
+// Count==0 per LastSequence updates the bound and repeats with the same
+// LastSequence are replays: single processing per LastSequence without a
+// NACK storm. The standalone index sends no ACKs; suppression here only
+// bounds GAP clamping and reprocessing. With a known writer high
+// (stored heartbeat Last or noted DATA high), advances clamp like the
+// backend path: Last at most sedpHeartbeatJumpWindow past the high
+// and Count at most one past the stored count, so a crafted heartbeat
+// cannot poison the GAP bound. First sight stores as announced.
 func (idx *SEDPIndex) sedpHeartbeatNote(key sedpWriterKey, count int32, last uint64) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -2054,16 +2197,54 @@ func (idx *SEDPIndex) sedpHeartbeatNote(key sedpWriterKey, count int32, last uin
 		return false
 	}
 	idx.sedpCapHeartbeatLocked(key)
+
+	clampedLast := sedpClampHeartbeatLast(lastLast, idx.writerHigh[key], last)
+
 	if count == 0 {
-		return sedpNoteZeroHeartbeat(idx.hbLast, key, last)
+		return sedpNoteZeroHeartbeat(idx.hbLast, key, clampedLast)
 	}
-	if last > lastLast {
-		idx.hbLast[key] = last
+	if clampedLast > lastLast {
+		idx.hbLast[key] = clampedLast
 	}
 	if count > lastCount {
-		idx.hbCount[key] = count
+		idx.hbCount[key] = sedpClampHeartbeatCount(count, lastCount)
 	}
 	return true
+}
+
+// sedpClampHeartbeatLast bounds one heartbeat LastSequence against
+// the known writer high (stored heartbeat Last or noted DATA high).
+//
+// With no known high the announced value stores as-is (first sight).
+// Otherwise it caps at the high plus sedpHeartbeatJumpWindow.
+func sedpClampHeartbeatLast(lastLast, writerHigh, last uint64) uint64 {
+	known := max(lastLast, writerHigh)
+	if known == 0 {
+		return last
+	}
+
+	limit := known + sedpHeartbeatJumpWindow
+	if limit < known {
+		limit = ^uint64(0)
+	}
+	if last > limit {
+		return limit
+	}
+
+	return last
+}
+
+// sedpClampHeartbeatCount bounds one stored heartbeat Count.
+//
+// First sight stores the announced count so duplicate suppression
+// keeps its meaning; later advances move at most one step past the
+// stored count.
+func sedpClampHeartbeatCount(count, lastCount int32) int32 {
+	if lastCount > 0 && count > lastCount+1 {
+		return lastCount + 1
+	}
+
+	return count
 }
 
 // sedpApplyGapList advances writerHigh over the full skipped list.
@@ -2162,8 +2343,9 @@ func scanSedpControl(data []byte, want byte, handle func(body []byte, flags byte
 	if err != nil {
 		return
 	}
-	if err := sedpValidateHeaderExtension(data); err != nil {
-		log.Printf("dds: sedp scan header extension invalid, dropping: %v", err)
+	err = sedpValidateHeaderExtension(data)
+	if err != nil {
+		sampleDropLog("dds: sedp scan header extension invalid, dropping: %v", err)
 		return
 	}
 	off := sedpRTPSHeaderLen
@@ -2179,7 +2361,7 @@ func scanSedpControl(data []byte, want byte, handle func(body []byte, flags byte
 		}
 		raw := rtps.RawSubmessage{ID: id, Flags: flags, Body: body}
 		if knownInvalidSubmessage(raw) {
-			log.Printf("dds: sedp scan invalid submessage %#02x drops rest", id)
+			sampleDropLog("dds: sedp scan invalid submessage %#02x drops rest", id)
 			return
 		}
 		off = next
@@ -2209,7 +2391,7 @@ func (idx *SEDPIndex) noteSedpHeartbeats(data []byte, prefix SEDPGUIDPrefix) {
 // are invalid; non-endpoint writers are ignored. Replays trace quietly.
 func (idx *SEDPIndex) noteOneHeartbeat(prefix SEDPGUIDPrefix, body []byte, flags byte) bool {
 	if len(body) < sedpEntityLen*2 {
-		log.Printf("dds: sedp heartbeat short body, dropping rest")
+		sampleDropLog("dds: sedp heartbeat short body, dropping rest")
 		return true
 	}
 	writer, ok := sedpHeartbeatWriterOf(body)
@@ -2219,7 +2401,7 @@ func (idx *SEDPIndex) noteOneHeartbeat(prefix SEDPGUIDPrefix, body []byte, flags
 	var drops rtps.Counter
 	beat, err := rtps.DecodeHeartbeat(body, flags, &drops)
 	if err != nil {
-		log.Printf("dds: sedp heartbeat decode drops rest: %v", err)
+		sampleDropLog("dds: sedp heartbeat decode drops rest: %v", err)
 		return true
 	}
 	key := sedpWriterKey{prefix: prefix, writer: writer}
@@ -2247,7 +2429,7 @@ func (idx *SEDPIndex) applySedpGapsFromDatagram(data []byte, prefix SEDPGUIDPref
 // are invalid; non-endpoint writers are ignored.
 func (idx *SEDPIndex) applyOneGap(prefix SEDPGUIDPrefix, body []byte, flags byte) bool {
 	if len(body) < sedpEntityLen*2 {
-		log.Printf("dds: sedp gap short body, dropping rest")
+		sampleDropLog("dds: sedp gap short body, dropping rest")
 		return true
 	}
 	writer, ok := sedpHeartbeatWriterOf(body)
@@ -2257,7 +2439,7 @@ func (idx *SEDPIndex) applyOneGap(prefix SEDPGUIDPrefix, body []byte, flags byte
 	var drops rtps.Counter
 	gap, err := rtps.DecodeGap(body, flags, &drops)
 	if err != nil {
-		log.Printf("dds: sedp gap decode drops rest: %v", err)
+		sampleDropLog("dds: sedp gap decode drops rest: %v", err)
 		return true
 	}
 	key := sedpWriterKey{prefix: prefix, writer: writer}
@@ -2265,6 +2447,11 @@ func (idx *SEDPIndex) applyOneGap(prefix SEDPGUIDPrefix, body []byte, flags byte
 	return false
 }
 
+// ingestSample ingests one SEDP datagram: heartbeat and GAP bounds
+// note first, Topics install into the advisory set, then endpoint
+// DATA bodies install, dispose, or unregister one by one. The
+// outcome maps the tally to an error only when nothing installed and
+// nothing was a quiet stale replay.
 func (idx *SEDPIndex) ingestSample(data []byte) error {
 	sedpTracef("ingest recv wire len=%d", len(data))
 	prefix, err := sedpHeaderPrefix(data)
@@ -2274,7 +2461,7 @@ func (idx *SEDPIndex) ingestSample(data []byte) error {
 	}
 	idx.noteSedpHeartbeats(data, prefix)
 	idx.applySedpGapsFromDatagram(data, prefix)
-	idx.noteRemoteTopics(data)
+	idx.noteRemoteTopics(data, prefix)
 	bodies, flags, err := sedpFindAllEndpointDATA(data)
 	if err != nil {
 		return ingestFindError(data, err)
@@ -2301,6 +2488,43 @@ func (idx *SEDPIndex) ingestSample(data []byte) error {
 	return ingestOutcomeError(installed, stale, firstErr)
 }
 
+// sedpTopicAllowed reports whether a Topics announce or removal from
+// prefix may touch the remote topic set under the enabled suite.
+//
+// A nil or disabled suite keeps tolerance mode. An enabled suite
+// requires CheckRemoteTopic for the announcing prefix and topic,
+// mirroring remote endpoint install; removals additionally accept an
+// authenticated prefix, mirroring sedpCheckDisposeAllowed for
+// endpoint dispose. Unauthenticated topic churn therefore neither
+// installs nor removes advisory topics in secure mode.
+func (idx *SEDPIndex) sedpTopicAllowed(prefix SEDPGUIDPrefix, topic SEDPTopic, remove bool) bool {
+	idx.mu.Lock()
+	suite := idx.sec
+	idx.mu.Unlock()
+
+	if suite == nil || !suite.Enabled() {
+		return true
+	}
+
+	peer := ddssecurity.PeerDescriptor{
+		Identity: hex.EncodeToString(prefix[:]),
+		Class:    ddssecurity.PeerUnsecured,
+		DomainID: idx.stampDomain(),
+	}
+
+	err := suite.CheckRemoteTopic(peer, topic.DDSTopic)
+	if err == nil {
+		return true
+	}
+	if remove && suite.IsAuthenticated(peer.Identity) {
+		return true
+	}
+
+	sedpTracef("topics note refused dds=%q remove=%v err=%v", topic.DDSTopic, remove, err)
+
+	return false
+}
+
 // noteRemoteTopics installs remotely announced Topics DATA best-effort.
 //
 // A spec peer announcing TopicBuiltinTopicData sends no endpoint DATA,
@@ -2311,8 +2535,10 @@ func (idx *SEDPIndex) ingestSample(data []byte) error {
 // and topic bodies never reach the endpoint path. Key-flagged or
 // unregister samples remove the topic when present. Malformed entries
 // skip with a trace so one poison entry never drops endpoint DATA in a
-// mixed datagram; the endpoint path still reports its own errors.
-func (idx *SEDPIndex) noteRemoteTopics(data []byte) {
+// mixed datagram; the endpoint path still reports its own errors. When
+// the suite is enabled, installs and removals pass sedpTopicAllowed
+// for the header prefix before touching the set.
+func (idx *SEDPIndex) noteRemoteTopics(data []byte, prefix SEDPGUIDPrefix) {
 	bodies, flags, err := sedpFindAllTopicsDATA(data)
 	if err != nil {
 		return
@@ -2324,8 +2550,14 @@ func (idx *SEDPIndex) noteRemoteTopics(data []byte) {
 			continue
 		}
 		if flags[i]&sedpFlagKeyPresent != 0 || sedpIsUnregister(bodies[i], flags[i]) {
+			if !idx.sedpTopicAllowed(prefix, topic, true) {
+				continue
+			}
 			sedpTracef("topics note remove dds=%q typeDDS=%q", topic.DDSTopic, topic.TypeDDS)
 			idx.removeRemoteTopic(topic)
+			continue
+		}
+		if !idx.sedpTopicAllowed(prefix, topic, false) {
 			continue
 		}
 		sedpTracef("topics note install dds=%q typeDDS=%q", topic.DDSTopic, topic.TypeDDS)
@@ -2342,7 +2574,8 @@ func (idx *SEDPIndex) noteRemoteTopics(data []byte) {
 // else reports loudly.
 func ingestFindError(data []byte, err error) error {
 	sedpTracef("ingest parse reject len=%d err=%v", len(data), err)
-	if herr := sedpValidateHeaderExtension(data); herr != nil {
+	herr := sedpValidateHeaderExtension(data)
+	if herr != nil {
 		return fmt.Errorf("dds: sedp listen parse: %w", herr)
 	}
 	if errors.Is(err, ErrSEDPInvalidDATA) && (sedpIsSEDPControl(data) || sedpHasTopicsDATA(data)) {
@@ -2372,6 +2605,52 @@ func ingestOutcomeError(installed, stale int, firstErr error) error {
 	return fmt.Errorf("dds: sedp listen ingest no endpoint installed: %w", ErrSEDPInvalidDATA)
 }
 
+// ingestUnregister handles one disposed or unregistered endpoint DATA.
+//
+// It enforces the header prefix binding, the sequence gate, the
+// secured-mode dispose gate, and the dispose sequence window before
+// removing the remote and recording the sequence.
+func (idx *SEDPIndex) ingestUnregister(
+	header SEDPGUIDPrefix,
+	body []byte,
+	flag uint8,
+	seq uint64,
+	ep SEDPEndpoint,
+) (bool, bool, error) {
+	sedpTracef("ingest unregister guid=%s seq=%d", ep.ID.String(), seq)
+	if ep.ID.Prefix != header {
+		sedpTracef("ingest prefix mismatch guid=%s header=%x", ep.ID.String(), header)
+		sampleDropLog("dds: sedp guid prefix mismatches header, dropping")
+
+		return false, false, fmt.Errorf("dds: sedp guid prefix mismatches header: %w", ErrSEDPInvalidDATA)
+	}
+	if idx.sedpStaleCheck(ep.ID, seq) {
+		sedpTracef("ingest stale dispose seq=%d guid=%s", seq, ep.ID.String())
+
+		return false, true, nil
+	}
+
+	err := idx.sedpCheckDisposeAllowed(ep.ID, &ep)
+	if err != nil {
+		sedpTracef("ingest unregister refused guid=%s seq=%d err=%v", ep.ID.String(), seq, err)
+		sampleDropLog("dds: sedp unregister refused: %v", err)
+
+		return false, false, err
+	}
+	if idx.sedpDisposeSeqTooFar(ep.ID, seq) {
+		sedpTracef("ingest unregister seq jump guid=%s seq=%d", ep.ID.String(), seq)
+		sampleDropLog("dds: sedp unregister sequence jumps past window, dropping")
+
+		return false, false, fmt.Errorf("dds: sedp unregister sequence past window: %w", ErrSEDPInvalidDATA)
+	}
+	idx.RemoveRemote(ep.ID)
+	idx.sedpStoreSeq(ep.ID, seq)
+	idx.sedpNoteWriterHigh(ep.ID.Prefix, body, flag, seq)
+	sedpTracef("ingest dispose ok guid=%s", ep.ID.String())
+
+	return true, false, nil
+}
+
 // ingestOneEndpoint decodes, gates, and upserts one endpoint DATA body.
 //
 // The header prefix binds the endpoint identity: a GUID prefix mismatch
@@ -2393,7 +2672,7 @@ func (idx *SEDPIndex) ingestOneEndpoint(header SEDPGUIDPrefix, body []byte, flag
 	seq := sedpDecodeDataSeq(body, littleEndian)
 	if seq == 0 {
 		sedpTracef("ingest seq-zero reject index=%d/%d flags=%#02x", index, total, flag)
-		log.Printf("dds: sedp guid seq zero, dropping")
+		sampleDropLog("dds: sedp guid seq zero, dropping")
 
 		return false, false, fmt.Errorf("dds: sedp DATA sequence must be non-zero: %w", ErrSEDPInvalidDATA)
 	}
@@ -2407,29 +2686,12 @@ func (idx *SEDPIndex) ingestOneEndpoint(header SEDPGUIDPrefix, body []byte, flag
 		return false, false, err
 	}
 	if sedpIsUnregister(body, flag) {
-		sedpTracef("ingest unregister guid=%s seq=%d", ep.ID.String(), seq)
-		if ep.ID.Prefix != header {
-			sedpTracef("ingest prefix mismatch guid=%s header=%x", ep.ID.String(), header)
-			log.Printf("dds: sedp guid prefix mismatches header, dropping")
-
-			return false, false, fmt.Errorf("dds: sedp guid prefix mismatches header: %w", ErrSEDPInvalidDATA)
-		}
-		if idx.sedpStaleCheck(ep.ID, seq) {
-			sedpTracef("ingest stale dispose seq=%d guid=%s", seq, ep.ID.String())
-
-			return false, true, nil
-		}
-		idx.RemoveRemote(ep.ID)
-		idx.sedpStoreSeq(ep.ID, seq)
-		idx.sedpNoteWriterHigh(ep.ID.Prefix, body, flag, seq)
-		sedpTracef("ingest dispose ok guid=%s", ep.ID.String())
-
-		return true, false, nil
+		return idx.ingestUnregister(header, body, flag, seq, ep)
 	}
 	sedpTracef("ingest parse accept guid=%s ros=%q dds=%q typeDDS=%q typeIDL=%q hash=%q domain=%d reader=%v", ep.ID.String(), ep.ROSTopic, ep.DDSTopic, ep.TypeDDS, ep.TypeIDL, ep.TypeHash, ep.DomainID, ep.IsReader)
 	if ep.ID.Prefix != header {
 		sedpTracef("ingest prefix mismatch guid=%s header=%x", ep.ID.String(), header)
-		log.Printf("dds: sedp guid prefix mismatches header, dropping")
+		sampleDropLog("dds: sedp guid prefix mismatches header, dropping")
 		return false, false, fmt.Errorf("dds: sedp guid prefix mismatches header: %w", ErrSEDPInvalidDATA)
 	}
 	if ep.DomainID == 0 {
@@ -2501,7 +2763,7 @@ func (idx *SEDPIndex) ingestDispose(header SEDPGUIDPrefix, body []byte, flag uin
 	}
 	if id.Prefix != header {
 		sedpTracef("ingest dispose prefix mismatch guid=%s header=%x", id.String(), header)
-		log.Printf("dds: sedp guid prefix mismatches header, dropping")
+		sampleDropLog("dds: sedp guid prefix mismatches header, dropping")
 
 		return false, false, fmt.Errorf("dds: sedp guid prefix mismatches header: %w", ErrSEDPInvalidDATA)
 	}
@@ -2509,6 +2771,19 @@ func (idx *SEDPIndex) ingestDispose(header SEDPGUIDPrefix, body []byte, flag uin
 		sedpTracef("ingest stale dispose seq=%d guid=%s", seq, id.String())
 
 		return false, true, nil
+	}
+	err = idx.sedpCheckDisposeAllowed(id, nil)
+	if err != nil {
+		sedpTracef("ingest dispose refused guid=%s seq=%d err=%v", id.String(), seq, err)
+		sampleDropLog("dds: sedp dispose refused: %v", err)
+
+		return false, false, err
+	}
+	if idx.sedpDisposeSeqTooFar(id, seq) {
+		sedpTracef("ingest dispose seq jump guid=%s seq=%d", id.String(), seq)
+		sampleDropLog("dds: sedp dispose sequence jumps past window, dropping")
+
+		return false, false, fmt.Errorf("dds: sedp dispose sequence past window: %w", ErrSEDPInvalidDATA)
 	}
 	idx.RemoveRemote(id)
 	idx.sedpStoreSeq(id, seq)
@@ -2611,9 +2886,12 @@ func (idx *SEDPIndex) sedpStoreSeq(id SEDPGUID, seq uint64) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if _, ok := idx.remotes[id]; !ok {
-		if _, ok := idx.lastSeq[id]; !ok {
-			if _, ok := idx.pendingEvict[id.Prefix]; !ok && !idx.sedpHasPrefixLocked(id.Prefix) {
+	_, ok := idx.remotes[id]
+	if !ok {
+		_, ok := idx.lastSeq[id]
+		if !ok {
+			_, ok := idx.pendingEvict[id.Prefix]
+			if !ok && !idx.sedpHasPrefixLocked(id.Prefix) {
 				return
 			}
 		}
@@ -2621,7 +2899,8 @@ func (idx *SEDPIndex) sedpStoreSeq(id SEDPGUID, seq uint64) {
 	if idx.lastSeq == nil {
 		idx.lastSeq = make(map[SEDPGUID]uint64)
 	}
-	if last, seen := idx.lastSeq[id]; !seen || seq > last {
+	last, seen := idx.lastSeq[id]
+	if !seen || seq > last {
 		idx.lastSeq[id] = seq
 	}
 }
@@ -3022,7 +3301,8 @@ func nextSedpSeq(prefix SEDPGUIDPrefix, writer SEDPEntityID) uint64 {
 
 	sedpWriterSeqLast[key] = seq
 
-	if _, seen := sedpWriterLow[key]; !seen {
+	_, seen := sedpWriterLow[key]
+	if !seen {
 		sedpWriterLow[key] = seq
 	}
 
@@ -3040,7 +3320,8 @@ func sedpWriterFirstAvailable(prefix SEDPGUIDPrefix, writer SEDPEntityID) uint64
 	sedpWriterSeq.Lock()
 	defer sedpWriterSeq.Unlock()
 
-	if low, seen := sedpWriterLow[sedpWriterKey{prefix: prefix, writer: writer}]; seen {
+	low, seen := sedpWriterLow[sedpWriterKey{prefix: prefix, writer: writer}]
+	if seen {
 		return low
 	}
 
@@ -3217,7 +3498,8 @@ func sedpSerializeBaseParams(ep SEDPEndpoint, userdata string) []rtps.Param {
 
 // sedpSerializeOptionalParams appends durability, partitions, and extensions.
 func sedpSerializeOptionalParams(ep SEDPEndpoint, params []rtps.Param) ([]rtps.Param, error) {
-	if durabilityParam, err := DurabilityServiceParam(ConcordDurabilityServiceQoS()); err != nil {
+	durabilityParam, err := DurabilityServiceParam(ConcordDurabilityServiceQoS())
+	if err != nil {
 		return nil, fmt.Errorf("dds: sedp serialize durability service: %w", err)
 	} else {
 		params = append(params, durabilityParam)
@@ -3454,11 +3736,13 @@ func sedpDecodeTopicsBody(body []byte, flags byte) (SEDPTopic, error) {
 
 	byID := sedpFirstParams(params)
 
-	if _, seen := byID[rtps.PIDEndpointGUIDWire]; seen {
+	_, seen := byID[rtps.PIDEndpointGUIDWire]
+	if seen {
 		return topic, fmt.Errorf("dds: sedp topics carries endpoint GUID: %w", ErrSEDPInvalidDATA)
 	}
 
-	if _, seen := byID[rtps.PIDEndpointGUID]; seen {
+	_, seen = byID[rtps.PIDEndpointGUID]
+	if seen {
 		return topic, fmt.Errorf("dds: sedp topics carries endpoint GUID: %w", ErrSEDPInvalidDATA)
 	}
 
@@ -3477,7 +3761,8 @@ func sedpDecodeTopicsBody(body []byte, flags byte) (SEDPTopic, error) {
 		return topic, fmt.Errorf("dds: sedp topics demangle type: %w", err)
 	}
 
-	if _, _, err := ParseTopicName(ddsTopic); err != nil {
+	_, _, err = ParseTopicName(ddsTopic)
+	if err != nil {
 		return topic, fmt.Errorf("dds: sedp topics parse topic: %w", err)
 	}
 
@@ -3729,7 +4014,8 @@ func sedpFindAllBuiltinDATA(data []byte, match func(SEDPEntityID) bool, what str
 		return nil, nil, fmt.Errorf("dds: sedp parse header: %w", err)
 	}
 
-	if err := sedpValidateHeaderExtension(data); err != nil {
+	err = sedpValidateHeaderExtension(data)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -3977,6 +4263,8 @@ func sedpAssembleEndpoint(identity sedpDecodedIdentity) (SEDPEndpoint, error) {
 		DurabilityService:    identity.fields.durabilityService,
 		HasDurabilityService: identity.fields.hasDurabilityService,
 		RxOMalformed:         identity.fields.wireQoSMalformed,
+		OwnershipStrength:    identity.fields.ownershipStrength,
+		HasOwnershipStrength: identity.fields.hasOwnershipStrength,
 	}
 	if identity.fields.hasWireQoS {
 		parsed := identity.fields.wireQoS
@@ -4017,6 +4305,10 @@ type sedpEndpointWireFields struct {
 	hasWireQoS bool
 	// wireQoSMalformed reports a failed QoS parse, failing closed at match.
 	wireQoSMalformed bool
+	// hasOwnershipStrength reports PID 0x0012 was present on the wire.
+	hasOwnershipStrength bool
+	// ownershipStrength is the decoded PID 0x0012 value.
+	ownershipStrength int32
 }
 
 // sedpCollectParams gathers inline QoS params and the payload bytes.
@@ -4194,7 +4486,8 @@ func sedpFieldsIdentity(byID map[uint16][]byte, littleEndian bool, fields *sedpE
 
 // sedpFieldsOptionals extracts userdata, builtin QoS, and type object.
 func sedpFieldsOptionals(byID map[uint16][]byte, littleEndian bool, fields *sedpEndpointWireFields) error {
-	if rawUserdata, seen := byID[rtps.PIDUserData]; seen {
+	rawUserdata, seen := byID[rtps.PIDUserData]
+	if seen {
 		userdata, err := sedpDecodeOctetSequence(rawUserdata, littleEndian)
 		if err != nil {
 			return fmt.Errorf("dds: sedp parse fields userdata: %w", err)
@@ -4203,7 +4496,8 @@ func sedpFieldsOptionals(byID map[uint16][]byte, littleEndian bool, fields *sedp
 		fields.userdata = userdata
 	}
 
-	if rawQos, seen := byID[rtps.PIDBuiltinEndpointQos]; seen {
+	rawQos, seen := byID[rtps.PIDBuiltinEndpointQos]
+	if seen {
 		qos, err := sedpDecodeBuiltinQos(rawQos, littleEndian)
 		if err != nil {
 			return fmt.Errorf("dds: sedp parse fields builtin qos: %w", err)
@@ -4213,7 +4507,8 @@ func sedpFieldsOptionals(byID map[uint16][]byte, littleEndian bool, fields *sedp
 		fields.hasBuiltinQos = true
 	}
 
-	if rawObject, seen := byID[rtps.PIDTypeObject]; seen {
+	rawObject, seen := byID[rtps.PIDTypeObject]
+	if seen {
 		fields.typeObject = append([]byte(nil), rawObject...)
 	}
 
@@ -4245,7 +4540,8 @@ func sedpFieldsExtensions(params []rtps.Param, byID map[uint16][]byte, littleEnd
 	}
 	fields.partitions = partitionNames
 
-	if rawDurabilityService, seen := byID[PIDDurabilityService]; seen {
+	rawDurabilityService, seen := byID[PIDDurabilityService]
+	if seen {
 		durabilityService, err := DecodeDurabilityService(rawDurabilityService, littleEndian)
 		if err != nil {
 			return fmt.Errorf("dds: sedp parse fields durability-service: %w", err)
@@ -4288,6 +4584,14 @@ func sedpEndpointFields(params []rtps.Param, littleEndian bool) (sedpEndpointWir
 
 	sedp3FieldsWireQoSsedp3(params, littleEndian, &fields)
 
+	_, seen := byID[writerQoSPIDOwnershipStrength]
+	if seen {
+		fields.hasOwnershipStrength = true
+		if fields.hasWireQoS {
+			fields.ownershipStrength = fields.wireQoS.OwnershipStrength
+		}
+	}
+
 	return fields, nil
 }
 
@@ -4322,7 +4626,8 @@ func sedpFirstParams(params []rtps.Param) map[uint16][]byte {
 	byID := make(map[uint16][]byte, len(params))
 
 	for _, param := range params {
-		if _, seen := byID[param.ID]; seen {
+		_, seen := byID[param.ID]
+		if seen {
 			continue
 		}
 
@@ -4378,15 +4683,6 @@ func sedpValidateRTPSHeader(data []byte) error {
 	return nil
 }
 
-// sedpDecodeParams parses a sentinel terminated parameter list in the
-// given byte order via the shared rtps PID codec.
-//
-// Unknown ids are kept so callers skip what they do not understand.
-// Senders pad two ways: the length may exclude the pad with external
-// padding, or include it as observed from CycloneDDS. Both consume the
-// same bytes because the pad rounds the total to 4. The list is capped
-// at sedpMaxParams entries for bounded work, and rtps errors join
-// ErrSEDPInvalidDATA so errors.Is keeps working.
 // sedpCountParamHeader loads one parameter id and length.
 func sedpCountParamHeader(blob []byte, off int, littleEndian bool) (int, int, error) {
 	if len(blob)-off < 4 {
@@ -4453,6 +4749,16 @@ func sedpCountParams(blob []byte, littleEndian bool) error {
 	}
 }
 
+// sedpDecodeParams parses a sentinel terminated parameter list in the
+// given byte order via the shared rtps PID codec.
+//
+// Unknown ids are kept so callers skip what they do not understand.
+// Senders pad two ways: the length may exclude the pad with external
+// padding, or include it as observed from CycloneDDS. Both consume the
+// same bytes because the pad rounds the total to 4. The list is capped
+// at sedpMaxParams entries for bounded work, and rtps errors join
+// ErrSEDPInvalidDATA so errors.Is keeps working. A pre-count pass
+// bounds the walk before the shared decoder runs.
 func sedpDecodeParams(blob []byte, littleEndian bool) ([]rtps.Param, int, error) {
 	err := sedpCountParams(blob, littleEndian)
 	if err != nil {
@@ -4730,13 +5036,15 @@ func sedpApplyUserdataField(fields *sedpUserdataFields, key, value string) error
 		// Tolerate any non-empty value, including ROS dot-separated
 		// form and legacy plain hex: matching compares opaquely and
 		// strict validation here would drop discovery of valid peers.
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" {
 			fields.serviceID = trimmed
 			fields.hasServiceID = true
 		}
 		return nil
 	case clientUserdataKey:
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" {
 			fields.clientID = trimmed
 			fields.hasClientID = true
 		}
@@ -4967,6 +5275,12 @@ func sedpEndpointsAttrsEqual(a, b SEDPEndpoint) bool {
 	if !slices.Equal(a.Partitions, b.Partitions) {
 		return false
 	}
+	if a.HasOwnershipStrength != b.HasOwnershipStrength {
+		return false
+	}
+	if a.HasOwnershipStrength && a.OwnershipStrength != b.OwnershipStrength {
+		return false
+	}
 	if !securityInfoEqual(a.Security, b.Security) {
 		return false
 	}
@@ -4997,7 +5311,8 @@ func securityInfoPropertiesEqual(a, b SecurityInfo) bool {
 	}
 
 	for k, v := range a.Properties {
-		if bv, ok := b.Properties[k]; !ok || bv != v {
+		bv, ok := b.Properties[k]
+		if !ok || bv != v {
 			return false
 		}
 	}

@@ -6,6 +6,7 @@ package dds
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -446,5 +447,96 @@ func TestAccumulateFragSendAtUsesFakeClock(t *testing.T) {
 
 	if !haveNew {
 		t.Fatalf("new entry missing after fake sweep, want stored")
+	}
+}
+
+// TestSecureDataFragSpoofDropped pins the DATA_FRAG gate: in secured
+// mode an unauthenticated sender stores nothing and queues nothing,
+// while the tolerance path still reassembles and delivers.
+func TestSecureDataFragSpoofDropped(t *testing.T) {
+	t.Parallel()
+
+	builder := newFragUnitBackend(t)
+	guid := builder.pubGUID
+	payload := []byte("secure-frag-payload")
+
+	msg, err := builder.buildFragMessage(guid, 3, 1, 1, uint16(len(payload)), uint32(len(payload)), payload) //nolint:gosec // G115: test sizes fit
+	if err != nil {
+		t.Fatalf("build frag: %v", err)
+	}
+
+	header, subs, err := rtps.DecodeMessage(msg, nil)
+	if err != nil {
+		t.Fatalf("decode frag datagram: %v", err)
+	}
+	if len(subs) == 0 {
+		t.Fatalf("frag datagram has no subs")
+	}
+
+	var fragSub rtps.RawSubmessage
+	for _, sub := range subs {
+		if sub.ID == rtps.SubmessageDataFrag {
+			fragSub = sub
+		}
+	}
+
+	secure := &Backend{secSuite: enabledTestSuite(t), fragReasm: newFragReassembler(nil)}
+	dataCh := make(chan dataItem, 4)
+	handled := secure.handleDataFrag(context.Background(), header, fragSub, dataCh)
+	if !handled {
+		t.Fatalf("secure frag handled=false, want drop-handled true")
+	}
+	if len(dataCh) != 0 {
+		t.Fatalf("secure spoof frag queued %d, want 0", len(dataCh))
+	}
+
+	secure.fragReasm.mu.Lock()
+	entries := len(secure.fragReasm.entries)
+	secure.fragReasm.mu.Unlock()
+	if entries != 0 {
+		t.Fatalf("secure spoof frag stored %d entries, want 0", entries)
+	}
+
+	tolerant := &Backend{fragReasm: newFragReassembler(nil)}
+	okCh := make(chan dataItem, 4)
+	handled = tolerant.handleDataFrag(context.Background(), header, fragSub, okCh)
+	if !handled {
+		t.Fatalf("tolerance frag handled=false, want true")
+	}
+	if len(okCh) != 1 {
+		t.Fatalf("tolerance frag queued %d, want 1", len(okCh))
+	}
+}
+
+// TestSecureUserControlSpoofDropped pins the handleUserControl sender
+// gate: an unauthenticated ACKNACK in secured mode counts a demux
+// error and never reaches repair handling.
+func TestSecureUserControlSpoofDropped(t *testing.T) {
+	t.Parallel()
+
+	body := make([]byte, 24)
+	readerEntity := rtps.EntityID{0x00, 0x00, 0x03, 0x03}
+	writerEntity := rtps.EntityID{0x00, 0x00, 0x02, 0x03}
+	copy(body[0:4], readerEntity[:])
+	copy(body[4:8], writerEntity[:])
+	binary.LittleEndian.PutUint32(body[8:12], 0)
+	binary.LittleEndian.PutUint32(body[12:16], 1)
+	binary.LittleEndian.PutUint32(body[16:20], 0)
+	binary.LittleEndian.PutUint32(body[20:24], 1)
+
+	sub := rtps.RawSubmessage{ID: rtps.SubmessageAckNack, Flags: rtps.FlagLittleEndian, Body: body}
+
+	var prefix [12]byte
+	prefix[0] = 0xAB
+	header := rtps.DefaultHeader(prefix)
+
+	secure := &Backend{secSuite: enabledTestSuite(t)}
+	before := secure.demuxErrorCount()
+	handled := secure.handleUserControl(context.Background(), header, sub, make(chan dataItem, 1))
+	if !handled {
+		t.Fatalf("secure acknack handled=false, want drop-handled true")
+	}
+	if secure.demuxErrorCount() <= before {
+		t.Fatalf("secure acknack drop did not count demux error")
 	}
 }

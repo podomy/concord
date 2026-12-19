@@ -51,6 +51,9 @@ const (
 	// writerQoSPIDOwnership carries the ownership kind (SHARED 0, EXCLUSIVE 1)
 	// per DDS 1.4 section 2.2.3.9 and DDSI-RTPS Table 9.13 PID_OWNERSHIP 0x0011.
 	writerQoSPIDOwnership uint16 = 0x0011
+	// writerQoSPIDOwnershipStrength carries the DataWriter ownership
+	// strength per DDSI-RTPS PID_OWNERSHIP_STRENGTH 0x0012.
+	writerQoSPIDOwnershipStrength uint16 = 0x0012
 )
 
 // Writer QoS wire kind values.
@@ -268,6 +271,10 @@ type WireQoS struct {
 	// Forward announces it; reverse fails closed on unknown kinds so a
 	// SHARED versus EXCLUSIVE mismatch never matches silently.
 	OwnershipKind uint32
+	// OwnershipStrength is the DataWriter ownership strength from PID
+	// 0x0012, zero when absent. Decode-only today: no facade policy
+	// sources a local strength to announce.
+	OwnershipStrength int32
 }
 
 // WireQoSRefusal is the typed loud refusal for an untranslatable setting.
@@ -726,23 +733,34 @@ func (q WireQoS) validateWireHistory() error {
 	return nil
 }
 
+// Validate reports whether this wire QoS is announcable.
+//
+// Reliability, durability, history, deadlines, liveliness,
+// presentation, and ownership kinds each check in turn; the first
+// refusal returns its policy error.
 func (q WireQoS) Validate() error {
-	if err := q.validateWireReliability(); err != nil {
+	err := q.validateWireReliability()
+	if err != nil {
 		return err
 	}
-	if err := q.validateWireDurability(); err != nil {
+	err = q.validateWireDurability()
+	if err != nil {
 		return err
 	}
-	if err := q.validateWireHistory(); err != nil {
+	err = q.validateWireHistory()
+	if err != nil {
 		return err
 	}
-	if err := q.validateWireDeadlines(); err != nil {
+	err = q.validateWireDeadlines()
+	if err != nil {
 		return err
 	}
-	if err := q.validateWireLiveliness(); err != nil {
+	err = q.validateWireLiveliness()
+	if err != nil {
 		return err
 	}
-	if err := q.validateWirePresentation(); err != nil {
+	err = q.validateWirePresentation()
+	if err != nil {
 		return err
 	}
 	return q.validateWireOwnership()
@@ -770,7 +788,8 @@ func (q WireQoS) validateWireDurability() error {
 
 // validateWireDeadlines checks deadline plus lifespan durations.
 func (q WireQoS) validateWireDeadlines() error {
-	if err := validateWireDuration(q.Deadline, core.PolicyDeadline); err != nil {
+	err := validateWireDuration(q.Deadline, core.PolicyDeadline)
+	if err != nil {
 		return err
 	}
 	return validateWireDuration(q.Lifespan, WriterPolicyLifespan)
@@ -921,22 +940,31 @@ func parseWireHistory(byID map[uint16][]byte) (uint32, uint32, error) {
 
 // parseWireOptionalDurations decodes optional deadline, lifespan, liveliness, presentation, latency budget, and ownership.
 func parseWireOptionalDurations(byID map[uint16][]byte, out *WireQoS) error {
-	if err := parseWireDeadline(byID, out); err != nil {
+	err := parseWireDeadline(byID, out)
+	if err != nil {
 		return err
 	}
-	if err := parseWireLifespan(byID, out); err != nil {
+	err = parseWireLifespan(byID, out)
+	if err != nil {
 		return err
 	}
-	if err := parseWireLiveliness(byID, out); err != nil {
+	err = parseWireLiveliness(byID, out)
+	if err != nil {
 		return err
 	}
-	if err := parseWirePresentation(byID, out); err != nil {
+	err = parseWirePresentation(byID, out)
+	if err != nil {
 		return err
 	}
-	if err := parseWireLatencyBudget(byID, out); err != nil {
+	err = parseWireLatencyBudget(byID, out)
+	if err != nil {
 		return err
 	}
-	return parseWireOwnership(byID, out)
+	err = parseWireOwnership(byID, out)
+	if err != nil {
+		return err
+	}
+	return parseWireOwnershipStrength(byID, out)
 }
 
 // parseWireDeadline decodes optional deadline duration.
@@ -1033,6 +1061,39 @@ func parseWireOwnership(byID map[uint16][]byte, out *WireQoS) error {
 	return nil
 }
 
+// parseWireOwnershipStrength decodes the optional ownership strength.
+//
+// Absent strength stays zero; present values must be 4 bytes.
+// Malformed lengths refuse loudly fail-closed, mirroring the kind.
+func parseWireOwnershipStrength(byID map[uint16][]byte, out *WireQoS) error {
+	raw, seen := byID[writerQoSPIDOwnershipStrength]
+	if !seen {
+		return nil
+	}
+	if len(raw) != 4 {
+		return refuseParseError(core.Policyqos4Ownership, "ownership strength length %d, want 4", len(raw))
+	}
+	out.OwnershipStrength = int32(binary.LittleEndian.Uint32(raw)) //nolint:gosec // G115: bit-preserving reinterpretation of the wire value
+
+	return nil
+}
+
+// DecodeOwnershipStrength parses one ownership-strength PID value.
+//
+// Little endian matches DecodeOwnership and the existing wire parse;
+// strength values are signed and may be negative.
+func DecodeOwnershipStrength(raw []byte) (int32, error) {
+	if len(raw) != 4 {
+		return 0, refuseParseError(core.Policyqos4Ownership, "ownership strength length %d, want 4", len(raw))
+	}
+	return int32(binary.LittleEndian.Uint32(raw)), nil //nolint:gosec // G115: bit-preserving reinterpretation of the wire value
+}
+
+// EncodeOwnershipStrength renders one ownership-strength PID value.
+func EncodeOwnershipStrength(strength int32) []byte {
+	return binary.LittleEndian.AppendUint32(nil, uint32(strength)) //nolint:gosec // G115: bit-preserving reinterpretation of the wire value
+}
+
 // DecodeOwnership parses one ownership PID value for SEDP wiring.
 //
 // It exists here so sedp.go (NOT owned) can wire PID 0x0011 without
@@ -1122,7 +1183,8 @@ func ParseWireQoS(params []rtps.Param) (WireQoS, error) {
 	byID := make(map[uint16][]byte, len(params))
 
 	for _, param := range params {
-		if _, seen := byID[param.ID]; seen {
+		_, seen := byID[param.ID]
+		if seen {
 			continue
 		}
 
@@ -1231,22 +1293,26 @@ func ParseWireQoSsedp3WithDefaults(params []rtps.Param, littleEndian bool) (Wire
 
 	byID := make(map[uint16][]byte, len(params))
 	for _, param := range params {
-		if _, seen := byID[param.ID]; seen {
+		_, seen := byID[param.ID]
+		if seen {
 			continue
 		}
 		byID[param.ID] = param.Value
 	}
 
 	filled := append([]rtps.Param(nil), params...)
-	if _, seen := byID[rtps.PIDReliability]; !seen {
+	_, seen := byID[rtps.PIDReliability]
+	if !seen {
 		def := WireQoS{ReliabilityKind: writerQoSReliabilityBestEffort, MaxBlockingTime: WireDuration{}}
 		filled = append(filled, rtps.Param{ID: rtps.PIDReliability, Value: def.encodeReliability()})
 	}
-	if _, seen := byID[rtps.PIDDurability]; !seen {
+	_, seen = byID[rtps.PIDDurability]
+	if !seen {
 		def := WireQoS{DurabilityKind: sedpDurabilityVolatile}
 		filled = append(filled, rtps.Param{ID: rtps.PIDDurability, Value: def.encodeDurability()})
 	}
-	if _, seen := byID[rtps.PIDHistory]; !seen {
+	_, seen = byID[rtps.PIDHistory]
+	if !seen {
 		def := WireQoS{HistoryKind: sedpHistoryKeepLast, Depth: 1}
 		filled = append(filled, rtps.Param{ID: rtps.PIDHistory, Value: def.encodeHistory()})
 	}

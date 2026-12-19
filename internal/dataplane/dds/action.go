@@ -682,7 +682,8 @@ func SplitActionROSName(rosName string) (string, string, error) {
 	}
 	for exchange := range suffixes {
 		suffix := "/" + ActionToken + "/" + exchange
-		if base, found := strings.CutSuffix(trimmed, suffix); found {
+		base, found := strings.CutSuffix(trimmed, suffix)
+		if found {
 			if base == "" || base == "/" {
 				return "", "", fmt.Errorf("dds: action ros name %q has an empty base: %w", rosName, ErrActionInvalidName)
 			}

@@ -1411,7 +1411,9 @@ func newPerRunReceiver(t *testing.T, rosTopic string) (*DataReceiver, WriterGUID
 	if err != nil {
 		t.Fatalf("message type name: %v", err)
 	}
-	id := SEDPGUID{Prefix: prefix, Entity: SEDPEntityID{0x00, 0x00, 0x02, 0x03}}
+	remotePrefix := prefix
+	remotePrefix[0] ^= 0x80
+	id := SEDPGUID{Prefix: remotePrefix, Entity: SEDPEntityID{0x00, 0x00, 0x02, 0x03}}
 	ep := SEDPEndpoint{
 		ID:       id,
 		ROSTopic: rosTopic,
@@ -1676,9 +1678,11 @@ func TestProvisionalConfirmedTakesPrecedence(t *testing.T) {
 	recv := NewDataReceiver()
 	recv.SetSEDPIndex(idx)
 
-	id := SEDPGUID{Prefix: prefix, Entity: SEDPEntityID{0x00, 0x00, 0x02, 0x03}}
+	remotePrefix := prefix
+	remotePrefix[0] ^= 0x80
+	id := SEDPGUID{Prefix: remotePrefix, Entity: SEDPEntityID{0x00, 0x00, 0x02, 0x03}}
 	var guid WriterGUID
-	copy(guid[:12], prefix[:])
+	copy(guid[:12], remotePrefix[:])
 	copy(guid[12:16], id.Entity[:])
 
 	staleQoS := ProvisionalQoS{DDSTopic: "rt/stale_topic", TypeDDS: mustStringDDS(t), TypeHash: StringTypeHash, HasHash: true}
@@ -1845,10 +1849,12 @@ func TestProvisionalConfirmCleanupAndTTL(t *testing.T) {
 
 	recv.SetSEDPIndex(idx)
 
-	id := SEDPGUID{Prefix: prefix, Entity: SEDPEntityID{0x00, 0x00, 0x02, 0x03}}
+	remotePrefix := prefix
+	remotePrefix[0] ^= 0x80
+	id := SEDPGUID{Prefix: remotePrefix, Entity: SEDPEntityID{0x00, 0x00, 0x02, 0x03}}
 
 	var guidC WriterGUID
-	copy(guidC[:12], prefix[:])
+	copy(guidC[:12], remotePrefix[:])
 	copy(guidC[12:16], id.Entity[:])
 
 	if _, ok := recv.ensureProvisional(guidC, qos, true); !ok {

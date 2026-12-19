@@ -25,7 +25,8 @@ var (
 
 // ParseCertificatePEM decodes one PEM or DER certificate.
 func ParseCertificatePEM(data []byte) (*x509.Certificate, error) {
-	if block, _ := pem.Decode(data); block != nil {
+	block, _ := pem.Decode(data)
+	if block != nil {
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			return nil, fmt.Errorf("auth: parse certificate pem: %w", errors.Join(err, ErrIdentityUnverified))

@@ -129,7 +129,8 @@ func splitEnvelope(data []byte) ([]byte, []byte, error) {
 		return nil, nil, fmt.Errorf("security: document carries no Signature element: %w", ErrSignatureUnverified)
 	}
 
-	if next, _, dup := findSignatureOpen(data, start+1); dup {
+	next, _, dup := findSignatureOpen(data, start+1)
+	if dup {
 		_ = next
 
 		return nil, nil, fmt.Errorf("security: document carries multiple Signature elements: %w", ErrSignatureUnverified)
@@ -217,19 +218,23 @@ func parseEnvelope(raw []byte) (envelopeSignature, error) {
 		return sig, fmt.Errorf("security: parse Signature element: %w", errors.Join(err, ErrSignatureUnverified))
 	}
 
-	if err := checkC14NMethod(sig.SignedInfo.CanonicalizationMethod.Algorithm); err != nil {
+	err = checkC14NMethod(sig.SignedInfo.CanonicalizationMethod.Algorithm)
+	if err != nil {
 		return sig, err
 	}
 
-	if err := checkSignatureMethod(sig.SignedInfo.SignatureMethod.Algorithm); err != nil {
+	err = checkSignatureMethod(sig.SignedInfo.SignatureMethod.Algorithm)
+	if err != nil {
 		return sig, err
 	}
 
-	if err := checkFirstReference(sig.SignedInfo.Reference); err != nil {
+	err = checkFirstReference(sig.SignedInfo.Reference)
+	if err != nil {
 		return sig, err
 	}
 
-	if err := checkExtraDigests(raw); err != nil {
+	err = checkExtraDigests(raw)
+	if err != nil {
 		return sig, err
 	}
 
@@ -350,7 +355,8 @@ func extraReferences(raw []byte) []envelopeReference {
 		SignedInfo multiRef `xml:"SignedInfo"`
 	}
 
-	if err := xml.Unmarshal(raw, &parsed); err != nil {
+	err := xml.Unmarshal(raw, &parsed)
+	if err != nil {
 		return nil
 	}
 

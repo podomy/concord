@@ -428,3 +428,144 @@ func TestSEDPFindingsTopicsRoutesToSEDPQueue(t *testing.T) {
 		t.Fatalf("data queue = %d, want 0 for Topics DATA", len(backend.dataCh))
 	}
 }
+
+// disposeBodyFor returns the DATA body plus flags for one serialized endpoint.
+func disposeBodyFor(t *testing.T, ep SEDPEndpoint) ([]byte, byte) {
+	t.Helper()
+
+	raw := mustEndpointDatagram(t, ep)
+
+	bodies, flags, err := sedpFindAllEndpointDATA(raw)
+	if err != nil {
+		t.Fatalf("find endpoint DATA: %v", err)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("endpoint bodies = %d, want 1", len(bodies))
+	}
+
+	return bodies[0], flags[0]
+}
+
+// TestSEDPDisposeSecureModeSpoofDropped pins that an unauthenticated
+// dispose in secured mode neither removes the victim endpoint nor
+// poisons its stored sequence, while a tolerance-mode dispose still
+// removes it.
+func TestSEDPDisposeSecureModeSpoofDropped(t *testing.T) {
+	t.Parallel()
+
+	producer := mustSEDPIndexWithPrefix(t, 0xD5)
+	ep := mustSEDPWriter(t, producer, "/chatter", "RIHS01_dispose")
+	body, flag := disposeBodyFor(t, ep)
+
+	// Tolerance legit path: dispose removes the remote.
+	tolerant := mustSEDPIndexWithPrefix(t, 0xD6)
+	if err := tolerant.UpsertRemote(ep); err != nil {
+		t.Fatalf("upsert victim: %v", err)
+	}
+	tolerant.sedpStoreSeq(ep.ID, 10)
+
+	installed, _, err := tolerant.ingestDispose(ep.ID.Prefix, body, flag, 11, 0, 1)
+	if err != nil {
+		t.Fatalf("tolerance dispose: %v", err)
+	}
+	if !installed {
+		t.Fatalf("tolerance dispose installed=false, want true")
+	}
+	if len(tolerant.RemoteEndpoints()) != 0 {
+		t.Fatalf("tolerance dispose kept remote, want removed")
+	}
+
+	// Secured spoof path: victim installed before the suite attaches,
+	// then an unauthenticated dispose must not remove or poison it.
+	secured := mustSEDPIndexWithPrefix(t, 0xD7)
+	if err := secured.UpsertRemote(ep); err != nil {
+		t.Fatalf("upsert victim secured: %v", err)
+	}
+	secured.sedpStoreSeq(ep.ID, 10)
+	secured.SetSecuritySuite(enabledTestSuite(t))
+
+	_, _, err = secured.ingestDispose(ep.ID.Prefix, body, flag, 11, 0, 1)
+	if err == nil {
+		t.Fatalf("secured spoof dispose succeeded, want refuse")
+	}
+	if len(secured.RemoteEndpoints()) != 1 {
+		t.Fatalf("secured spoof dispose removed victim, want retained")
+	}
+
+	secured.mu.Lock()
+	last, seen := secured.sedpLastSeqLocked(ep.ID)
+	secured.mu.Unlock()
+	if !seen || last != 10 {
+		t.Fatalf("stored seq = %d seen=%v, want 10/true (no poison)", last, seen)
+	}
+}
+
+// TestSEDPDisposeSeqWindowBoundsJump pins that a dispose sequence far
+// past the stored high refuses instead of poisoning lastSeq, while a
+// dispose inside the window still removes the endpoint.
+func TestSEDPDisposeSeqWindowBoundsJump(t *testing.T) {
+	t.Parallel()
+
+	producer := mustSEDPIndexWithPrefix(t, 0xD8)
+	ep := mustSEDPWriter(t, producer, "/chatter", "RIHS01_window")
+	body, flag := disposeBodyFor(t, ep)
+
+	idx := mustSEDPIndexWithPrefix(t, 0xD9)
+	if err := idx.UpsertRemote(ep); err != nil {
+		t.Fatalf("upsert victim: %v", err)
+	}
+	idx.sedpStoreSeq(ep.ID, 10)
+
+	_, _, err := idx.ingestDispose(ep.ID.Prefix, body, flag, 10+sedpDisposeSeqWindow+1000, 0, 1)
+	if err == nil {
+		t.Fatalf("far-jump dispose succeeded, want window refuse")
+	}
+	if len(idx.RemoteEndpoints()) != 1 {
+		t.Fatalf("far-jump dispose removed victim, want retained")
+	}
+
+	installed, _, err := idx.ingestDispose(ep.ID.Prefix, body, flag, 12, 0, 1)
+	if err != nil {
+		t.Fatalf("in-window dispose: %v", err)
+	}
+	if !installed {
+		t.Fatalf("in-window dispose installed=false, want true")
+	}
+	if len(idx.RemoteEndpoints()) != 0 {
+		t.Fatalf("in-window dispose kept remote, want removed")
+	}
+}
+
+// TestSEDPRejectsSelfPrefixEndpoints pins that remote upserts and
+// provisional placeholders naming the local participant prefix refuse.
+func TestSEDPRejectsSelfPrefixEndpoints(t *testing.T) {
+	t.Parallel()
+
+	local := mustSEDPIndexWithPrefix(t, 0xDA)
+	ep := mustSEDPWriter(t, local, "/self", "RIHS01_self")
+
+	// DeclareWriter endpoints carry the local prefix; presenting one
+	// as a remote must refuse at the self-prefix gate.
+	if err := local.UpsertRemote(ep); err == nil {
+		t.Fatalf("self-prefix upsert of declared endpoint installed, want refuse")
+	}
+
+	peer := mustSEDPIndexWithPrefix(t, 0xDB)
+	remote := mustSEDPWriter(t, peer, "/self", "RIHS01_self")
+	remote.ID.Prefix = local.prefix
+	// Keep entity distinct so only the prefix matches our identity.
+	remote.ID.Entity[3] = 0x77
+
+	if err := local.UpsertRemote(remote); err == nil {
+		t.Fatalf("self-prefix upsert installed, want refuse")
+	}
+	if err := local.ProvisionalInstall(remote, 5); err == nil {
+		t.Fatalf("self-prefix provisional installed, want refuse")
+	}
+
+	for _, got := range local.RemoteEndpoints() {
+		if got.ID.Prefix == local.prefix {
+			t.Fatalf("self-prefix remote present guid=%s, want none", got.ID.String())
+		}
+	}
+}

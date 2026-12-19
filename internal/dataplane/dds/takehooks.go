@@ -86,7 +86,8 @@ func (r *DataReceiver) SetLivelinessTracker(guid WriterGUID, tracker *core.Livel
 
 	var evicted WriterGUID
 	evictedOk := false
-	if _, ok := r.lively[guid]; !ok && len(r.lively) >= livelyTrackerCap {
+	_, ok := r.lively[guid]
+	if !ok && len(r.lively) >= livelyTrackerCap {
 		evicted, evictedOk = r.evictLivelyLocked()
 	}
 
@@ -224,7 +225,8 @@ func plainNackNextBase(st *plainNackState, seq uint64) uint64 {
 // arbitrary map entry, not the oldest; the cap bounds memory, not
 // fairness. The caller must hold r.mu.
 func (r *DataReceiver) capPlainNackLocked(except WriterGUID) (WriterGUID, bool) {
-	if _, seen := r.plainNack[except]; seen {
+	_, seen := r.plainNack[except]
+	if seen {
 		return WriterGUID{}, false
 	}
 
@@ -280,7 +282,8 @@ func (r *DataReceiver) plainSampleBaseLocked(guid WriterGUID, seq uint64) (uint6
 // The caller must hold r.mu for write. Smaller or equal bases never
 // regress the high-water, so reordered sends stay harmless.
 func (r *DataReceiver) plainSampleAckLocked(guid WriterGUID, base uint64) {
-	if current, seen := r.plainNack[guid]; seen && base > current.lastNacked {
+	current, seen := r.plainNack[guid]
+	if seen && base > current.lastNacked {
 		current.lastNacked = base
 	}
 }
@@ -402,14 +405,13 @@ const livelyTrackerCap = 1024
 // lazy tracker creation never admits spoofed writers without a matching
 // SEDP announce. It self-locks and is safe for concurrent use.
 func (r *DataReceiver) isMatchedWriter(guid WriterGUID) bool {
-	if _, ok := r.remoteForGUID(guid); ok {
+	_, ok := r.remoteForGUID(guid)
+	if ok {
 		return true
 	}
-	if _, ok := r.ProvisionalForGUID(guid); ok {
-		return true
-	}
+	_, ok = r.ProvisionalForGUID(guid)
 
-	return false
+	return ok
 }
 
 // isMatchedWriterLocked reports whether a writer GUID names a known writer.
@@ -419,10 +421,11 @@ func (r *DataReceiver) isMatchedWriter(guid WriterGUID) bool {
 // caller acts on it. Never call the locking variant while holding the
 // write lock; Go RWMutex read-locking under a held write lock deadlocks.
 func (r *DataReceiver) isMatchedWriterLocked(guid WriterGUID) bool {
-	if _, ok := r.remoteForGUIDLocked(guid); ok {
+	_, ok := r.remoteForGUIDLocked(guid)
+	if ok {
 		return true
 	}
-	_, ok := r.provisionalForGUIDLocked(guid)
+	_, ok = r.provisionalForGUIDLocked(guid)
 
 	return ok
 }
@@ -459,7 +462,8 @@ func (r *DataReceiver) ensureLivelyLocked(topic string, guid WriterGUID, cfg liv
 	if r.lively == nil {
 		r.lively = make(map[WriterGUID]*core.LivelinessTracker)
 	}
-	if _, ok := r.lively[guid]; !ok {
+	_, ok := r.lively[guid]
+	if !ok {
 		var evicted WriterGUID
 		evictedOk := false
 		if len(r.lively) >= livelyTrackerCap {
@@ -544,14 +548,16 @@ func (r *DataReceiver) SetLivelinessTrackerForTopic(topic string, kind core.Live
 
 	var evicted []WriterGUID
 	for _, guid := range writers {
-		if existing, ok := r.lively[guid]; ok {
+		existing, ok := r.lively[guid]
+		if ok {
 			existing.Reconfigure(kind, lease)
 
 			continue
 		}
 
 		if len(r.lively) >= livelyTrackerCap {
-			if victim, ok := r.evictLivelyLocked(); ok {
+			victim, ok := r.evictLivelyLocked()
+			if ok {
 				evicted = append(evicted, victim)
 			}
 		}
@@ -659,20 +665,23 @@ func writerGUIDLabel(guid WriterGUID) string {
 //nolint:unparam // topic documents the sampled topic for call-site symmetry though the snapshot already carries the filter
 func evalTakeHooks(snap takeHookSnapshot, topic, typeIDL string, payload []byte, guid WriterGUID, keyed bool, now int64) *takeHookReject {
 	if snap.filter != nil && snap.filter.filter != nil {
-		if rej := applyContentFilterHook(snap.filter, payload); rej != nil {
+		rej := applyContentFilterHook(snap.filter, payload)
+		if rej != nil {
 			return rej
 		}
 	}
 
 	if keyed {
-		if rej := applyKeyedHook(typeIDL, payload); rej != nil {
+		rej := applyKeyedHook(typeIDL, payload)
+		if rej != nil {
 			return rej
 		}
 	}
 
 	deadlineMissed := assertTakeReceipt(snap, now)
 
-	if rej := evalLivelinessHook(snap, deadlineMissed, now); rej != nil {
+	rej := evalLivelinessHook(snap, deadlineMissed, now)
+	if rej != nil {
 		return rej
 	}
 

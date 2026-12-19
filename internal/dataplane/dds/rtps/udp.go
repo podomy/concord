@@ -540,7 +540,8 @@ func tuneReceiveBuffer(conn *net.UDPConn, label string) {
 	if conn == nil {
 		return
 	}
-	if err := conn.SetReadBuffer(socketReceiveBufferSize); err != nil {
+	err := conn.SetReadBuffer(socketReceiveBufferSize)
+	if err != nil {
 		log.Printf("rtps: %s receive buffer %d: %v", label, socketReceiveBufferSize, err)
 		return
 	}
@@ -1294,8 +1295,10 @@ func pickMulticastEgress(list []interfaceAddrs) net.IP {
 		}
 
 		for _, addr := range ifc.addrs {
-			if ipNet, ok := addr.(*net.IPNet); ok {
-				if v4 := ipNet.IP.To4(); v4 != nil {
+			ipNet, ok := addr.(*net.IPNet)
+			if ok {
+				v4 := ipNet.IP.To4()
+				if v4 != nil {
 					return v4
 				}
 			}

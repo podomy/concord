@@ -848,7 +848,8 @@ func EncodeVolatileSpec(envelope VolatileEnvelope, class string) ([]byte, error)
 // legacy compact envelope (destination plus source GUIDs plus wrapped
 // token sequence) so old captures still parse.
 func DecodeVolatile(raw []byte) (VolatileEnvelope, error) {
-	if msg, err := DecodeGenericPayload(raw); err == nil && volatileSpecClasses(msg.ClassID) {
+	msg, err := DecodeGenericPayload(raw)
+	if err == nil && volatileSpecClasses(msg.ClassID) {
 		return parseVolatileSpec(msg)
 	}
 

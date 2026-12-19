@@ -10,7 +10,54 @@ import (
 
 	"github.com/podomy/concord/internal/dataplane"
 	"github.com/podomy/concord/internal/dataplane/dds/rtps"
+	"github.com/podomy/concord/internal/dataplane/dds/security/tokens"
 )
+
+// secTestTokenBytes encodes valid identity plus permissions holders for tests.
+func secTestTokenBytes(t *testing.T) (identity, permissions []byte) {
+	t.Helper()
+
+	holder, err := tokens.BuildIdentityToken(tokens.IdentityToken{
+		Class:    tokens.TokenIdentity,
+		CertSN:   "CN=test",
+		CertAlgo: tokens.DSignAlgoECDSA,
+		CaSN:     "CN=ca",
+		CaAlgo:   tokens.KAgreeECDH,
+	})
+	if err != nil {
+		t.Fatalf("build identity token: %v", err)
+	}
+
+	identity, err = tokens.EncodeDataHolder(holder)
+	if err != nil {
+		t.Fatalf("encode identity token: %v", err)
+	}
+
+	permissions, err = tokens.EncodeDataHolder(tokens.BuildPermissionsToken())
+	if err != nil {
+		t.Fatalf("encode permissions token: %v", err)
+	}
+
+	return identity, permissions
+}
+
+// secTestIdentityBytes returns one valid encoded identity holder.
+func secTestIdentityBytes(t *testing.T) []byte {
+	t.Helper()
+
+	identity, _ := secTestTokenBytes(t)
+
+	return identity
+}
+
+// secTestPermissionsBytes returns one valid encoded permissions holder.
+func secTestPermissionsBytes(t *testing.T) []byte {
+	t.Helper()
+
+	_, permissions := secTestTokenBytes(t)
+
+	return permissions
+}
 
 // secTestPropList encodes a CDR little endian property list for tests.
 //
@@ -94,8 +141,8 @@ func TestSecurityParseTolerateMatrix(t *testing.T) {
 		{
 			name: "identity and permissions tokens",
 			params: []rtps.Param{
-				{ID: PIDIdentityToken, Value: []byte{0xAA}},
-				{ID: PIDPermissionsToken, Value: []byte{0xBB}},
+				{ID: PIDIdentityToken, Value: secTestIdentityBytes(t)},
+				{ID: PIDPermissionsToken, Value: secTestPermissionsBytes(t)},
 			},
 			wantClass:  SecurityCompatibleUnknown,
 			wantTokens: true,
@@ -154,7 +201,7 @@ func TestSecurityParseTolerateMatrix(t *testing.T) {
 //nolint:gocognit // test pins warning sentinel distinction plus presence and classification in one run, splitting would obscure intent
 func TestSecurityMalformedLoudWithoutKillingLoop(t *testing.T) {
 	goodEndpoint := rtps.Param{ID: PIDEndpointSecurityInfo, Value: []byte{0x01, 0x00, 0x00, 0x00}}
-	goodToken := rtps.Param{ID: PIDIdentityToken, Value: []byte{0xAA}}
+	goodToken := rtps.Param{ID: PIDIdentityToken, Value: secTestIdentityBytes(t)}
 
 	cases := []struct {
 		name   string

@@ -94,7 +94,8 @@ func (r *DataReceiver) SetParticipantLease(participant string, lease core.Durati
 	defer st.mu.Unlock()
 
 	st.leases[participant] = lease
-	if _, ok := st.participants[participant]; !ok {
+	_, ok := st.participants[participant]
+	if !ok {
 		st.participants[participant] = &participantRecord{state: core.LivelinessAlive}
 	}
 }

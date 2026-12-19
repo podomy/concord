@@ -1791,10 +1791,12 @@ func decodeInfoReplySubmessage(raw RawSubmessage, drops *Counter) (Submessage, e
 // returns an error; callers invalidate the rest of the message per
 // 8.3.4.1 rule 6.
 func DecodeSubmessage(raw RawSubmessage, drops *Counter) (Submessage, error) {
-	if sub, handled, err := decodeDataSubmessageKind(raw, drops); handled || err != nil {
+	sub, handled, err := decodeDataSubmessageKind(raw, drops)
+	if handled || err != nil {
 		return sub, err
 	}
-	if sub, handled, err := decodeInfoSubmessageKind(raw, drops); handled || err != nil {
+	sub, handled, err = decodeInfoSubmessageKind(raw, drops)
+	if handled || err != nil {
 		return sub, err
 	}
 	return decodeControlSubmessageKind(raw, drops)

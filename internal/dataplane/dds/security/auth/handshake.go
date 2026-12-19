@@ -104,6 +104,10 @@ type Session struct {
 	Seen map[uint64]struct{}
 	// FailReason records why the session failed.
 	FailReason string
+	// localAuth is the fresh per-session ECDHE authenticator minted for
+	// this handshake attempt. Nil falls back to the manager
+	// authenticator for manually driven sessions that never minted one.
+	localAuth *Authenticator
 }
 
 // Manager drives one participant handshake side.
@@ -280,7 +284,8 @@ func verifyRemoteIdentityauth7(m *Manager, peerCertDER, peerPerm, peerPData []by
 		return fmt.Errorf("auth: remote identity unverified: %w", err)
 	}
 
-	if err := m.checkRevoked(peerCert); err != nil {
+	err = m.checkRevoked(peerCert)
+	if err != nil {
 		return err
 	}
 
@@ -309,7 +314,8 @@ func (m *Manager) checkRevoked(peerCert *x509.Certificate) error {
 	if peerCert.SerialNumber == nil {
 		return nil
 	}
-	if _, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]; revoked {
+	_, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]
+	if revoked {
 		return fmt.Errorf("auth: peer certificate revoked: %w", ErrHandshakeFailed)
 	}
 	return nil
@@ -360,10 +366,25 @@ func (m *Manager) NoteRemoteAuthRequest(remote string, challenge [32]byte) {
 	session.RecvFCPresent = true
 }
 
+// maxHandshakeSessions caps concurrent handshake sessions per manager.
+//
+// Unauthenticated remotes create sessions through MintAuthRequest and
+// NoteRemoteAuthRequest, so an unbounded map lets discovery spam grow
+// memory without limit. At the cap the oldest failed or discovered
+// session evicts first; authenticated sessions evict only when no
+// cheaper victim exists.
+const maxHandshakeSessions = 512
+
 // sessionLocked returns the session for remote, creating it when missing.
+//
+// Creation past maxHandshakeSessions evicts one older session first
+// (see evictHandshakeSessionLocked), bounding unauthenticated churn.
 func (m *Manager) sessionLocked(remote string) *Session {
 	session, ok := m.sessions[remote]
 	if !ok {
+		if len(m.sessions) >= maxHandshakeSessions {
+			m.evictHandshakeSessionLocked()
+		}
 		session = &Session{Remote: remote, State: StateDiscovered, Seen: make(map[uint64]struct{})}
 		m.sessions[remote] = session
 	}
@@ -373,6 +394,97 @@ func (m *Manager) sessionLocked(remote string) *Session {
 	}
 
 	return session
+}
+
+// evictHandshakeSessionLocked drops one session to hold the session cap.
+//
+// Caller holds m.mu. It prefers the oldest failed or discovered
+// session, then the oldest in-flight session, and only then an
+// authenticated one, comparing LastSendAt so idle churn evicts before
+// recent work.
+func (m *Manager) evictHandshakeSessionLocked() {
+	var victim string
+
+	var victimAt time.Time
+
+	rank := func(state SessionState) int {
+		switch state {
+		case StateFailed, StateDiscovered:
+			return 0
+		case StateReqSent, StateRepSent:
+			return 1
+		case StateAuthenticated:
+			return 2
+		default:
+			return 1
+		}
+	}
+
+	bestRank := 3
+
+	for remote, session := range m.sessions {
+		r := rank(session.State)
+		if r < bestRank || (r == bestRank && session.LastSendAt.Before(victimAt)) {
+			victim = remote
+			victimAt = session.LastSendAt
+			bestRank = r
+		}
+	}
+
+	if victim != "" {
+		clearSessionSecret(m.sessions[victim])
+		delete(m.sessions, victim)
+	}
+}
+
+// clearSessionSecret wipes one evicted session secret before drop.
+func clearSessionSecret(session *Session) {
+	clearBytes(session.Secret)
+	session.Secret = nil
+	session.localAuth = nil
+}
+
+// mintSessionAuthLocked mints and stores a fresh per-session authenticator.
+//
+// Caller holds m.mu.
+func (m *Manager) mintSessionAuthLocked(session *Session) (*Authenticator, error) {
+	fresh, err := m.auth.FreshEphemeral()
+	if err != nil {
+		return nil, err
+	}
+	session.localAuth = fresh
+
+	return fresh, nil
+}
+
+// mintSessionPublicLocked mints a fresh session authenticator and
+// returns it with its public key bytes. Caller holds m.mu.
+func (m *Manager) mintSessionPublicLocked(session *Session) (*Authenticator, []byte, error) {
+	fresh, err := m.mintSessionAuthLocked(session)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	public, err := fresh.PublicKey()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return fresh, public, nil
+}
+
+// sessionAuthLocked returns the per-session authenticator for one session.
+//
+// Sessions minted by StartInitiator or HandleRequest carry a fresh
+// ephemeral authenticator; manually driven sessions without one fall
+// back to the manager authenticator so legacy test flows keep working.
+// Caller holds m.mu.
+func (m *Manager) sessionAuthLocked(session *Session) *Authenticator {
+	if session != nil && session.localAuth != nil {
+		return session.localAuth
+	}
+
+	return m.auth
 }
 
 // nextMessageIDLocked assigns the next outbound identity, never zero.
@@ -395,7 +507,8 @@ func (m *Manager) NoteInbound(remote string, messageID uint64) error {
 
 	session := m.sessionLocked(remote)
 
-	if _, seen := session.Seen[messageID]; seen {
+	_, seen := session.Seen[messageID]
+	if seen {
 		return fmt.Errorf("auth: replay message %d from %s: %w", messageID, remote, ErrStaleHandshake)
 	}
 
@@ -615,7 +728,7 @@ func (m *Manager) StartInitiator(remote string, now time.Time) (tokens.Handshake
 		}
 	}
 
-	public, err := m.auth.PublicKey()
+	_, public, err := m.mintSessionPublicLocked(session)
 	if err != nil {
 		return out, 0, err
 	}
@@ -679,7 +792,8 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 
 	session := m.sessionLocked(remote)
 
-	if _, seen := session.Seen[inboundID]; seen {
+	_, seen := session.Seen[inboundID]
+	if seen {
 		return out, 0, fmt.Errorf("auth: replay request %d from %s: %w", inboundID, remote, ErrStaleHandshake)
 	}
 
@@ -705,12 +819,12 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 		return out, 0, err
 	}
 
-	public, err := m.auth.PublicKey()
+	fresh, public, err := m.mintSessionPublicLocked(session)
 	if err != nil {
 		return out, 0, err
 	}
 
-	secret, err := m.auth.SharedSecret(request.DH1)
+	secret, err := fresh.SharedSecret(request.DH1)
 	if err != nil {
 		return out, 0, m.failLocked(session, err)
 	}
@@ -939,7 +1053,8 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 		return out, 0, fmt.Errorf("auth: reply without session for %s: %w", remote, ErrNoSession)
 	}
 
-	if _, seen := session.Seen[inboundID]; seen {
+	_, seen := session.Seen[inboundID]
+	if seen {
 		return out, 0, fmt.Errorf("auth: replay reply %d from %s: %w", inboundID, remote, ErrStaleHandshake)
 	}
 
@@ -957,12 +1072,14 @@ func (m *Manager) HandleReply(remote string, reply tokens.HandshakeReplyToken, i
 		return out, 0, err
 	}
 
-	secret, err := m.auth.SharedSecret(reply.DH2)
+	sessionAuth := m.sessionAuthLocked(session)
+
+	secret, err := sessionAuth.SharedSecret(reply.DH2)
 	if err != nil {
 		return out, 0, m.failLocked(session, err)
 	}
 
-	public, err := m.auth.PublicKey()
+	public, err := sessionAuth.PublicKey()
 	if err != nil {
 		return out, 0, err
 	}
@@ -1119,7 +1236,8 @@ func (m *Manager) HandleFinal(remote string, final tokens.HandshakeFinalToken, i
 		return fmt.Errorf("auth: final without session for %s: %w", remote, ErrNoSession)
 	}
 
-	if _, seen := session.Seen[inboundID]; seen {
+	_, seen := session.Seen[inboundID]
+	if seen {
 		return fmt.Errorf("auth: replay final %d from %s: %w", inboundID, remote, ErrStaleHandshake)
 	}
 
@@ -1194,7 +1312,7 @@ func (m *Manager) verifyFinalLocked(session *Session, final tokens.HandshakeFina
 		return fmt.Errorf("auth: verify hash: %w", err)
 	}
 
-	public, err := m.auth.PublicKey()
+	public, err := m.sessionAuthLocked(session).PublicKey()
 	if err != nil {
 		return err
 	}
@@ -1256,7 +1374,8 @@ func (m *Manager) SharedSecret(remote string) ([]byte, error) {
 		return nil, fmt.Errorf("auth: secret peer certificate: %w", err)
 	}
 	if peerCert.SerialNumber != nil {
-		if _, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]; revoked {
+		_, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]
+		if revoked {
 			return nil, fmt.Errorf("auth: secret for revoked peer %s: %w", remote, ErrHandshakeFailed)
 		}
 	}
@@ -1281,7 +1400,9 @@ func (m *Manager) Validation(remote string) ValidationResult {
 //
 // It requires the authenticated state plus a verified peer certificate
 // plus an OK validation result, so callers never mistake an unsigned
-// ValidationOK for authentication.
+// ValidationOK for authentication. Expiry and revocation recheck on
+// every call, so a peer authenticated before its certificate expired
+// or was revoked reports false afterward.
 func (m *Manager) Authenticated(remote string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1303,8 +1424,13 @@ func (m *Manager) Authenticated(remote string) bool {
 	if err != nil {
 		return false
 	}
+	now := time.Now()
+	if now.Before(peerCert.NotBefore) || now.After(peerCert.NotAfter) {
+		return false
+	}
 	if peerCert.SerialNumber != nil {
-		if _, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]; revoked {
+		_, revoked := m.revoked[revocationKey(peerCert.RawIssuer, peerCert.SerialNumber.String())]
+		if revoked {
 			return false
 		}
 	}

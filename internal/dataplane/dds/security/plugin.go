@@ -481,6 +481,29 @@ type Suite struct {
 	// governance checks per 9.5.3. Zero means unset and the
 	// allow-list proxy applies.
 	negotiatedKind uint32
+	// logSeq counts decision log lines for sampled emission. Refusal
+	// and allow decisions still count and audit-record every time;
+	// only the process log line samples so a flooding peer cannot
+	// drown the log.
+	logSeq atomic.Uint64
+}
+
+// sampledDecisionLog emits one decision log line every 64th call.
+//
+// Refusal counters and audit records stay exact; sampling applies
+// only to the human log stream. Peer-supplied identity strings are
+// sanitized by callers before formatting.
+func (s *Suite) sampledDecisionLog(format string, args ...any) {
+	if s == nil {
+		return
+	}
+
+	n := s.logSeq.Add(1)
+	if n%64 != 1 {
+		return
+	}
+
+	log.Printf(format, args...)
 }
 
 // NewSuite builds a suite from configuration without reading files.
@@ -609,14 +632,9 @@ func (s *Suite) IsAuthenticated(identity string) bool {
 //
 // Both the identity token (PID 0x1001) and the permissions token (PID
 // 0x1002) must be present for a secured peer; either missing fails
-// closed. Backend wiring TODO (backend-owned authorizeRemoteParticipant
-// in backend.go currently checks only IdentityTokenPresent): the
-// discovery gate should call this helper with both presence flags and
-// deny when it errors, so token-less peers never gain routes.
-//
-// INTERFACE REQUEST for backend owners: replace the single
-// IdentityTokenPresent check with
-// if err := ddssecurity.ValidateDiscoveryTokens(ann.Security.IdentityTokenPresent, ann.Security.PermissionsTokenPresent); err != nil { deny }.
+// closed. The backend discovery gate (authorizeRemoteParticipant in
+// backend.go) calls this helper with both presence flags and denies
+// when it errors, so token-less peers never gain routes.
 func ValidateDiscoveryTokens(identityPresent, permissionsPresent bool) error {
 	if !identityPresent {
 		return fmt.Errorf("security: discovery without identity token: %w", ErrNotAllowedBySecurity)
@@ -633,14 +651,18 @@ func ValidateDiscoveryTokens(identityPresent, permissionsPresent bool) error {
 //
 // Identity holders must parse as IdentityToken and permissions holders
 // as PermissionsToken; wrong classes or malformed holders fail closed.
-// Backend wiring TODO: once SPDP carries parsed DataHolders, pass them
-// here in addition to presence.
+// SPDP announcements carry the parsed holders on SecurityInfo
+// (IdentityTokenHolder plus PermissionsTokenHolder with their Parsed
+// flags), and the backend discovery gate passes both holders here in
+// addition to the presence check in ValidateDiscoveryTokens.
 func ValidateDiscoveryTokenContents(identityTok, permTok tokens.DataHolder) error {
-	if _, err := tokens.ParseIdentityToken(identityTok); err != nil {
+	_, err := tokens.ParseIdentityToken(identityTok)
+	if err != nil {
 		return fmt.Errorf("security: discovery identity token: %w", err)
 	}
 
-	if err := tokens.ParsePermissionsToken(permTok); err != nil {
+	err = tokens.ParsePermissionsToken(permTok)
+	if err != nil {
 		return fmt.Errorf("security: discovery permissions token: %w", err)
 	}
 
@@ -693,7 +715,7 @@ func (s *Suite) CheckRemoteParticipant(peer PeerDescriptor) error {
 	props, warnings := ParseParticipantProperties(peer.Properties)
 
 	for _, warning := range warnings {
-		log.Printf("security: peer=%s property warn: %s", peer.Identity, warning)
+		s.sampledDecisionLog("security: peer=%s property warn: %s", logging.SanitizeLogField(peer.Identity), logging.SanitizeLogField(warning))
 	}
 
 	refusal, reason := s.decideRemote(peer, props)
@@ -703,7 +725,8 @@ func (s *Suite) CheckRemoteParticipant(peer PeerDescriptor) error {
 			return s.allow(peer.Identity, peer.Class, "check_remote_participant", "participant allowed by governance plus permissions")
 		}
 
-		if vRefusal, vReason, ok := s.verifiedDenyParticipant(peer, props); ok {
+		vRefusal, vReason, ok := s.verifiedDenyParticipant(peer, props)
+		if ok {
 			refusal, reason = vRefusal, vReason
 		}
 	}
@@ -731,7 +754,7 @@ func (s *Suite) CheckRemoteEndpoint(peer PeerDescriptor, topic string, isReader 
 	props, warnings := ParseParticipantProperties(peer.Properties)
 
 	for _, warning := range warnings {
-		log.Printf("security: peer=%s property warn: %s", peer.Identity, warning)
+		s.sampledDecisionLog("security: peer=%s property warn: %s", logging.SanitizeLogField(peer.Identity), logging.SanitizeLogField(warning))
 	}
 
 	refusal, reason := s.decideRemote(peer, props)
@@ -741,7 +764,8 @@ func (s *Suite) CheckRemoteEndpoint(peer PeerDescriptor, topic string, isReader 
 			return s.allow(peer.Identity, peer.Class, "check_remote_endpoint", "endpoint "+topic+" allowed by governance plus permissions")
 		}
 
-		if vRefusal, vReason, ok := s.verifiedDenyEndpoint(peer, topic, isReader, props); ok {
+		vRefusal, vReason, ok := s.verifiedDenyEndpoint(peer, topic, isReader, props)
+		if ok {
 			refusal, reason = vRefusal, vReason
 		}
 	}
@@ -1268,6 +1292,35 @@ func (s *Suite) GetTopicSecurityConfigInDomain(topic string, domainID uint32) (a
 	return cfg, nil
 }
 
+// AllowedAlgorithmsInDomain returns the governance crypto allow-list
+// for one domain.
+//
+// Disabled suites return no list and no error (tolerance mode sends
+// no secure announces). Enabled suites return a copy of the verified
+// domain rule list, or ErrNotAllowedBySecurity when governance does
+// not verify or no rule covers the domain, so secure announce
+// material never invents an allow-list.
+func (s *Suite) AllowedAlgorithmsInDomain(domainID uint32) ([]string, error) {
+	if s == nil {
+		return nil, fmt.Errorf("security: nil suite allowed algorithms: %w", ErrNotAllowedBySecurity)
+	}
+	if !s.Enabled() {
+		return nil, nil
+	}
+
+	gov, _, _, ok, _ := s.verifiedState()
+	if !ok || gov == nil {
+		return nil, fmt.Errorf("security: allowed algorithms without verified governance: %w", ErrNotAllowedBySecurity)
+	}
+
+	rule := access.FindDomainRule(gov, domainID, "")
+	if rule == nil {
+		return nil, fmt.Errorf("security: allowed algorithms without domain rule %d: %w", domainID, ErrNotAllowedBySecurity)
+	}
+
+	return append([]string(nil), rule.AllowedAlgorithms...), nil
+}
+
 // deniedTopicConfig denies one topic config getter.
 func (s *Suite) deniedTopicConfig(topic string) (access.TopicSecurityConfig, error) {
 	cfg, err := s.controller.GetTopicSecurityConfig(topic)
@@ -1443,7 +1496,7 @@ func (s *Suite) decideLocal(what string) (RefusalClass, string) {
 func (s *Suite) refuse(identity string, class PeerClass, refusal RefusalClass, reason, op string, opErr error) error {
 	s.count(refusal)
 	s.record(identity, class, string(refusal), reason)
-	log.Printf("security: deny identity=%s class=%s op=%s reason=%s", identity, class, op, reason)
+	s.sampledDecisionLog("security: deny identity=%s class=%s op=%s reason=%s", logging.SanitizeLogField(identity), class, op, logging.SanitizeLogField(reason))
 
 	if s != nil && s.logger != nil {
 		s.logger.Log(op, identity, false, reason)
@@ -1462,7 +1515,7 @@ func (s *Suite) allow(identity string, class PeerClass, op, reason string) error
 // noteAllow records one grant without a return for audit-only callers.
 func (s *Suite) noteAllow(identity string, class PeerClass, op, reason string) {
 	s.record(identity, class, "allow", reason)
-	log.Printf("security: allow identity=%s class=%s op=%s reason=%s", identity, class, op, reason)
+	s.sampledDecisionLog("security: allow identity=%s class=%s op=%s reason=%s", logging.SanitizeLogField(identity), class, op, logging.SanitizeLogField(reason))
 
 	if s != nil && s.logger != nil {
 		s.logger.Log(op, identity, true, reason)
@@ -1528,7 +1581,7 @@ func (s *Suite) AuthenticatePeer(identity string, certPEM []byte) error {
 	}
 
 	s.record(identity, "", "allow", "peer authenticated")
-	log.Printf("security: allow identity=%s op=authenticate_peer reason=peer authenticated", identity)
+	s.sampledDecisionLog("security: allow identity=%s op=authenticate_peer reason=peer authenticated", logging.SanitizeLogField(identity))
 
 	if s.logger != nil {
 		s.logger.Log("authenticate_peer", identity, true, "peer authenticated")
@@ -1545,7 +1598,8 @@ func (s *Suite) AuthenticatePeer(identity string, certPEM []byte) error {
 // canonical form is the suffix after the last ">", or the identity
 // itself when no ">" is present.
 func canonicalIdentity(identity string) string {
-	if idx := strings.LastIndex(identity, ">"); idx >= 0 {
+	idx := strings.LastIndex(identity, ">")
+	if idx >= 0 {
 		return identity[idx+1:]
 	}
 
@@ -1567,7 +1621,8 @@ func (s *Suite) bindIdentity(identity string, cert *x509.Certificate) error {
 	fingerprint := hex.EncodeToString(sum[:])
 	base := canonicalIdentity(identity)
 
-	if err := checkGUIDIdentityBinding(base, identity, cert); err != nil {
+	err := checkGUIDIdentityBinding(base, identity, cert)
+	if err != nil {
 		return err
 	}
 
@@ -1575,7 +1630,8 @@ func (s *Suite) bindIdentity(identity string, cert *x509.Certificate) error {
 	defer s.mu.Unlock()
 
 	initBindIdentityMaps(s)
-	if err := checkIdentityBindings(s, identity, base, fingerprint); err != nil {
+	err = checkIdentityBindings(s, identity, base, fingerprint)
+	if err != nil {
 		return err
 	}
 	storeIdentityBindings(s, identity, base, fingerprint, cert)
@@ -1612,15 +1668,18 @@ func initBindIdentityMaps(s *Suite) {
 
 // checkIdentityBindings rejects conflicting certificate bindings.
 func checkIdentityBindings(s *Suite, identity, base, fingerprint string) error {
-	if previous, ok := s.boundCert[identity]; ok && previous != fingerprint {
+	previous, ok := s.boundCert[identity]
+	if ok && previous != fingerprint {
 		return fmt.Errorf("security: identity %q already bound to another certificate: %w", identity, ErrNotAllowedBySecurity)
 	}
 	if base != identity {
-		if previous, ok := s.boundCert[base]; ok && previous != fingerprint {
+		previous, ok := s.boundCert[base]
+		if ok && previous != fingerprint {
 			return fmt.Errorf("security: identity %q already bound to another certificate: %w", base, ErrNotAllowedBySecurity)
 		}
 	}
-	if previous, ok := s.boundIdentity[fingerprint]; ok && previous != identity && previous != base && canonicalIdentity(previous) != base {
+	previous, ok = s.boundIdentity[fingerprint]
+	if ok && previous != identity && previous != base && canonicalIdentity(previous) != base {
 		return fmt.Errorf("security: certificate already bound to identity %q: %w", previous, ErrNotAllowedBySecurity)
 	}
 	return nil
@@ -1678,22 +1737,31 @@ func isGUIDIdentity(identity string) bool {
 // decides for unit fixtures. Backend mangling (LocalID+">"+hex) is
 // handled: direct, canonical-base, and reporter checks for both forms
 // are tried so mangled and unmangled keys both authorize.
+//
+// Authentication is rechecked on every call: the bound certificate
+// must still be inside its validity window and absent from the
+// current revoked set, so a peer authenticated before its certificate
+// expired or was revoked loses access without a restart.
 func (s *Suite) isAuthenticated(identity string) bool {
 	if s == nil {
 		return false
 	}
 
+	if s.Enabled() {
+		// Refresh rotated material (including the revoked set) when
+		// files changed or the cache went stale; a failed reload
+		// leaves the previous revoked set in place for the recheck.
+		s.verifiedState()
+	}
+
 	base := canonicalIdentity(identity)
 
-	s.mu.Lock()
-	_, ok := s.authenticated[identity]
-	if !ok && base != identity {
-		_, ok = s.authenticated[base]
+	cert, revoked, reporter, ok := s.boundCertSnapshot(identity, base)
+	if !ok || cert == nil {
+		return false
 	}
-	reporter := s.handshake
-	s.mu.Unlock()
 
-	if !ok {
+	if !certLiveNow(cert, time.Now()) || certRevoked(revoked, cert) {
 		return false
 	}
 
@@ -1710,6 +1778,71 @@ func (s *Suite) isAuthenticated(identity string) bool {
 	}
 
 	return false
+}
+
+// boundCertSnapshot returns the bound cert, revoked set, and reporter.
+//
+// Direct identity wins over canonical base. It self-locks.
+func (s *Suite) boundCertSnapshot(identity, base string) (*x509.Certificate, map[string]struct{}, HandshakeReporter, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cert, ok := s.authenticated[identity]
+	if !ok && base != identity {
+		cert, ok = s.authenticated[base]
+	}
+
+	return cert, s.revoked, s.handshake, ok
+}
+
+// certLiveNow reports whether cert is inside its validity window at now.
+func certLiveNow(cert *x509.Certificate, now time.Time) bool {
+	if cert == nil {
+		return false
+	}
+
+	return !now.Before(cert.NotBefore) && !now.After(cert.NotAfter)
+}
+
+// evictStaleBindingsLocked drops authenticated bindings whose
+// certificate expired or was revoked. Caller holds s.mu.
+func (s *Suite) evictStaleBindingsLocked(now time.Time) {
+	for identity, cert := range s.authenticated {
+		if !certLiveNow(cert, now) || certRevoked(s.revoked, cert) {
+			delete(s.authenticated, identity)
+		}
+	}
+}
+
+// revokedPusher is implemented by handshake managers that accept a
+// refreshed revoked set.
+type revokedPusher interface {
+	// SetRevoked installs the revoked issuer-plus-serial set.
+	SetRevoked(revoked map[string]struct{})
+}
+
+// pushRevokedToManager forwards the current revoked set to the
+// handshake manager when it accepts one, so handshake steps and
+// secret release consult the same revocations as suite decisions.
+func (s *Suite) pushRevokedToManager() {
+	if s == nil {
+		return
+	}
+
+	s.mu.Lock()
+	reporter := s.handshake
+	out := make(map[string]struct{}, len(s.revoked))
+	for key := range s.revoked {
+		out[key] = struct{}{}
+	}
+	s.mu.Unlock()
+
+	pusher, ok := reporter.(revokedPusher)
+	if !ok {
+		return
+	}
+
+	pusher.SetRevoked(out)
 }
 
 // authenticatedSubject returns the full DN bound to one peer.
@@ -1781,7 +1914,10 @@ func (s *Suite) verifiedState() (*access.GovernanceDoc, *access.PermissionsDoc, 
 	s.verifiedOK = ok
 	s.verifiedReason = reason
 	s.verifiedAt = time.Now()
+	s.evictStaleBindingsLocked(s.verifiedAt)
 	s.mu.Unlock()
+
+	s.pushRevokedToManager()
 
 	return gov, perms, identity, ok, reason
 }
@@ -1825,9 +1961,12 @@ func verifiedFilesChanged(cfg SuiteConfig, loadedAt time.Time) bool {
 // Reloadacc8Cache clears cached material and reloads verified documents.
 //
 // It resets both the legacy parse cache and the verified cache so the
-// next decision reads rotated files. It returns the reload error, if
-// any, while keeping fail-closed behavior: a failed reload leaves
-// verifiedOK false so decisions deny until files verify.
+// next decision reads rotated files. The refreshed revoked set pushes
+// to the handshake manager and stale authenticated bindings evict, so
+// a peer revoked by the reload loses access immediately. It returns
+// the reload error, if any, while keeping fail-closed behavior: a
+// failed reload leaves verifiedOK false so decisions deny until files
+// verify.
 func (s *Suite) Reloadacc8Cache() error {
 	if s == nil {
 		return fmt.Errorf("security: nil suite cannot reload: %w", ErrNotAllowedBySecurity)
@@ -1849,6 +1988,8 @@ func (s *Suite) Reloadacc8Cache() error {
 		err := fmt.Errorf("security: reload: %s: %w", reason, ErrNotAllowedBySecurity)
 		return err
 	}
+
+	s.pushRevokedToManager()
 
 	return nil
 }
@@ -1921,14 +2062,14 @@ func loadVerified(cfg SuiteConfig) (*access.GovernanceDoc, *access.PermissionsDo
 		return fail(err.Error())
 	}
 
-	identity, err := loadVerifiedIdentity(cfg, identityPool)
-	if err != nil {
-		return fail(err.Error())
-	}
-
 	revoked, err := loadRevoked(cfg.CRLPath, identityCAs)
 	if err != nil {
 		return fail("revocation data invalid: " + err.Error())
+	}
+
+	identity, err := loadVerifiedIdentity(cfg, identityPool, revoked)
+	if err != nil {
+		return fail(err.Error())
 	}
 
 	return gov, perms, pool, identityPool, identityCAs, identity, revoked, true, ""
@@ -1960,7 +2101,11 @@ func loadVerifiedDocs(cfg SuiteConfig, pool *x509.CertPool) (*access.GovernanceD
 }
 
 // loadVerifiedIdentity reads plus validates the local identity certificate.
-func loadVerifiedIdentity(cfg SuiteConfig, identityPool *x509.CertPool) (*x509.Certificate, error) {
+//
+// A local certificate listed in the CRL refuses the load fail-closed:
+// a revoked local identity must never sign handshakes or pass
+// verifiedOK.
+func loadVerifiedIdentity(cfg SuiteConfig, identityPool *x509.CertPool, revoked map[string]struct{}) (*x509.Certificate, error) {
 	identityPEM, err := os.ReadFile(cfg.IdentityCertificatePath)
 	if err != nil {
 		return nil, fmt.Errorf("identity certificate unreadable: %w", err)
@@ -1974,6 +2119,10 @@ func loadVerifiedIdentity(cfg SuiteConfig, identityPool *x509.CertPool) (*x509.C
 	err = auth.ValidateIdentity(identity, identityPool, time.Now(), "")
 	if err != nil {
 		return nil, fmt.Errorf("local identity unverified: %w", err)
+	}
+
+	if certRevoked(revoked, identity) {
+		return nil, fmt.Errorf("local identity revoked: %w", ErrNotAllowedBySecurity)
 	}
 
 	return identity, nil
@@ -2218,7 +2367,35 @@ func algorithmAllowed(rule *access.DomainRule, algo string) bool {
 		return false
 	}
 
-	return slices.Contains(rule.AllowedAlgorithms, algo)
+	if slices.Contains(rule.AllowedAlgorithms, algo) {
+		return true
+	}
+
+	// Key-agreement spellings differ by source (governance names
+	// ECDHE-CEUM+P256, identity tokens name ECDH+prime256v1-CEUM):
+	// canonical curve identity matches either spelling, mirroring
+	// the handshake kagreeCurveID negotiation.
+	want := canonicalKAgreeName(algo)
+
+	if want == algo {
+		return false
+	}
+
+	return slices.Contains(rule.AllowedAlgorithms, want) || slices.ContainsFunc(rule.AllowedAlgorithms, func(allowed string) bool {
+		return canonicalKAgreeName(allowed) == want
+	})
+}
+
+// canonicalKAgreeName maps key-agreement spellings to one curve name.
+func canonicalKAgreeName(name string) string {
+	switch name {
+	case auth.KAgreeP256, tokens.KAgreeECDH:
+		return "P-256"
+	case auth.KAgreeP384, "ECDH+secp384r1-CEUM":
+		return "P-384"
+	default:
+		return name
+	}
 }
 
 // algorithmGated reports whether one peer must satisfy algorithm cover.
@@ -2726,7 +2903,8 @@ func (s *Suite) verifiedDenyEndpoint(peer PeerDescriptor, topic string, isReader
 		return RefusalUnknownAlgorithm, "endpoint algorithm not in governance allow list", true
 	}
 
-	if class, reason, decided := denyEndpointOrigin(rule, topic); decided {
+	class, reason, decided := denyEndpointOrigin(rule, topic)
+	if decided {
 		return class, reason, true
 	}
 
@@ -2861,7 +3039,8 @@ func (s *Suite) record(identity string, class PeerClass, decision, reason string
 		s.peers = make(map[string]PeerState)
 	}
 
-	if _, seen := s.peers[identity]; !seen && len(s.peers) >= suitePeersCap {
+	_, seen := s.peers[identity]
+	if !seen && len(s.peers) >= suitePeersCap {
 		return
 	}
 

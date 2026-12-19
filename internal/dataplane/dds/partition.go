@@ -424,6 +424,8 @@ func partitionStringPad(value []byte, off, length int) (int, error) {
 	return next, nil
 }
 
+// decodePartitionString decodes one length-prefixed partition name
+// at off and returns the name plus the offset past its padding.
 func decodePartitionString(value []byte, off int) (string, int, error) {
 	raw, length, err := partitionStringBytes(value, off)
 	if err != nil {

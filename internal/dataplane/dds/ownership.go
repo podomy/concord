@@ -293,7 +293,8 @@ func ownershipqos4EligibleLocked(st *ownershipState, writer WriterGUID) bool {
 		return true
 	}
 	if st.aliveSet != nil {
-		if _, ok := st.aliveSet[writer]; ok {
+		_, ok := st.aliveSet[writer]
+		if ok {
 			if !st.alive[writer] {
 				return false
 			}
@@ -686,7 +687,8 @@ func (r *DataReceiver) SetHistoryDepthLife5(depth int64) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := checkHistoryDepthConsistentLocked(st, depth, st.limits); err != nil {
+	err := checkHistoryDepthConsistentLocked(st, depth, st.limits)
+	if err != nil {
 		return err
 	}
 
@@ -775,7 +777,8 @@ func (r *DataReceiver) SetResourceLimits(limits ResourceLimits) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := checkHistoryDepthConsistentLocked(st, st.historyDepthLife5, limits); err != nil {
+	err = checkHistoryDepthConsistentLocked(st, st.historyDepthLife5, limits)
+	if err != nil {
 		return err
 	}
 
@@ -865,8 +868,10 @@ func deliverableForWinnerLocked(sample SampledMessage, winner WriterGUID) bool {
 // Shared instances always deliver when the writer kind matches; mismatched
 // kinds fail closed per DDS 1.4 section 2.2.3.9 RxO. Exclusive instances
 // deliver only when the sample writer is the arbitrated owner among alive,
-// deadline-clean, and kind-compatible writers; samples with no recorded
-// claims deliver so unconfigured instances never stall. Writers with no
+// deadline-clean, and kind-compatible writers. The sample writer's claim
+// records on entry with its fed strength (wire PID 0x0012 via SEDP, or
+// SetOwnershipStrength), so a first sample from an unconfigured writer
+// still arbitrates against every writer seen so far. Writers with no
 // liveliness, deadline, or writer-kind record count as eligible. When no
 // writer is eligible the sample does not flow. The caller must hold st.mu;
 // only the ownership sublock is taken here.
@@ -894,9 +899,15 @@ func (st *readerState) ownershipDeliverableLocked(sample SampledMessage) bool {
 	}
 
 	claims, ok := st.ownership.offers[sample.Info.InstanceHandle]
-	if !ok || len(claims) == 0 {
-		return true
+	if !ok {
+		claims = make(map[WriterGUID]int32)
+		st.ownership.offers[sample.Info.InstanceHandle] = claims
 	}
+
+	// Record this writer's claim with its fed strength, mirroring
+	// OfferOwnership, so arbitration runs on wire-fed strengths even
+	// when no caller offered explicitly.
+	claims[writer] = st.ownership.strength[writer]
 
 	winner, ok := exclusiveWinnerLocked(st.ownership, sample.Info.InstanceHandle, claims)
 	if !ok {

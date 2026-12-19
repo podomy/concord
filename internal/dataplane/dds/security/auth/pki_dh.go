@@ -80,6 +80,26 @@ func curveForName(name string) (ecdh.Curve, error) {
 	}
 }
 
+// FreshEphemeral mints a new Authenticator with a fresh ECDHE key.
+//
+// The handshake Manager calls this once per session attempt so no
+// long-lived ECDHE keypair is reused across peers or retries: a static
+// key would let one peer's transcript compromise another session's
+// secret. Direct Authenticator users must likewise mint one per
+// handshake instead of sharing a participant-lifetime key.
+func (a *Authenticator) FreshEphemeral() (*Authenticator, error) {
+	if a == nil || a.curve == nil {
+		return nil, fmt.Errorf("auth: fresh ephemeral without identity: %w", ErrHandshakeFailed)
+	}
+
+	private, err := a.curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("auth: generate ephemeral key: %w", err)
+	}
+
+	return &Authenticator{curve: a.curve, private: private, name: a.name}, nil
+}
+
 // Authenticator holds one participant ECDHE identity.
 type Authenticator struct {
 	// curve pins the ECDH group for this identity.
@@ -238,8 +258,11 @@ func VerifySignature(certDER, data, signature []byte) error {
 }
 
 // VerifyChallengeEcho rejects forged challenge echoes loudly.
+//
+// The comparison is constant-time so a forged echo cannot be probed
+// byte by byte through timing.
 func VerifyChallengeEcho(sent, echoed [32]byte) error {
-	if sent != echoed {
+	if subtle.ConstantTimeCompare(sent[:], echoed[:]) != 1 {
 		return fmt.Errorf("auth: challenge echo mismatch: %w", ErrForgedHandshake)
 	}
 
