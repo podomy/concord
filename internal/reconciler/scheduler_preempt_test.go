@@ -88,21 +88,51 @@ func TestScheduleCapsEvictionsPerTick(t *testing.T) {
 	}
 }
 
-// The budget resets every tick: a second tick evicts the second victim
-// for the still-waiting arrival.
-func TestScheduleEvictionBudgetResetsPerTick(t *testing.T) {
+// Tick counts preserve wall times at the 1s slow tick: the cooldown is
+// 15 ticks (15s, was 3 ticks at 5s), eviction pacing is one eviction per
+// victim node per 5 ticks (5s, was one per tick at 5s), and the blocked
+// stall threshold stays 60 ticks (60s, was 12 at 5s).
+func TestSchedulerTickCountsPreserveWallTimes(t *testing.T) {
 	t.Parallel()
 
+	if evictCooldownTicks != 15 {
+		t.Fatalf("evictCooldownTicks = %d, want 15 (15s at 1s tick)", evictCooldownTicks)
+	}
+	if evictionPacingTicks != 5 {
+		t.Fatalf("evictionPacingTicks = %d, want 5 (5s at 1s tick)", evictionPacingTicks)
+	}
+	if maxEvictionsPerTick != 1 {
+		t.Fatalf("maxEvictionsPerTick = %d, want 1", maxEvictionsPerTick)
+	}
+	if blockedTickStallThreshold != 60 {
+		t.Fatalf("blockedTickStallThreshold = %d, want 60 (60s at 1s tick)", blockedTickStallThreshold)
+	}
+}
+
+// Evictions off one node are paced at the 1s tick: the second victim on
+// the same node waits out the pacing window, then evicts for the
+// still-waiting arrival. Not parallel: the tick clock is package-global,
+// so a parallel test advancing it would prune the pacing stamp early.
+func TestScheduleEvictionPacingPerNode(t *testing.T) {
 	node := fullNode()
 	view := newSchedulerWorkloads(t)
 	_, arrivals := seedEvictionWave(t, view, node)
 
 	rec := &recordingJournal{}
 	runScheduler(t, view, rec, []peerdiscovery.Node{node})
+	if len(rec.events) != 1 {
+		t.Fatalf("events = %d, want 1 eviction on first tick", len(rec.events))
+	}
+	for range evictionPacingTicks - 1 {
+		runScheduler(t, view, rec, []peerdiscovery.Node{node})
+	}
+	if len(rec.events) != 1 {
+		t.Fatalf("events = %d, want pacing to hold the second eviction", len(rec.events))
+	}
 	runScheduler(t, view, rec, []peerdiscovery.Node{node})
 
 	if len(rec.events) != 2 {
-		t.Fatalf("events = %d, want 1 eviction per tick over 2 ticks", len(rec.events))
+		t.Fatalf("events = %d, want second eviction after pacing window", len(rec.events))
 	}
 	for _, a := range arrivals {
 		got, err := view.Get(t.Context(), a.ID)
@@ -115,11 +145,42 @@ func TestScheduleEvictionBudgetResetsPerTick(t *testing.T) {
 	}
 }
 
-// A victim on eviction cooldown is skipped even when it is the only
-// cover; past the cooldown it evicts normally again.
-func TestTryPreemptSkipsCooldownVictim(t *testing.T) {
-	t.Parallel()
+// Early-return ticks still age the eviction pacing clock: with no
+// members, scheduleWorkloads returns before placement, but each call
+// is still one wall-clock tick, so a pacing stamp must clear after
+// evictionPacingTicks calls. Not parallel: the tick clock is
+// package-global, so a parallel test advancing it would prune the
+// pacing stamp early.
+func TestScheduleEarlyReturnAgesEvictionPacing(t *testing.T) {
+	victimID := uuid.New()
+	nodeID := uuid.New()
+	recordEviction(victimID, nodeID)
+	if !evictionPaced(nodeID) {
+		t.Fatal("expected node to be eviction-paced right after recording an eviction")
+	}
 
+	view := newSchedulerWorkloads(t)
+	rec := &recordingJournal{}
+	for range evictionPacingTicks - 1 {
+		runScheduler(t, view, rec, nil)
+	}
+	if !evictionPaced(nodeID) {
+		t.Fatal("pacing cleared before the pacing window elapsed on early-return ticks")
+	}
+	runScheduler(t, view, rec, nil)
+	if evictionPaced(nodeID) {
+		t.Fatal("pacing did not clear after evictionPacingTicks early-return ticks")
+	}
+	if len(rec.events) != 0 {
+		t.Fatalf("events = %d, want none on early-return ticks", len(rec.events))
+	}
+}
+
+// A victim on eviction cooldown is skipped even when it is the only
+// cover; past the cooldown it evicts normally again. Not parallel: the
+// tick clock is package-global, so a parallel test advancing it could
+// expire the cooldown between the stamp and the blocked check.
+func TestTryPreemptSkipsCooldownVictim(t *testing.T) {
 	node := fullNode()
 	view := newSchedulerWorkloads(t)
 	victim := workload.Spec{ID: uuid.New(), Image: "x", AssignedNodeID: node.ID, QoS: workload.QoSBestEffort, Resources: workload.Resources{MemoryMB: 800}}
@@ -129,7 +190,7 @@ func TestTryPreemptSkipsCooldownVictim(t *testing.T) {
 	logger := logs.NewTest(t)
 	nodeID := uuid.New()
 
-	recordEviction(victim.ID)
+	recordEviction(victim.ID, victim.AssignedNodeID)
 	if !onEvictCooldown(victim.ID) {
 		t.Fatal("expected victim on cooldown right after eviction")
 	}

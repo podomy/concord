@@ -92,8 +92,9 @@ func isLeader(myID uuid.UUID, peerService MemberSource) bool {
 
 // scheduleWorkloads assigns unassigned workload specs (AssignedNodeID == uuid.Nil)
 // and reassigns orphaned specs whose owner is no longer alive to an alive node.
-// At most maxEvictionsPerTick preemptions happen per call; the rest wait
-// for the next tick so one arrival wave cannot evict the whole node.
+// At most maxEvictionsPerTick preemptions happen per call, and at most one
+// preemption per victim node per evictionPacingTicks ticks; the rest wait
+// for later ticks so one arrival wave cannot evict the whole node.
 func scheduleWorkloads(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -103,6 +104,10 @@ func scheduleWorkloads(
 	nodeID uuid.UUID,
 	views []journalview.View,
 ) {
+	// Advance at entry, before any early return, so every tick
+	// observation ages eviction cooldown/pacing stamps in wall-clock
+	// ticks even while members are unavailable or no node is alive.
+	advanceEvictTick()
 	if peerService == nil {
 		return
 	}
@@ -130,7 +135,6 @@ func scheduleWorkloads(
 	// first. The unassigned follow highest class first so important
 	// arrivals claim room before the best-effort crowd. Both orders are
 	// stable: view order decides within a class.
-	advanceEvictTick()
 	pending := pendingIndexes(specs, alive)
 	reserved := make(map[uuid.UUID]uint64)
 	counts := make(map[uuid.UUID]int)
@@ -246,8 +250,8 @@ func epochAtCap(epoch uint64) bool {
 }
 
 // epochCapWarned remembers which workloads already logged their
-// terminal epoch-cap refusal, so repeated scheduler ticks (every 5s
-// for the life of the process) warn once per workload ID instead of
+// terminal epoch-cap refusal, so repeated scheduler ticks (every 1s
+// tick for the life of the process) warn once per workload ID instead of
 // spamming the log forever. The cap is terminal for a workload ID -
 // epochs only increment - so suppression is permanent per ID, unlike
 // the drift warning's timed resuppress. All access holds the mutex;
@@ -287,24 +291,34 @@ func refuseEpochCapped(logger *logs.Logger, id uuid.UUID, epoch uint64, message 
 // before any freed request counts. The rest wait for later ticks.
 const maxEvictionsPerTick = 1
 
+// evictionPacingTicks spaces evictions off the same victim node: at most
+// one eviction per node per this many scheduler ticks. At the old 5s tick
+// the per-tick cap alone paced evictions to one per 5s; at the 1s slow
+// tick, 5 ticks preserve that wall-time pacing per node.
+const evictionPacingTicks = 5
+
 // evictCooldownTicks bars an evicted workload from re-eviction for this
 // many scheduler ticks. An evicted workload is unassigned, so it cannot
 // be a victim again until it is placed and running; the cooldown covers
-// the flapping window where it oscillates between nodes.
-const evictCooldownTicks = 3
+// the flapping window where it oscillates between nodes. Fifteen ticks
+// at the 1s slow tick preserve the old wall time (3 ticks at 5s, 15s).
+const evictCooldownTicks = 15
 
 // evictTracker clocks scheduler ticks and remembers recent evictions so
-// the same workload is not re-evicted while it flaps. Keyed by workload
-// ID, so parallel unit tests with fresh IDs never interfere. All access
-// holds the mutex; scheduleWorkloads runs single-threaded.
+// the same workload is not re-evicted while it flaps, and so evictions
+// off one victim node stay paced. Cooldowns are keyed by workload ID and
+// pacing stamps by victim node ID, so parallel unit tests with fresh IDs
+// never interfere. All access holds the mutex; scheduleWorkloads runs
+// single-threaded.
 var evictTracker = struct {
 	sync.Mutex
-	tick uint64
-	last map[uuid.UUID]uint64
-}{last: make(map[uuid.UUID]uint64)}
+	tick       uint64
+	last       map[uuid.UUID]uint64
+	lastByNode map[uuid.UUID]uint64
+}{last: make(map[uuid.UUID]uint64), lastByNode: make(map[uuid.UUID]uint64)}
 
 // advanceEvictTick moves the scheduler clock one tick and prunes expired
-// cooldowns. Call once per scheduleWorkloads.
+// cooldowns and pacing stamps. Call once per scheduleWorkloads.
 func advanceEvictTick() {
 	evictTracker.Lock()
 	defer evictTracker.Unlock()
@@ -312,6 +326,11 @@ func advanceEvictTick() {
 	for id, at := range evictTracker.last {
 		if evictTracker.tick-at >= evictCooldownTicks {
 			delete(evictTracker.last, id)
+		}
+	}
+	for nodeID, at := range evictTracker.lastByNode {
+		if evictTracker.tick-at >= evictionPacingTicks {
+			delete(evictTracker.lastByNode, nodeID)
 		}
 	}
 }
@@ -324,11 +343,21 @@ func onEvictCooldown(id uuid.UUID) bool {
 	return ok
 }
 
-// recordEviction stamps id with the current tick.
-func recordEviction(id uuid.UUID) {
+// evictionPaced reports whether nodeID was evicted off within the pacing
+// window, so another eviction off it must wait.
+func evictionPaced(nodeID uuid.UUID) bool {
+	evictTracker.Lock()
+	defer evictTracker.Unlock()
+	at, ok := evictTracker.lastByNode[nodeID]
+	return ok && evictTracker.tick-at < evictionPacingTicks
+}
+
+// recordEviction stamps id and its victim node with the current tick.
+func recordEviction(id, nodeID uuid.UUID) {
 	evictTracker.Lock()
 	defer evictTracker.Unlock()
 	evictTracker.last[id] = evictTracker.tick
+	evictTracker.lastByNode[nodeID] = evictTracker.tick
 }
 
 // tryPreempt displaces one lower-class running workload to make room for
@@ -337,7 +366,8 @@ func recordEviction(id uuid.UUID) {
 // that victim's unassignment (empty node, epoch plus one), and leaves the
 // arrival for the next tick, when the freed request counts. Single
 // victim, strictly downward, so displacement terminates; equal classes
-// keep first-come-first-served. Victims on eviction cooldown are skipped.
+// keep first-come-first-served. Victims on eviction cooldown, and victims
+// on a node inside its eviction pacing window, are skipped.
 // Memory math is approximate: node free is real usage, requests are
 // reservations, and the overlap drains as the victim stops. It reports
 // whether it evicted.
@@ -375,35 +405,42 @@ func tryPreempt(
 		evicted.AssignmentEpoch = prevEpoch
 		return false
 	}
-	recordEviction(evicted.ID)
+	recordEviction(evicted.ID, prevNode)
 	return true
 }
 
 // pickPreemptVictim scans specs for the best victim for arrival: the
 // lowest class whose freed request covers the deficit, skipping
-// cooldown victims and epoch-capped victims (remembering the first
-// capped candidate for the terminal log). It reports the victim index
-// (-1 when none) and the capped candidate, if any.
+// cooldown victims, victims on a node inside its pacing window, and
+// epoch-capped victims (remembering the first capped candidate for the
+// terminal log). The capped check runs before the pacing skip so a
+// capped candidate on a paced node still reaches the terminal log when
+// no victim is picked. It reports the victim index (-1 when none) and
+// the capped candidate, if any.
 func pickPreemptVictim(members []peerdiscovery.Node, specs []workload.Spec, reserved map[uuid.UUID]uint64, arrival *workload.Spec) (int, *workload.Spec) {
 	victim := -1
 	var victimSpec *workload.Spec
 	var cappedVictim *workload.Spec
 	for j := range specs {
-		if onEvictCooldown(specs[j].ID) {
+		candidate := &specs[j]
+		if onEvictCooldown(candidate.ID) {
 			continue
 		}
-		if epochAtCap(specs[j].AssignmentEpoch) && victimCovers(members, &specs[j], arrival, reserved) {
+		if !victimCovers(members, candidate, arrival, reserved) {
+			continue
+		}
+		if epochAtCap(candidate.AssignmentEpoch) {
 			if cappedVictim == nil {
-				cappedVictim = &specs[j]
+				cappedVictim = candidate
 			}
 			continue
 		}
-		if !victimCovers(members, &specs[j], arrival, reserved) {
+		if evictionPaced(candidate.AssignedNodeID) {
 			continue
 		}
-		if victim < 0 || isBetterVictim(&specs[j], victimSpec) {
+		if victim < 0 || isBetterVictim(candidate, victimSpec) {
 			victim = j
-			victimSpec = &specs[j]
+			victimSpec = candidate
 		}
 	}
 	return victim, cappedVictim
