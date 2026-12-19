@@ -165,6 +165,29 @@ func TestPlanBoundsPidsRequiresCgroup(t *testing.T) {
 	}
 }
 
+// TestMountinfoHasCgroup covers the cgroup visibility probe used
+// before attempting an ensure-mount.
+func TestMountinfoHasCgroup(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{name: "cgroup2 mount", text: "30 22 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw,seclabel\n", want: true},
+		{name: "cgroup v1 mount", text: "31 22 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n", want: true},
+		{name: "no cgroup", text: "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n24 22 0:23 / /proc rw - proc proc rw\n", want: false},
+		{name: "empty", text: "", want: false},
+		{name: "separator field in path", text: "25 22 0:24 / /sys/fs/-weird rw - tmpfs tmpfs rw\n", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mountinfoHasCgroup(tc.text); got != tc.want {
+				t.Errorf("mountinfoHasCgroup = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDenySyscallsSortedOrUnique is a cheap guard against duplicate
 // table entries growing the filter with dead jumps.
 func TestDenySyscallsSortedOrUnique(t *testing.T) {

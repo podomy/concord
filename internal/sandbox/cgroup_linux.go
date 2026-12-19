@@ -21,6 +21,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // accountingMode selects how a memory bound is enforced.
@@ -104,6 +106,9 @@ func planBoundsMode(ctx context.Context, memBytes uint64, pidsMax int) (*cgroupL
 		return nil, accountingRlimits
 	}
 	mnt, ok := findCgroup2Mount()
+	if !ok {
+		mnt, ok = ensureCgroup2Mount()
+	}
 	if !ok {
 		return nil, accountingRlimits
 	}
@@ -327,6 +332,50 @@ func findCgroup2Mount() (string, bool) {
 		return unescapeMountPath(fields[1]), true
 	}
 	return "", false
+}
+
+// ensureCgroup2Mount makes the cgroup2 hierarchy visible in this
+// process's mount namespace when it is not already, by mounting
+// cgroup2 at the conventional path. A daemon launched under
+// `ip netns exec` runs in a private mount namespace with a fresh
+// sysfs over /sys, which hides the host cgroup2 mount underneath;
+// without this, bounds planning can only fall back to rlimits. The
+// mount is best-effort: any failure (no privilege, a v1 hierarchy
+// already visible, a concurrent mount) leaves the caller to its
+// existing fallback, and a hierarchy that is already mounted
+// anywhere is never masked by a second mount.
+func ensureCgroup2Mount() (string, bool) {
+	text, err := readTextFile("/proc/self/mountinfo")
+	if err == nil && mountinfoHasCgroup(text) {
+		return "", false
+	}
+	mnt := "/sys/fs/cgroup"
+	info, err := os.Stat(mnt)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	err = unix.Mount("cgroup2", mnt, "cgroup2", 0, "")
+	if err != nil {
+		return findCgroup2Mount()
+	}
+	return findCgroup2Mount()
+}
+
+// mountinfoHasCgroup reports whether mountinfo lists a cgroup or
+// cgroup2 filesystem mount. The filesystem type is the field after
+// the "-" separator in each mountinfo line.
+func mountinfoHasCgroup(mountinfo string) bool {
+	for line := range strings.SplitSeq(mountinfo, "\n") {
+		fields := strings.Fields(line)
+		for i, field := range fields {
+			if field == "-" && i+1 < len(fields) {
+				if fields[i+1] == "cgroup" || fields[i+1] == "cgroup2" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // unescapeMountPath decodes the octal escapes used in /proc/mounts paths.
