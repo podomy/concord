@@ -153,9 +153,11 @@ func hasServiceMarker(p QoSProfile) bool {
 	return p.Reliability == ReliabilityBestAvailable ||
 		p.Durability == DurabilityBestAvailable ||
 		p.Liveliness == LivelinessBestAvailable ||
+		p.Ownershipqos4 == Ownershipqos4BestAvailable ||
 		IsBestAvailableDuration(p.Deadline) ||
 		IsBestAvailableDuration(p.Lifespan) ||
-		IsBestAvailableDuration(p.LeaseDuration)
+		IsBestAvailableDuration(p.LeaseDuration) ||
+		IsBestAvailableDuration(p.LatencyBudget.Duration)
 }
 
 // resolveServiceProfile merges per field: every best available marker field
@@ -306,6 +308,20 @@ func normalizeServiceNow(now func() int64) func() int64 {
 	return now
 }
 
+// maxServicePendingCalls bounds outbound client calls awaiting a reply.
+//
+// A client that begins calls forever without completing them must
+// not grow the pending map without bound. BeginCall purges expired
+// calls first, then rejects loudly past the bound.
+const maxServicePendingCalls = 1024
+
+// maxServiceQueuedRequests bounds queued plus active server requests.
+//
+// EnqueueRequest purges expired requests first, then evicts the
+// oldest queued request (counted in DroppedCount) to admit the new
+// one. When every slot is active dispatch state, enqueue fails loudly.
+const maxServiceQueuedRequests = 1024
+
 // servicePendingCall is one outbound client call awaiting a reply.
 type servicePendingCall struct {
 	deadlineNanos int64
@@ -386,7 +402,8 @@ func (c *ServiceClient) BeginCall(ctx context.Context, service string, client [8
 	nowFn := c.now
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
 	c.mu.Lock()
-	if _, dup := c.pending[key]; dup {
+	_, dup := c.pending[key]
+	if dup {
 		c.mu.Unlock()
 		return fmt.Errorf("core: begin service call on %q seq %d: %w", service, seq, ErrServiceDuplicate)
 	}
@@ -394,10 +411,20 @@ func (c *ServiceClient) BeginCall(ctx context.Context, service string, client [8
 	start := nowFn()
 	deadline := computeServiceDeadline(start, timeout)
 	c.mu.Lock()
-	if _, dup := c.pending[key]; dup {
+	c.purgeExpiredPendingLocked(start)
+
+	_, dup = c.pending[key]
+	if dup {
 		c.mu.Unlock()
 		return fmt.Errorf("core: begin service call on %q seq %d: %w", service, seq, ErrServiceDuplicate)
 	}
+
+	if len(c.pending) >= maxServicePendingCalls {
+		c.mu.Unlock()
+
+		return fmt.Errorf("core: begin service call on %q seq %d: too many pending calls (%d)", service, seq, maxServicePendingCalls)
+	}
+
 	c.pending[key] = servicePendingCall{deadlineNanos: deadline, done: ctx.Done()}
 	enabled := c.traceEnabled
 	hook := c.traceHook
@@ -406,40 +433,34 @@ func (c *ServiceClient) BeginCall(ctx context.Context, service string, client [8
 	return nil
 }
 
-// takeServiceEntry removes key from m under mu when present, capturing the
-// trace gate for an outside lock emit. It reports presence with the gate.
-func takeServiceEntry[V any](mu *sync.Mutex, m map[ServiceCallKey]V, key ServiceCallKey, gate func() (bool, ServiceTraceHook)) (bool, bool, ServiceTraceHook) {
-	mu.Lock()
-	if _, ok := m[key]; !ok {
-		mu.Unlock()
-		return false, false, nil
-	}
-	delete(m, key)
-	enabled, hook := gate()
-	mu.Unlock()
-	return true, enabled, hook
-}
+// purgeExpiredPendingLocked removes every pending call past its
+// deadline at nowNanos and counts them as timeouts. The caller
+// holds mu. It returns the expired keys.
+func (c *ServiceClient) purgeExpiredPendingLocked(nowNanos int64) []ServiceCallKey {
+	var out []ServiceCallKey
 
-// finishServiceEntry builds the routing key, takes the entry under mu,
-// maps absence with missing, and emits trace outside the lock for the
-// removed entry. Callers check receiver and service name first because
-// those errors differ per side.
-func finishServiceEntry[V any](mu *sync.Mutex, m map[ServiceCallKey]V, service string, client [8]byte, seq uint64, gate func() (bool, ServiceTraceHook), missing func(ServiceCallKey) error, emit func(trace ServiceTrace, enabled bool, hook ServiceTraceHook), kind ServiceTraceKind) error {
-	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
-	present, enabled, hook := takeServiceEntry(mu, m, key, gate)
-	if !present {
-		return missing(key)
+	for key, call := range c.pending {
+		if !isServiceExpired(nowNanos, call.deadlineNanos) {
+			continue
+		}
+
+		delete(c.pending, key)
+		out = append(out, key)
 	}
-	emit(ServiceTrace{Service: service, Client: client, Sequence: seq, Kind: kind}, enabled, hook)
-	return nil
+
+	c.timeouts += uint64(len(out))
+
+	return out
 }
 
 // CompleteCall routes one reply by GUID plus sequence to its pending call.
 //
 // The key must match service plus client GUID plus sequence exactly; any
-// mismatch returns a no pending error and leaves state unchanged. On success
-// the entry is removed and response received emits with sequence and client
-// GUID when introspection is enabled.
+// mismatch returns a no pending error and leaves state unchanged. Expired
+// pending calls are purged first using the stored clock, so a reply that
+// arrives after its deadline gets the no pending error instead of
+// completing a dead call. On success the entry is removed and response
+// received emits with sequence and client GUID when introspection is enabled.
 func (c *ServiceClient) CompleteCall(service string, client [8]byte, seq uint64) error {
 	if c == nil {
 		return errors.New("core: complete service call: nil client") //nolint:wrapcheck // new error, nothing to wrap
@@ -447,11 +468,29 @@ func (c *ServiceClient) CompleteCall(service string, client [8]byte, seq uint64)
 	if service == "" {
 		return errors.New("core: complete service call: service name is empty") //nolint:wrapcheck // new error, nothing to wrap
 	}
-	return finishServiceEntry(&c.mu, c.pending, service, client, seq, func() (bool, ServiceTraceHook) {
-		return c.traceEnabled, c.traceHook
-	}, func(ServiceCallKey) error {
+
+	nowFn := c.now
+	now := nowFn()
+	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
+
+	c.mu.Lock()
+	c.purgeExpiredPendingLocked(now)
+
+	_, ok := c.pending[key]
+	if !ok {
+		c.mu.Unlock()
+
 		return fmt.Errorf("core: complete service call on %q seq %d: %w", service, seq, ErrServiceNoPending)
-	}, c.emitClientTrace, ServiceTraceResponseReceived)
+	}
+
+	delete(c.pending, key)
+	enabled := c.traceEnabled
+	hook := c.traceHook
+	c.mu.Unlock()
+
+	c.emitClientTrace(ServiceTrace{Service: service, Client: client, Sequence: seq, Kind: ServiceTraceResponseReceived}, enabled, hook)
+
+	return nil
 }
 
 // FailServerGone errors exactly one pending call for a gone server.
@@ -467,7 +506,8 @@ func (c *ServiceClient) FailServerGone(service string, client [8]byte, seq uint6
 	}
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
 	c.mu.Lock()
-	if _, ok := c.pending[key]; !ok {
+	_, ok := c.pending[key]
+	if !ok {
 		c.mu.Unlock()
 		return fmt.Errorf("core: fail service call on %q seq %d: %w", service, seq, ErrServiceNoPending)
 	}
@@ -510,16 +550,8 @@ func (c *ServiceClient) ExpireCalls(nowNanos int64) []ServiceCallKey {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []ServiceCallKey
-	for key, call := range c.pending {
-		if !isServiceExpired(nowNanos, call.deadlineNanos) {
-			continue
-		}
-		delete(c.pending, key)
-		out = append(out, key)
-	}
-	c.timeouts += uint64(len(out))
-	return out
+
+	return c.purgeExpiredPendingLocked(nowNanos)
 }
 
 // CollectCancelled removes calls whose context already closed.
@@ -557,12 +589,19 @@ func (c *ServiceClient) PendingCount() int {
 }
 
 // HasPending reports whether the exact key is awaiting a reply.
+//
+// Expired pending calls purge first using the stored clock, so an
+// expired call reports false (and counts as a timeout) instead of
+// lingering until the next BeginCall or ExpireCalls sweep.
 func (c *ServiceClient) HasPending(service string, client [8]byte, seq uint64) bool {
 	if c == nil {
 		return false
 	}
+	nowFn := normalizeServiceNow(c.now)
+	now := nowFn()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.purgeExpiredPendingLocked(now)
 	_, ok := c.pending[ServiceCallKey{Service: service, Client: client, Sequence: seq}]
 	return ok
 }
@@ -640,6 +679,9 @@ type ServiceServer struct {
 	timeouts     uint64
 	gone         uint64
 	cancelled    uint64
+	// dropped counts oldest-queued evictions (and rejected
+	// enqueues at the active bound) from queue bounding.
+	dropped uint64
 }
 
 // NewServiceServer returns an empty server tracker.
@@ -665,6 +707,30 @@ func (s *ServiceServer) emitServerTrace(trace ServiceTrace, enabled bool, hook S
 		return
 	}
 	hook(trace)
+}
+
+// makeRoomForQueuedLocked bounds queued plus active requests. Past
+// the bound it evicts the oldest queued request (counted), or fails
+// loudly when every slot is active dispatch state. The caller holds mu.
+func (s *ServiceServer) makeRoomForQueuedLocked(service string, seq uint64) error {
+	if len(s.queued)+len(s.active) < maxServiceQueuedRequests {
+		return nil
+	}
+
+	if len(s.queued) == 0 {
+		s.dropped++
+
+		return fmt.Errorf("core: enqueue service request on %q seq %d: too many queued requests (%d)", service, seq, maxServiceQueuedRequests)
+	}
+
+	evicted := s.queued[0]
+	var zero serviceQueuedRequest
+	s.queued[0] = zero
+	s.queued = s.queued[1:]
+	delete(s.queuedIndex, evicted.req.Key())
+	s.dropped++
+
+	return nil
 }
 
 // EnqueueRequest records one inbound request and captures its timeout at start.
@@ -697,11 +763,13 @@ func (s *ServiceServer) EnqueueRequest(ctx context.Context, service string, clie
 	nowFn := s.now
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
 	s.mu.Lock()
-	if _, dup := s.queuedIndex[key]; dup {
+	_, dup := s.queuedIndex[key]
+	if dup {
 		s.mu.Unlock()
 		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
 	}
-	if _, dup := s.active[key]; dup {
+	_, dup = s.active[key]
+	if dup {
 		s.mu.Unlock()
 		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
 	}
@@ -709,14 +777,26 @@ func (s *ServiceServer) EnqueueRequest(ctx context.Context, service string, clie
 	start := nowFn()
 	deadline := computeServiceDeadline(start, timeout)
 	s.mu.Lock()
-	if _, dup := s.queuedIndex[key]; dup {
+	s.purgeExpiredLocked(start)
+
+	_, dup = s.queuedIndex[key]
+	if dup {
 		s.mu.Unlock()
 		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
 	}
-	if _, dup := s.active[key]; dup {
+	_, dup = s.active[key]
+	if dup {
 		s.mu.Unlock()
 		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
 	}
+
+	err = s.makeRoomForQueuedLocked(service, seq)
+	if err != nil {
+		s.mu.Unlock()
+
+		return err
+	}
+
 	s.queued = append(s.queued, serviceQueuedRequest{
 		req:  ServiceRequest{Service: service, Client: client, Sequence: seq, DeadlineNanos: deadline},
 		done: ctx.Done(),
@@ -732,16 +812,63 @@ func (s *ServiceServer) EnqueueRequest(ctx context.Context, service string, clie
 	return nil
 }
 
+// purgeExpiredLocked removes queued and active requests past their
+// deadline at nowNanos and counts them as timeouts. The caller
+// holds mu. It returns expired keys in queued then active order.
+func (s *ServiceServer) purgeExpiredLocked(nowNanos int64) []ServiceCallKey {
+	var out []ServiceCallKey
+
+	kept := s.queued[:0]
+
+	for _, item := range s.queued {
+		if !isServiceExpired(nowNanos, item.req.DeadlineNanos) {
+			kept = append(kept, item)
+
+			continue
+		}
+
+		delete(s.queuedIndex, item.req.Key())
+		out = append(out, item.req.Key())
+	}
+
+	for i := len(kept); i < len(s.queued); i++ {
+		s.queued[i] = serviceQueuedRequest{}
+	}
+
+	s.queued = kept
+
+	for key, item := range s.active {
+		if !isServiceExpired(nowNanos, item.req.DeadlineNanos) {
+			continue
+		}
+
+		delete(s.active, key)
+		out = append(out, key)
+	}
+
+	s.timeouts += uint64(len(out))
+
+	return out
+}
+
 // TakeRequest atomically takes plus dispatches the oldest queued request.
 //
 // Take and dispatch are one step under the lock: the head moves from queued
-// to active before return. With nothing ready it returns false and counts
-// one empty signal; the counter is introspection for tests and metrics.
+// to active before return. Expired queued and active requests are purged
+// first using the stored clock, so a dead head never dispatches. With
+// nothing ready it returns false and counts one empty signal; the counter
+// is introspection for tests and metrics.
 func (s *ServiceServer) TakeRequest() (ServiceRequest, bool) {
 	if s == nil {
 		return ServiceRequest{}, false
 	}
+
+	nowFn := s.now
+	now := nowFn()
+
 	s.mu.Lock()
+	s.purgeExpiredLocked(now)
+
 	if len(s.queued) == 0 {
 		s.emptyTakes++
 		s.mu.Unlock()
@@ -763,6 +890,9 @@ func (s *ServiceServer) TakeRequest() (ServiceRequest, bool) {
 
 // Reply sends one response for an active request.
 //
+// Expired queued and active requests purge first using the stored
+// clock, so a reply arriving after its deadline treats the request
+// as expired (timeout error) instead of completing a dead call.
 // The key must match a taken request exactly. A reply for a queued but not
 // yet taken request returns ErrServiceNoRequest so callers can switch on it.
 // On success the entry leaves active and response sent emits with sequence
@@ -776,9 +906,13 @@ func (s *ServiceServer) Reply(service string, client [8]byte, seq uint64) error 
 	if service == "" {
 		return errors.New("core: reply service request: service name is empty") //nolint:wrapcheck // new error, nothing to wrap
 	}
+	nowFn := normalizeServiceNow(s.now)
+	now := nowFn()
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
 	s.mu.Lock()
-	if _, ok := s.active[key]; ok {
+	s.purgeExpiredLocked(now)
+	_, ok := s.active[key]
+	if ok {
 		delete(s.active, key)
 		enabled := s.traceEnabled
 		hook := s.traceHook
@@ -808,13 +942,15 @@ func (s *ServiceServer) FailClientGone(service string, client [8]byte, seq uint6
 	}
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
 	s.mu.Lock()
-	if _, ok := s.active[key]; ok {
+	_, ok := s.active[key]
+	if ok {
 		delete(s.active, key)
 		s.gone++
 		s.mu.Unlock()
 		return fmt.Errorf("core: service request on %q seq %d: %w", service, seq, ErrServiceClientGone)
 	}
-	if _, ok := s.queuedIndex[key]; !ok {
+	_, ok = s.queuedIndex[key]
+	if !ok {
 		s.mu.Unlock()
 		return fmt.Errorf("core: fail service request on %q seq %d: %w", service, seq, ErrServiceNoRequest)
 	}
@@ -846,29 +982,21 @@ func (s *ServiceServer) ExpireRequests(nowNanos int64) []ServiceCallKey {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []ServiceCallKey
-	kept := s.queued[:0]
-	for _, item := range s.queued {
-		if !isServiceExpired(nowNanos, item.req.DeadlineNanos) {
-			kept = append(kept, item)
-			continue
-		}
-		delete(s.queuedIndex, item.req.Key())
-		out = append(out, item.req.Key())
+
+	return s.purgeExpiredLocked(nowNanos)
+}
+
+// DroppedCount returns the monotonic count of oldest-queued evictions
+// plus rejected enqueues from queue bounding.
+func (s *ServiceServer) DroppedCount() uint64 {
+	if s == nil {
+		return 0
 	}
-	for i := len(kept); i < len(s.queued); i++ {
-		s.queued[i] = serviceQueuedRequest{}
-	}
-	s.queued = kept
-	for key, item := range s.active {
-		if !isServiceExpired(nowNanos, item.req.DeadlineNanos) {
-			continue
-		}
-		delete(s.active, key)
-		out = append(out, key)
-	}
-	s.timeouts += uint64(len(out))
-	return out
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.dropped
 }
 
 // CollectCancelled removes queued and active requests whose context closed.

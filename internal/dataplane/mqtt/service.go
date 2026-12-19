@@ -142,8 +142,12 @@ func (b *Backend) TakeService(ctx context.Context, role ServiceRole) (ServiceMes
 		return empty, fmt.Errorf("mqtt: take service context: %w", err)
 	}
 
-	b.takeMu.Lock()
-	defer b.takeMu.Unlock()
+	releaseTake, err := b.acquireTake(ctx, "take service")
+	if err != nil {
+		return empty, err
+	}
+
+	defer releaseTake()
 
 	prefix, domain, err := b.takeSnapshot(ctx, "take service")
 	if err != nil {
@@ -155,7 +159,8 @@ func (b *Backend) TakeService(ctx context.Context, role ServiceRole) (ServiceMes
 		return empty, err
 	}
 
-	if msg, ok := popServiceSample(b.svcPending, want); ok {
+	msg, ok := popServiceSample(b.svcPending, want)
+	if ok {
 		b.svcPending = removeServiceSample(b.svcPending, want)
 		b.svcPendingBytes -= uint64(len(msg.Service) + len(msg.TypeName) + len(msg.Payload) + 256)
 
@@ -209,25 +214,22 @@ func (b *Backend) TakeService(ctx context.Context, role ServiceRole) (ServiceMes
 // buffered sample and counting one drop when a bound is reached. Both
 // the count cap and the byte cap evict oldest-first so a one-legged
 // consumer cannot grow memory without bound.
-// The caller holds takeMu; the drop counter takes mu, matching the
-// takeMu-then-mu order used everywhere takes touch shared state.
+// The caller holds the take semaphore; the drop counter takes mu,
+// matching the take-semaphore-then-mu order used everywhere takes
+// touch shared state.
 //
 //nolint:dupl // stageSvcSample mirrors this for serviceSample; unifying needs generics
 func (b *Backend) stageLegSample(sample dataplane.IncomingMessage) {
 	size := uint64(len(sample.TopicName) + len(sample.TypeName) + len(sample.Payload) + 256)
-	if len(b.dataPending) >= maxLegPending {
-		evicted := b.dataPending[0]
-		b.dataPendingBytes -= uint64(len(evicted.TopicName) + len(evicted.TypeName) + len(evicted.Payload) + 256)
-		copy(b.dataPending, b.dataPending[1:])
-		b.dataPending[len(b.dataPending)-1] = sample
-		b.dataPendingBytes += size
+	if size > maxQueuedBytes {
 		b.mu.Lock()
 		b.dropped++
 		b.mu.Unlock()
 
 		return
 	}
-	for len(b.dataPending) > 0 && b.dataPendingBytes+size > maxQueuedBytes {
+
+	for len(b.dataPending) > 0 && (len(b.dataPending) >= maxLegPending || b.dataPendingBytes+size > maxQueuedBytes) {
 		evicted := b.dataPending[0]
 		b.dataPendingBytes -= uint64(len(evicted.TopicName) + len(evicted.TypeName) + len(evicted.Payload) + 256)
 		copy(b.dataPending, b.dataPending[1:])
@@ -236,7 +238,7 @@ func (b *Backend) stageLegSample(sample dataplane.IncomingMessage) {
 		b.dropped++
 		b.mu.Unlock()
 	}
-	if b.dataPendingBytes+size > maxQueuedBytes {
+	if len(b.dataPending) >= maxLegPending || b.dataPendingBytes+size > maxQueuedBytes {
 		b.mu.Lock()
 		b.dropped++
 		b.mu.Unlock()
@@ -254,19 +256,15 @@ func (b *Backend) stageLegSample(sample dataplane.IncomingMessage) {
 //nolint:dupl // mirrors stageLegSample for a different element type; see above
 func (b *Backend) stageSvcSample(sample serviceSample) {
 	size := uint64(len(sample.rosTopic) + len(sample.typeName) + len(sample.payload) + 256)
-	if len(b.svcPending) >= maxLegPending {
-		evicted := b.svcPending[0]
-		b.svcPendingBytes -= uint64(len(evicted.rosTopic) + len(evicted.typeName) + len(evicted.payload) + 256)
-		copy(b.svcPending, b.svcPending[1:])
-		b.svcPending[len(b.svcPending)-1] = sample
-		b.svcPendingBytes += size
+	if size > maxQueuedBytes {
 		b.mu.Lock()
 		b.dropped++
 		b.mu.Unlock()
 
 		return
 	}
-	for len(b.svcPending) > 0 && b.svcPendingBytes+size > maxQueuedBytes {
+
+	for len(b.svcPending) > 0 && (len(b.svcPending) >= maxLegPending || b.svcPendingBytes+size > maxQueuedBytes) {
 		evicted := b.svcPending[0]
 		b.svcPendingBytes -= uint64(len(evicted.rosTopic) + len(evicted.typeName) + len(evicted.payload) + 256)
 		copy(b.svcPending, b.svcPending[1:])
@@ -275,7 +273,7 @@ func (b *Backend) stageSvcSample(sample serviceSample) {
 		b.dropped++
 		b.mu.Unlock()
 	}
-	if b.svcPendingBytes+size > maxQueuedBytes {
+	if len(b.svcPending) >= maxLegPending || b.svcPendingBytes+size > maxQueuedBytes {
 		b.mu.Lock()
 		b.dropped++
 		b.mu.Unlock()

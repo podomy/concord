@@ -46,6 +46,14 @@ const reconnectInitialDelay = 100 * time.Millisecond
 // reconnectMaxDelay caps the redial backoff.
 const reconnectMaxDelay = 5 * time.Second
 
+// errResumeInProgress reports a registration attempted while a
+// reconnect resume gates writers. Registration checks run under the
+// same mu as the resume snapshots and the resuming flag flip, so a
+// registration either lands before the final snapshot (and replays)
+// or observes this error and waits for the resume to end instead of
+// stranding state the finished resume will never replay.
+var errResumeInProgress = errors.New("mqtt: reconnect resume in progress")
+
 // brokerEndpoint splits one broker URL into address plus TLS selection.
 type brokerEndpoint struct {
 	// addr is the host plus port dial target.
@@ -130,6 +138,16 @@ type netConn struct {
 	nextID atomic.Uint32
 	// closed marks teardown.
 	closed bool
+	// resuming marks a reconnect resume in progress on a fresh
+	// socket. Writers gate on it so publishes and subscribes never
+	// register inflight state or write to the stale socket while
+	// resubscribe plus replay run against the new socket.
+	resuming bool
+	// resumeChanged broadcasts resuming flips: it is closed and
+	// replaced on every flip, and gated writers select on the
+	// snapshot they grabbed under mu. Lazily created for hand-built
+	// connections.
+	resumeChanged chan struct{}
 	// readErr records the latest read loop failure for receivers.
 	readErr error
 	// reconnects counts successful redials after drops.
@@ -206,13 +224,15 @@ func parseBrokerAddr(raw string) (brokerEndpoint, error) {
 		return out, fmt.Errorf("mqtt: broker url %q misses host", raw)
 	}
 
-	if _, _, err := net.SplitHostPort(host); err != nil {
+	_, _, err = net.SplitHostPort(host)
+	if err != nil {
 		host = net.JoinHostPort(host, port)
 	}
 
 	out.addr = host
 
-	if hostname, _, err := net.SplitHostPort(host); err == nil {
+	hostname, _, err := net.SplitHostPort(host)
+	if err == nil {
 		out.serverName = hostname
 	} else {
 		out.serverName = host
@@ -282,7 +302,8 @@ func tlsConfigOf(endpoint brokerEndpoint, cfg MqttTLS) (*tls.Config, error) {
 // Receive, and Close for live sessions; most callers should prefer
 // Backend New or NewWithConn over driving Dial directly.
 func Dial(ctx context.Context, cfg MqttConfig) (*netConn, error) {
-	if _, ok := ctx.Deadline(); !ok {
+	_, ok := ctx.Deadline()
+	if !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -311,15 +332,16 @@ func Dial(ctx context.Context, cfg MqttConfig) (*netConn, error) {
 	keepAlive := keepAliveOf(cfg)
 
 	conn := &netConn{
-		waiters:   make(map[uint16]chan error),
-		inflight:  make(map[uint16]pendingPublish),
-		qos2recv:  make(map[uint16]struct{}),
-		filters:   make(map[string]byte),
-		pingStop:  make(chan struct{}),
-		endpoint:  endpoint,
-		tlsConfig: tlsConfig,
-		keepAlive: keepAlive,
-		version:   cfg.Version,
+		waiters:       make(map[uint16]chan error),
+		inflight:      make(map[uint16]pendingPublish),
+		qos2recv:      make(map[uint16]struct{}),
+		filters:       make(map[string]byte),
+		resumeChanged: make(chan struct{}),
+		pingStop:      make(chan struct{}),
+		endpoint:      endpoint,
+		tlsConfig:     tlsConfig,
+		keepAlive:     keepAlive,
+		version:       cfg.Version,
 		connect: ConnectOptions{
 			Version:      cfg.Version,
 			ClientID:     cfg.ClientID,
@@ -353,7 +375,8 @@ func Dial(ctx context.Context, cfg MqttConfig) (*netConn, error) {
 	if err != nil {
 		stop()
 
-		if cerr := raw.Close(); cerr != nil {
+		cerr := raw.Close()
+		if cerr != nil {
 			return nil, fmt.Errorf("mqtt: handshake: %w", errors.Join(err, cerr))
 		}
 
@@ -376,7 +399,8 @@ const dialTimeout = 10 * time.Second
 
 // dialOnce opens one TCP or TLS socket bounded by ctx.
 func (c *netConn) dialOnce(ctx context.Context) (net.Conn, error) {
-	if _, ok := ctx.Deadline(); !ok {
+	_, ok := ctx.Deadline()
+	if !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
@@ -417,12 +441,14 @@ func (c *netConn) handshake(ctx context.Context, raw net.Conn) error {
 		deadline = time.Now().Add(dialTimeout)
 	}
 
-	if err := raw.SetDeadline(deadline); err != nil {
+	err := raw.SetDeadline(deadline)
+	if err != nil {
 		return fmt.Errorf("mqtt: handshake deadline: %w", err)
 	}
 
 	defer func() {
-		if err := raw.SetDeadline(time.Time{}); err != nil {
+		err := raw.SetDeadline(time.Time{})
+		if err != nil {
 			log.Printf("mqtt: reset handshake deadline: %v", err)
 		}
 	}()
@@ -468,11 +494,13 @@ func (c *netConn) nextPacketID() (uint16, error) {
 			continue
 		}
 
-		if _, ok := c.waiters[id]; ok {
+		_, ok := c.waiters[id]
+		if ok {
 			continue
 		}
 
-		if _, ok := c.inflight[id]; ok {
+		_, ok = c.inflight[id]
+		if ok {
 			continue
 		}
 
@@ -503,6 +531,76 @@ func (c *netConn) snapshotClosed() bool {
 	defer c.mu.Unlock()
 
 	return c.closed
+}
+
+// setResuming flips the resume gate and wakes every gated writer.
+// It always broadcasts, even on a same-value flip, so a waiter that
+// grabbed the channel an instant before a Close-side wake still
+// rechecks state instead of sleeping through it.
+func (c *netConn) setResuming(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.resuming = on
+
+	if c.resumeChanged == nil {
+		c.resumeChanged = make(chan struct{})
+	}
+
+	close(c.resumeChanged)
+	c.resumeChanged = make(chan struct{})
+}
+
+// isResuming reports whether a reconnect resume is in progress.
+func (c *netConn) isResuming() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.resuming
+}
+
+// waitResume blocks while a reconnect resume is in progress.
+//
+// Writers call it before registering inflight state or writing, so
+// nothing lands on the stale socket mid-resubscribe. Cancellation
+// fails fast before any registration, and a closed connection
+// reports ErrBackendClosed instead of waiting for a resume that
+// will never swap.
+func (c *netConn) waitResume(ctx context.Context, op string) error {
+	for {
+		err := ctx.Err()
+		if err != nil {
+			return fmt.Errorf("mqtt: %s context: %w", op, err)
+		}
+
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+
+			return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
+		}
+
+		if !c.resuming {
+			c.mu.Unlock()
+
+			return nil
+		}
+
+		if c.resumeChanged == nil {
+			c.resumeChanged = make(chan struct{})
+		}
+
+		changed := c.resumeChanged
+		c.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			err := ctx.Err()
+
+			return fmt.Errorf("mqtt: %s context: %w", op, err)
+		case <-changed:
+		}
+	}
 }
 
 // broadcast wakes blocked receivers while holding the cond mutex so a
@@ -550,13 +648,13 @@ func (c *netConn) Publish(ctx context.Context, topic string, qos byte, retained 
 		return fmt.Errorf("mqtt: publish qos %d above supported %d", qos, maxQoS)
 	}
 
-	if qos == 0 {
-		packet, err := EncodePublish(c.version, topic, 0, qos, retained, props, payload)
-		if err != nil {
-			return err
-		}
+	err = c.waitResume(ctx, "publish")
+	if err != nil {
+		return err
+	}
 
-		return c.writePacketLocked(packet, "publish")
+	if qos == 0 {
+		return c.publishQoS0(ctx, topic, retained, payload, props)
 	}
 
 	if qos == 2 {
@@ -574,10 +672,36 @@ const ackWaitTimeout = 30 * time.Second
 // ackWaitCtx returns ctx unchanged when it already carries a deadline,
 // else a derived context that times out after ackWaitTimeout.
 func ackWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok {
+	_, ok := ctx.Deadline()
+	if ok {
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, ackWaitTimeout)
+}
+
+// publishQoS0 sends one fire-and-forget sample, waiting out a
+// resume that starts between the caller's check and the write.
+func (c *netConn) publishQoS0(ctx context.Context, topic string, retained bool, payload []byte, props Properties) error {
+	packet, err := EncodePublish(c.version, topic, 0, 0, retained, props, payload)
+	if err != nil {
+		return err
+	}
+
+	for {
+		err = c.writePacketLocked(packet, "publish")
+		if err == nil {
+			return nil
+		}
+
+		if !errors.Is(err, errResumeInProgress) {
+			return err
+		}
+
+		err = c.waitResume(ctx, "publish")
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // publishQoS2 sends one sample through the exactly-once handshake and
@@ -593,6 +717,11 @@ func ackWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 // caller owns the retry. The deferred registerInflight cleanup removes
 // the waiter identity checked.
 func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retained bool, payload []byte, props Properties) error {
+	err := c.waitResume(ctx, "publish")
+	if err != nil {
+		return err
+	}
+
 	packetID, err := c.nextPacketID()
 	if err != nil {
 		return err
@@ -603,7 +732,7 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
-	ack, cleanup, err := c.registerInflight(packetID, topic, qos, retained, payload, props)
+	ack, cleanup, err := c.registerInflightWithResumeWait(ctx, packetID, topic, qos, retained, payload, props)
 	if err != nil {
 		return err
 	}
@@ -614,7 +743,8 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 	// (see above). The waiter is already removed by the deferred
 	// cleanup; the phase stays phasePublishSent so the next resume
 	// replays PUBLISH with DUP set.
-	if err := c.writePacketLocked(packet, "publish"); err != nil {
+	err = c.writePacketLocked(packet, "publish")
+	if err != nil {
 		return err
 	}
 
@@ -636,6 +766,11 @@ func (c *netConn) publishQoS2(ctx context.Context, topic string, qos byte, retai
 
 // publishQoS1 sends one sample and waits for its PUBACK.
 func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retained bool, payload []byte, props Properties) error {
+	err := c.waitResume(ctx, "publish")
+	if err != nil {
+		return err
+	}
+
 	packetID, err := c.nextPacketID()
 	if err != nil {
 		return err
@@ -646,14 +781,15 @@ func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retai
 		return err
 	}
 
-	ack, cleanup, err := c.registerInflight(packetID, topic, qos, retained, payload, props)
+	ack, cleanup, err := c.registerInflightWithResumeWait(ctx, packetID, topic, qos, retained, payload, props)
 	if err != nil {
 		return err
 	}
 
 	defer cleanup()
 
-	if err := c.writePacketLocked(packet, "publish"); err != nil {
+	err = c.writePacketLocked(packet, "publish")
+	if err != nil {
 		c.abandonInflight(packetID, ack)
 
 		return err
@@ -684,6 +820,13 @@ func (c *netConn) publishQoS1(ctx context.Context, topic string, qos byte, retai
 const maxInflight = 1024
 
 // registerInflight tracks one unacked QoS 1 or QoS 2 sample and its waiter.
+//
+// The resuming check runs under mu, the same lock as the resume
+// snapshots (snapshotLateRegistrations) and the resuming flag flip
+// (setResuming): a registration either lands before the final
+// snapshot and replays on the fresh socket, or sees errResumeInProgress
+// and registers nothing, so no inflight entry strands behind a
+// finished resume.
 func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained bool, payload []byte, props Properties) (chan error, func(), error) {
 	ack := make(chan error, 1)
 
@@ -694,15 +837,21 @@ func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained b
 		return nil, nil, fmt.Errorf("mqtt: publish after close: %w", dataplane.ErrBackendClosed)
 	}
 
+	if c.resuming {
+		return nil, nil, fmt.Errorf("mqtt: publish while reconnect resume in progress: %w", errResumeInProgress)
+	}
+
 	if len(c.inflight) >= maxInflight {
 		return nil, nil, errors.New("mqtt: too many unacked publishes") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
-	if _, ok := c.waiters[id]; ok {
+	_, ok := c.waiters[id]
+	if ok {
 		return nil, nil, fmt.Errorf("mqtt: packet id %d already in use", id)
 	}
 
-	if _, ok := c.inflight[id]; ok {
+	_, ok = c.inflight[id]
+	if ok {
 		return nil, nil, fmt.Errorf("mqtt: packet id %d already in use", id)
 	}
 
@@ -719,10 +868,34 @@ func (c *netConn) registerInflight(id uint16, topic string, qos byte, retained b
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
-		if current, ok := c.waiters[id]; ok && current == ack {
+		current, ok := c.waiters[id]
+		if ok && current == ack {
 			delete(c.waiters, id)
 		}
 	}, nil
+}
+
+// registerInflightWithResumeWait registers one sample, waiting out
+// a resume that started between the caller's waitResume check and
+// registration and retrying once the resume ends. Other errors
+// return unchanged; ctx cancellation while waiting fails before
+// any registration.
+func (c *netConn) registerInflightWithResumeWait(ctx context.Context, id uint16, topic string, qos byte, retained bool, payload []byte, props Properties) (chan error, func(), error) {
+	for {
+		ack, cleanup, err := c.registerInflight(id, topic, qos, retained, payload, props)
+		if err == nil {
+			return ack, cleanup, nil
+		}
+
+		if !errors.Is(err, errResumeInProgress) {
+			return nil, nil, err
+		}
+
+		err = c.waitResume(ctx, "publish")
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 }
 
 // abandonInflight drops one unacked QoS 1 sample that will never be
@@ -736,7 +909,8 @@ func (c *netConn) abandonInflight(id uint16, ack chan error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if current, ok := c.waiters[id]; !ok || current != ack {
+	current, ok := c.waiters[id]
+	if !ok || current != ack {
 		return
 	}
 
@@ -744,46 +918,91 @@ func (c *netConn) abandonInflight(id uint16, ack chan error) {
 }
 
 // writePacketLocked writes one packet with an operation label.
+//
+// A failed write that may have put bytes on the wire is fatal for
+// the socket: the whole packet is never resent on the same socket,
+// because the broker would see a duplicated prefix inside one
+// frame. Instead the socket is closed so the read loop reconnects
+// and QoS replay republishes cleanly on the fresh socket. Only a
+// zero-byte failure (nothing reached the wire) earns one same-socket
+// retry for transient errors. QoS 2 keeps the sample inflight either
+// way so reconnect republishes it with DUP; QoS 1 abandons on
+// failure and leaves the retry to the caller (see publishQoS2 vs
+// publishQoS1).
 func (c *netConn) writePacketLocked(packet []byte, op string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	if err := c.writeBounded(packet); err != nil {
+	if c.isResuming() {
+		return fmt.Errorf("mqtt: %s while reconnect resume in progress: %w", op, errResumeInProgress)
+	}
+
+	written, err := c.writeBounded(packet)
+	if err == nil {
+		return nil
+	}
+
+	if c.snapshotClosed() {
+		return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
+	}
+
+	if written == 0 {
+		written, err = c.writeBounded(packet)
+		if err == nil {
+			return nil
+		}
+
 		if c.snapshotClosed() {
 			return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
 		}
-
-		// One retry on the same socket: the write holds writeMu, so no
-		// reconnect swap can interleave, and the retry only papers over
-		// transient write errors. QoS 2 keeps the sample inflight
-		// either way so a later reconnect republishes it with DUP set;
-		// QoS 1 abandons on failure and leaves the retry to the caller
-		// (see publishQoS2 vs publishQoS1).
-		if err := c.writeBounded(packet); err != nil {
-			return fmt.Errorf("mqtt: %s write: %w", op, err)
-		}
 	}
 
-	return nil
+	if written > 0 {
+		c.closeSocketLocked()
+
+		return fmt.Errorf("mqtt: %s write partial %d of %d bytes: %w", op, written, len(packet), err)
+	}
+
+	c.closeSocketLocked()
+
+	return fmt.Errorf("mqtt: %s write: %w", op, err)
 }
 
-// writeBounded writes one packet with a size scaled deadline.
-func (c *netConn) writeBounded(packet []byte) error {
-	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeoutFor(len(packet)))); err != nil {
-		return fmt.Errorf("mqtt: write deadline: %w", err)
+// closeSocketLocked closes the live socket for reconnect. The caller
+// holds writeMu. Closing wakes the read loop, which redials and
+// replays inflight samples on the fresh socket.
+func (c *netConn) closeSocketLocked() {
+	if c.conn == nil {
+		return
+	}
+
+	err := c.conn.Close()
+	if err != nil {
+		log.Printf("mqtt: close socket after write failure: %v", err)
+	}
+}
+
+// writeBounded writes one packet with a size scaled deadline and
+// reports how many bytes reached the wire before any error.
+func (c *netConn) writeBounded(packet []byte) (int, error) {
+	err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeoutFor(len(packet))))
+	if err != nil {
+		return 0, fmt.Errorf("mqtt: write deadline: %w", err)
 	}
 
 	defer func() {
-		if err := c.conn.SetWriteDeadline(time.Time{}); err != nil {
+		err := c.conn.SetWriteDeadline(time.Time{})
+		if err != nil {
 			log.Printf("mqtt: clear write deadline: %v", err)
 		}
 	}()
 
-	if err := writePacket(c.conn, packet); err != nil {
-		return fmt.Errorf("mqtt: write packet: %w", err)
+	written, err := writePacketPartial(c.conn, packet)
+	if err != nil {
+		return written, err
 	}
 
-	return nil
+	return written, nil
 }
 
 // Subscribe registers one topic filter with the broker.
@@ -804,8 +1023,29 @@ func (c *netConn) Subscribe(ctx context.Context, filter string, qos byte) error 
 		return fmt.Errorf("mqtt: subscribe qos %d above supported %d", qos, maxQoS)
 	}
 
-	if err := c.subscribeOnce(ctx, filter, qos); err != nil {
+	err = c.waitResume(ctx, "subscribe")
+	if err != nil {
 		return err
+	}
+
+	// A resume that starts between waitResume and waiter
+	// registration surfaces as errResumeInProgress from
+	// subscribeOnce: wait it out and retry instead of stranding
+	// the waiter behind a finished resume.
+	for {
+		err = c.subscribeOnce(ctx, filter, qos)
+		if err == nil {
+			break
+		}
+
+		if !errors.Is(err, errResumeInProgress) {
+			return err
+		}
+
+		err = c.waitResume(ctx, "subscribe")
+		if err != nil {
+			return err
+		}
 	}
 
 	c.mu.Lock()
@@ -815,7 +1055,45 @@ func (c *netConn) Subscribe(ctx context.Context, filter string, qos byte) error 
 	return nil
 }
 
+// registerWaiter registers one ack waiter under mu.
+//
+// The resuming check runs under the same mu as the resume filter
+// snapshots (see registerInflight): a registration racing the
+// final snapshot either lands in it or returns a wrapped
+// errResumeInProgress without registering a waiter.
+func (c *netConn) registerWaiter(id uint16, ack chan error, op string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
+	}
+
+	if c.resuming {
+		return fmt.Errorf("mqtt: %s while reconnect resume in progress: %w", op, errResumeInProgress)
+	}
+
+	_, ok := c.waiters[id]
+	if ok {
+		return fmt.Errorf("mqtt: packet id %d already in use", id)
+	}
+
+	_, ok = c.inflight[id]
+	if ok {
+		return fmt.Errorf("mqtt: packet id %d already in use", id)
+	}
+
+	c.waiters[id] = ack
+
+	return nil
+}
+
 // subscribeOnce sends one SUBSCRIBE and waits for its SUBACK.
+//
+// Waiter registration checks resuming under mu, the same lock as
+// the resume filter snapshots, so a subscribe racing the final
+// snapshot either lands in it or returns errResumeInProgress
+// without registering a waiter.
 func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) error {
 	id, err := c.nextPacketID()
 	if err != nil {
@@ -829,36 +1107,23 @@ func (c *netConn) subscribeOnce(ctx context.Context, filter string, qos byte) er
 
 	ack := make(chan error, 1)
 
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-
-		return fmt.Errorf("mqtt: subscribe after close: %w", dataplane.ErrBackendClosed)
+	err = c.registerWaiter(id, ack, "subscribe")
+	if err != nil {
+		return err
 	}
-
-	if _, ok := c.waiters[id]; ok {
-		c.mu.Unlock()
-
-		return fmt.Errorf("mqtt: packet id %d already in use", id)
-	}
-	if _, ok := c.inflight[id]; ok {
-		c.mu.Unlock()
-
-		return fmt.Errorf("mqtt: packet id %d already in use", id)
-	}
-	c.waiters[id] = ack
-	c.mu.Unlock()
 
 	defer func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
-		if current, ok := c.waiters[id]; ok && current == ack {
+		current, ok := c.waiters[id]
+		if ok && current == ack {
 			delete(c.waiters, id)
 		}
 	}()
 
-	if err := c.writePacketLocked(packet, "subscribe"); err != nil {
+	err = c.writePacketLocked(packet, "subscribe")
+	if err != nil {
 		return err
 	}
 
@@ -893,14 +1158,37 @@ func (c *netConn) Unsubscribe(ctx context.Context, filter string) error {
 		return fmt.Errorf("mqtt: unsubscribe after close: %w", dataplane.ErrBackendClosed)
 	}
 
+	err = c.waitResume(ctx, "unsubscribe")
+	if err != nil {
+		return err
+	}
+
 	c.mu.Lock()
 	delete(c.filters, filter)
 	c.mu.Unlock()
 
-	return c.unsubscribeOnce(ctx, filter)
+	for {
+		err = c.unsubscribeOnce(ctx, filter)
+		if err == nil {
+			return nil
+		}
+
+		if !errors.Is(err, errResumeInProgress) {
+			return err
+		}
+
+		err = c.waitResume(ctx, "unsubscribe")
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // unsubscribeOnce sends one UNSUBSCRIBE and waits for its UNSUBACK.
+//
+// Waiter registration checks resuming under mu like subscribeOnce,
+// so a resume starting mid-registration returns
+// errResumeInProgress without registering a waiter.
 func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 	id, err := c.nextPacketID()
 	if err != nil {
@@ -914,36 +1202,23 @@ func (c *netConn) unsubscribeOnce(ctx context.Context, filter string) error {
 
 	ack := make(chan error, 1)
 
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-
-		return fmt.Errorf("mqtt: unsubscribe after close: %w", dataplane.ErrBackendClosed)
+	err = c.registerWaiter(id, ack, "unsubscribe")
+	if err != nil {
+		return err
 	}
-
-	if _, ok := c.waiters[id]; ok {
-		c.mu.Unlock()
-
-		return fmt.Errorf("mqtt: packet id %d already in use", id)
-	}
-	if _, ok := c.inflight[id]; ok {
-		c.mu.Unlock()
-
-		return fmt.Errorf("mqtt: packet id %d already in use", id)
-	}
-	c.waiters[id] = ack
-	c.mu.Unlock()
 
 	defer func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
-		if current, ok := c.waiters[id]; ok && current == ack {
+		current, ok := c.waiters[id]
+		if ok && current == ack {
 			delete(c.waiters, id)
 		}
 	}()
 
-	if err := c.writePacketLocked(packet, "unsubscribe"); err != nil {
+	err = c.writePacketLocked(packet, "unsubscribe")
+	if err != nil {
 		return err
 	}
 
@@ -1004,15 +1279,6 @@ func (c *netConn) Receive(ctx context.Context) (ConnMessage, error) {
 	}
 }
 
-// Close ends the session with DISCONNECT and releases the socket.
-//
-// Close takes reconMu so an in-progress redial either finishes its
-// swap before the close (and gets closed here) or sees the closed flag
-// and discards its fresh socket instead of leaking it. Swap-vs-close
-// exclusion is via reconMu: resume holds reconMu across check-then-swap
-// while Close holds reconMu across goodbye plus socket close (the swap
-// itself additionally takes writeMu, but the socket close here does
-// not, so writeMu is not the exclusion lock).
 // clearBytes zeroes b in place. It limits how long secrets linger in
 // heap memory after Close; copies handed out earlier are the caller's
 // responsibility.
@@ -1020,6 +1286,21 @@ func clearBytes(b []byte) {
 	clear(b)
 }
 
+// Close ends the session with DISCONNECT and releases the socket.
+//
+// Ordering matters: first mark closed, fail waiters, stop the
+// lifetime context, and wake resume-gated writers; then take
+// reconMu so any in-progress redial either finishes its swap before
+// the close (and gets closed here) or sees the closed flag and
+// discards its fresh socket instead of leaking it. Secrets are
+// cleared only after reconMu is held: a reconnect handshake reads
+// the connect password and will payload to replay CONNECT, so
+// clearing them before reconMu would race the redial and corrupt
+// the replay. Swap-vs-close exclusion is via reconMu: resume holds
+// reconMu across check-then-swap while Close holds reconMu across
+// the secret wipe plus goodbye plus socket close (the swap itself
+// additionally takes writeMu, but the socket close here does not,
+// so writeMu is not the exclusion lock).
 func (c *netConn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -1030,6 +1311,24 @@ func (c *netConn) Close() error {
 
 	c.closed = true
 	c.failWaitersLocked(fmt.Errorf("mqtt: close: %w", dataplane.ErrBackendClosed))
+	c.mu.Unlock()
+
+	if c.stop != nil {
+		c.stop()
+	}
+
+	c.setResuming(false)
+
+	c.pingOnce.Do(func() {
+		if c.pingStop != nil {
+			close(c.pingStop)
+		}
+	})
+
+	c.reconMu.Lock()
+	defer c.reconMu.Unlock()
+
+	c.mu.Lock()
 	clearBytes(c.connect.Password)
 	clearBytes(c.connect.WillPayload)
 	// Wipe queued payloads and in-flight publish bytes so session
@@ -1045,16 +1344,13 @@ func (c *netConn) Close() error {
 	}
 	c.mu.Unlock()
 
-	c.stop()
-
-	c.pingOnce.Do(func() {
-		close(c.pingStop)
-	})
-
-	c.reconMu.Lock()
-	defer c.reconMu.Unlock()
-
 	c.sendGoodbye()
+
+	if c.conn == nil {
+		c.broadcast()
+
+		return nil
+	}
 
 	err := c.conn.Close()
 	if err != nil {
@@ -1077,15 +1373,18 @@ func (c *netConn) sendGoodbye() {
 		return
 	}
 
-	if err := c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	err := c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err != nil {
 		return
 	}
 
-	if err := writePacket(c.conn, EncodeDisconnect(c.version)); err != nil {
+	err = writePacket(c.conn, EncodeDisconnect(c.version))
+	if err != nil {
 		log.Printf("mqtt: goodbye write: %v", err)
 	}
 
-	if err := c.conn.SetWriteDeadline(time.Time{}); err != nil {
+	err = c.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
 		log.Printf("mqtt: clear goodbye deadline: %v", err)
 	}
 }

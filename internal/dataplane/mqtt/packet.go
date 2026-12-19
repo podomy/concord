@@ -126,7 +126,8 @@ func encodeFixedHeader(packetType, flags byte, remaining int) ([]byte, error) {
 // loudly; the codec masks defensively so an unvalidated ConnectOptions
 // cannot emit a half-will.
 func EncodeConnect(opts ConnectOptions) ([]byte, error) {
-	if err := checkConnectVersion(opts.Version); err != nil {
+	err := checkConnectVersion(opts.Version)
+	if err != nil {
 		return nil, err
 	}
 
@@ -303,7 +304,8 @@ func DecodeConnAck(version Version, packet []byte) (byte, error) {
 		return body[1], nil
 	}
 
-	if err := checkConnAckProps(body); err != nil {
+	err = checkConnAckProps(body)
+	if err != nil {
 		return 0, err
 	}
 
@@ -412,14 +414,6 @@ func checkPublishArgs(version Version, topic string, packetID uint16, qos byte, 
 	return nil
 }
 
-// EncodePublishDup renders one MQTT PUBLISH packet with an explicit DUP flag.
-//
-// Version311 omits the property section; the hash then rides nowhere
-// and takes report it empty. QoS 2 carries a packet id like QoS 1 and
-// runs the exactly-once handshake; QoS 0 carries none. Rejected up
-// front: unknown versions, QoS above 2, empty topics, zero packet ids
-// on QoS 1 and 2, DUP on QoS 0, and extra user properties on 3.1.1
-// (which has nowhere to carry them).
 // checkPublish311 rejects property-carrying publishes on v3.1.1, which
 // has no property section on the wire. TypeHash is exempt: v3.1.1
 // silently drops it with a backend log (see snapshotPublish), pinned by
@@ -434,12 +428,22 @@ func checkPublish311(version Version, props Properties) error {
 	return nil
 }
 
+// EncodePublishDup renders one MQTT PUBLISH packet with an explicit DUP flag.
+//
+// Version311 omits the property section; the hash then rides nowhere
+// and takes report it empty. QoS 2 carries a packet id like QoS 1 and
+// runs the exactly-once handshake; QoS 0 carries none. Rejected up
+// front: unknown versions, QoS above 2, empty topics, zero packet ids
+// on QoS 1 and 2, DUP on QoS 0, and extra user properties on 3.1.1
+// (which has nowhere to carry them).
 func EncodePublishDup(version Version, topic string, packetID uint16, qos byte, retained, dup bool, props Properties, payload []byte) ([]byte, error) {
-	if err := checkPublishArgs(version, topic, packetID, qos, dup); err != nil {
+	err := checkPublishArgs(version, topic, packetID, qos, dup)
+	if err != nil {
 		return nil, err
 	}
 
-	if err := checkPublish311(version, props); err != nil {
+	err = checkPublish311(version, props)
+	if err != nil {
 		return nil, err
 	}
 
@@ -674,7 +678,8 @@ func decodeAckBody(packet []byte) ([]byte, error) {
 		return nil, errors.New("mqtt: ack shorter than header") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
-	if want := expectedAckFlags(packet[0] >> 4); packet[0]&0x0F != want {
+	want := expectedAckFlags(packet[0] >> 4)
+	if packet[0]&0x0F != want {
 		return nil, fmt.Errorf("mqtt: ack flags %#02x must be %#02x", packet[0]&0x0F, want)
 	}
 
@@ -714,6 +719,11 @@ func dispatchAckResult(version Version, packetType byte, body []byte) error {
 	}
 }
 
+// checkAckResult validates one ack packet body for its type.
+//
+// It decodes the shared fixed-header plus body framing, then routes
+// to the per-type checker (PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK,
+// UNSUBACK, AUTH). A refused reason code on any leg fails here.
 func checkAckResult(version Version, packet []byte) error {
 	body, err := decodeAckBody(packet)
 	if err != nil {

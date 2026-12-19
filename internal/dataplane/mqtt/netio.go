@@ -26,19 +26,44 @@ import (
 // Close.
 
 // writePacket writes one packet without retaining it.
+//
+// It continues from the byte offset after short writes, never
+// restarting the packet: a partial write followed by an error
+// reports the error with the prefix already on the wire.
 func writePacket(conn net.Conn, packet []byte) error {
+	_, err := writePacketPartial(conn, packet)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// writePacketPartial writes one packet and reports bytes written.
+//
+// On error the count says how much of the packet may already be on
+// the wire: callers must never resend the whole packet on the same
+// socket when the count is nonzero, because the broker would see a
+// duplicated prefix and a corrupt frame. The only safe retry is a
+// fresh socket (reconnect replay) or a zero-count retry.
+func writePacketPartial(conn net.Conn, packet []byte) (int, error) {
 	total := 0
 
 	for total < len(packet) {
 		n, err := conn.Write(packet[total:])
-		if err != nil {
-			return fmt.Errorf("mqtt: write packet: %w", err)
-		}
 
 		total += n
+
+		if err != nil {
+			return total, fmt.Errorf("mqtt: write packet: %w", err)
+		}
+
+		if n == 0 {
+			return total, fmt.Errorf("mqtt: write packet: %w", io.ErrShortWrite)
+		}
 	}
 
-	return nil
+	return total, nil
 }
 
 // maxInboundPacket caps one framed packet from the wire.
@@ -196,6 +221,13 @@ func (c *netConn) pushPublish(packet PublishPacket) {
 	}
 
 	incoming := queuedSize(packet.Topic, packet.Payload)
+	if incoming > maxQueuedBytes {
+		c.dropped++
+		c.wake.Broadcast()
+
+		return
+	}
+
 	for len(c.queue) > 0 && (len(c.queue) >= maxNetQueue || c.queuedBytes+incoming > maxQueuedBytes) {
 		c.queuedBytes -= queuedSize(c.queue[0].Topic, c.queue[0].Payload)
 		copy(c.queue, c.queue[1:])
@@ -290,19 +322,22 @@ func (c *netConn) sendAckBestEffort(packet []byte, op string) {
 		return
 	}
 
-	if err := c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second)); err != nil {
+	err := c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if err != nil {
 		c.noteAckDrop(op, err)
 
 		return
 	}
 
 	defer func() {
-		if err := c.conn.SetWriteDeadline(time.Time{}); err != nil {
+		err := c.conn.SetWriteDeadline(time.Time{})
+		if err != nil {
 			c.noteAckDrop("clear "+op, err)
 		}
 	}()
 
-	if err := writePacket(c.conn, packet); err != nil {
+	err = writePacket(c.conn, packet)
+	if err != nil {
 		c.noteAckDrop(op, err)
 	}
 }
@@ -450,7 +485,8 @@ const maxQoS2Recv = 1024
 func (c *netConn) receiveQoS2(packet PublishPacket) {
 	c.mu.Lock()
 
-	if _, seen := c.qos2recv[packet.PacketID]; seen {
+	_, seen := c.qos2recv[packet.PacketID]
+	if seen {
 		c.mu.Unlock()
 		c.sendPubRec(packet.PacketID)
 
@@ -475,7 +511,8 @@ func (c *netConn) receiveQoS2(packet PublishPacket) {
 // A stored id is released; an unknown id still gets PUBCOMP so a lost
 // PUBCOMP converges without a second enqueue. PUBREL never enqueues.
 func (c *netConn) dispatchPubRel(packet []byte) {
-	if _, err := decodeAckBody(packet); err != nil {
+	_, err := decodeAckBody(packet)
+	if err != nil {
 		c.noteMalformedDrop("pubrel", err)
 		return
 	}
@@ -631,7 +668,8 @@ func (c *netConn) pingLoop(interval time.Duration) {
 				continue
 			}
 
-			if err := c.writePacketLocked(EncodePingReq(), "ping"); err != nil {
+			err := c.writePacketLocked(EncodePingReq(), "ping")
+			if err != nil {
 				log.Printf("mqtt: ping write: %v", err)
 			}
 		}
@@ -665,7 +703,8 @@ func (c *netConn) watchdogFired() bool {
 
 	log.Printf("mqtt: watchdog closed silent connection")
 
-	if err := failed.Close(); err != nil {
+	err := failed.Close()
+	if err != nil {
 		log.Printf("mqtt: watchdog close: %v", err)
 	}
 

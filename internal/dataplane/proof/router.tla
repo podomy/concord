@@ -6,16 +6,17 @@
   Mapping to internal/dataplane/router.go:
   - Stage(b, s) models a sample arriving on backend b (bounded FIFO,
     Depth slots). A sample is staged at most once.
-  - RaceStart models TakeBytes (router.go:378) passing the ctx check
-    (router.go:382), finding pending empty (drainPending miss,
-    router.go:403), and snapshotting open backends (router.go:407).
+  - RaceStart models TakeBytes (router.go:529) passing the ctx check
+    at semaphore acquisition (router.go:538), finding pending empty
+    (drainPending miss, router.go:571), and snapshotting open
+    backends (router.go:576; snapshotTakes at router.go:352).
   - ResolveOne(b) models backend b winning the race: its TakeBytes
     returns Head(q[b]), consumed into race-local extras (raceTakes at
-    router.go:285, late arrivals drained by drainRaceResults at
-    router.go:362).
+    router.go:373, winner return at router.go:410, late arrivals
+    drained by drainRaceResults at router.go:501).
   - ResolveErr(b) models a backend resolving with error: closed,
     empty, or post-cancel child ctx (the fake in router_test.go checks
-    ctx first at router_test.go:75 and consumes nothing).
+    ctx first at router_test.go:83 and consumes nothing).
   - RaceFinishOk(w) models the race returning the first success w
     immediately, without waiting for quiet backends (router.go: early
     return in raceTakes). Remaining backends resolve late through
@@ -32,11 +33,12 @@
     abstracted as settling between races (safe: pending appends are
     atomic and race-local extras never alias).
   - Drain(s) models drainPending serving a buffered extra ahead of any
-    new race (router.go:403).
+    new race (router.go:571).
   - TakeEmptyErr models the nothing-ready race returning an error
     without consuming (also covers takes after a backend Close).
-  - TakeErrCancelled models the pre-race ctx check (router.go:382):
-    error return, no consumption.
+  - TakeErrCancelled models the pre-race ctx checks (semaphore
+    acquisition at router.go:538, recheck after waitForDrain at
+    router.go:566): error return, no consumption.
   - Cancel models ctx cancellation (sticky, at most once).
   - Close(c) models Close of one backend mid-race (at most one close
     per behavior; pending samples stay deliverable since drainPending
@@ -47,11 +49,22 @@
     winners is generalized. Safety (no dup, conservation) over all
     orders implies safety for the true arrival order.
   - Empty backends resolve with error immediately (test-fake semantics,
-    router_test.go:103). Truly blocking backends simply never win; the
+    router_test.go:112). Truly blocking backends simply never win; the
     first success returns at once and stragglers drain late.
   - Real backends consume on success (transport.go TakeBytes contract);
-    the test fake returns takeMsgs[0] without popping (router_test.go:107),
+    the test fake returns takeMsgs[0] without popping (router_test.go:115),
     which the model does NOT follow.
+
+  Known divergence (documented, not modeled): Router.Close.
+  Close(c) here models one backend closing mid-race; pending
+  samples stay deliverable because drainPending in the model does
+  not consult backend state. The real Router.Close is stronger:
+  once the router itself closes, TakeBytes reports
+  ErrBackendClosed even when pending holds buffered samples
+  (deliverDrained requeues and errors), so pending samples are
+  stranded undelivered after Router.Close. The model therefore
+  proves backend-close behavior, not router-close pending
+  behavior; treat post-Close pending samples as abandoned.
 
   Proven green (see cfgs): TypeOK, Conservation, AtMostOnce,
   NoDrops, CancelFrozen, RaceClean, CancelLeadsToErr, EventualSettle.
@@ -163,7 +176,7 @@ LateOk(b) ==
     /\ q' = [q EXCEPT ![b] = Tail(@)]
     /\ pending' = pending \cup {Head(q[b])}
     /\ resolved' = resolved \cup {b}
-    /\ UNCHANGED <<staged, taken, cancelled, closed, racing, resolved,
+    /\ UNCHANGED <<staged, taken, cancelled, closed, racing,
         extras, lastRet, dropped, snap>>
 
 LateErr(b) ==
@@ -172,7 +185,7 @@ LateErr(b) ==
     /\ (cancelled \/ b \in closed \/ q[b] = <<>>)
     /\ resolved' = resolved \cup {b}
     /\ UNCHANGED <<q, pending, staged, taken, cancelled, closed, racing,
-        resolved, extras, lastRet, dropped, snap>>
+        extras, lastRet, dropped, snap>>
 
 RaceFinishErr ==
     /\ racing

@@ -341,10 +341,12 @@ func (d ParamDescriptor) validateValue(v ParamValue) error {
 	if d.Type != ParamTypeNotSet && v.Type != d.Type {
 		return fmt.Errorf("core: config: type mismatch: have %s, want %s", v.Type, d.Type)
 	}
-	if err := d.checkIntegerRange(v); err != nil {
+	err := d.checkIntegerRange(v)
+	if err != nil {
 		return err
 	}
-	if err := d.checkDoubleRange(v); err != nil {
+	err = d.checkDoubleRange(v)
+	if err != nil {
 		return err
 	}
 	return nil
@@ -409,7 +411,8 @@ func (s ParamSchema) ValidateValues(values map[string]ParamValue) error {
 		}
 	}
 	for _, name := range names {
-		if _, ok := s[name]; !ok {
+		_, ok := s[name]
+		if !ok {
 			problems = append(problems, "unknown parameter "+name)
 		}
 	}
@@ -560,11 +563,13 @@ func CollapseParamFiles(files map[string]map[string]ParamValue, nodeFQN string) 
 // collapseSectionsForNode selects the wildcard and node-specific sections
 // for one node from normalized file sections.
 func collapseSectionsForNode(sections map[string]map[string]ParamValue, want string) (wildcard, specific map[string]ParamValue) {
-	if sec, ok := sections["*"]; ok {
+	sec, ok := sections["*"]
+	if ok {
 		wildcard = sec
 	}
 	if want != "*" {
-		if sec, ok := sections[want]; ok {
+		sec, ok := sections[want]
+		if ok {
 			specific = sec
 		}
 	}
@@ -591,7 +596,8 @@ func CollapseParamFilesChecked(files map[string]map[string]ParamValue, nodeFQN s
 		if norm != "*" && (want == "*" || norm != want) {
 			continue
 		}
-		if first, ok := origins[norm]; ok {
+		first, ok := origins[norm]
+		if ok {
 			if !paramSectionsEqual(sections[norm], files[key]) {
 				return nil, fmt.Errorf("core: config: collapse collision %q and %q both normalize to %q", first, key, norm)
 			}
@@ -838,7 +844,8 @@ func flattenInto(nested map[string]any, prefix string, out map[string]ParamValue
 		if err != nil {
 			return err
 		}
-		if _, exists := out[full]; exists {
+		_, exists := out[full]
+		if exists {
 			return fmt.Errorf("core: config: flatten collision %q from %q collides with %q from earlier entry", full, k, origins[full])
 		}
 		out[full] = v
@@ -859,7 +866,8 @@ func ParseOverrideLiteral(text string) (ParamValue, error) {
 	if len(trimmed) >= 2 && trimmed[0] == '{' {
 		return ParamValue{}, errors.New("core: config: dict literals travel through params files, not -p overrides") //nolint:wrapcheck // new error, nothing to wrap
 	}
-	if unquoted, ok := cutQuoted(trimmed); ok {
+	unquoted, ok := cutQuoted(trimmed)
+	if ok {
 		return NewStringParam(unquoted), nil
 	}
 	if trimmed == "true" {
@@ -871,10 +879,12 @@ func ParseOverrideLiteral(text string) (ParamValue, error) {
 	if strings.HasPrefix(trimmed, "[") {
 		return parseOverrideArray(trimmed)
 	}
-	if iv, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+	iv, err := strconv.ParseInt(trimmed, 10, 64)
+	if err == nil {
 		return NewIntegerParam(iv), nil
 	}
-	if fv, err := strconv.ParseFloat(trimmed, 64); err == nil {
+	fv, err := strconv.ParseFloat(trimmed, 64)
+	if err == nil {
 		return NewDoubleParam(fv), nil
 	}
 	return NewStringParam(trimmed), nil
@@ -1188,7 +1198,8 @@ func (s *ConfigStore) Declare(name string, value ParamValue, desc ParamDescripto
 func (s *ConfigStore) commitDeclareBatch(name, final string, value ParamValue, descs map[string]ParamDescriptor) error {
 	for range configCommitRetries {
 		s.mu.Lock()
-		if _, ok := s.params[final]; ok {
+		_, ok := s.params[final]
+		if ok {
 			s.mu.Unlock()
 			return fmt.Errorf("core: config: declare %q: already declared", final)
 		}
@@ -1204,7 +1215,8 @@ func (s *ConfigStore) commitDeclareBatch(name, final string, value ParamValue, d
 			return err
 		}
 		s.mu.Lock()
-		if _, ok := s.params[final]; ok {
+		_, ok = s.params[final]
+		if ok {
 			s.mu.Unlock()
 			return fmt.Errorf("core: config: declare %q: already declared", final)
 		}
@@ -1573,7 +1585,8 @@ func (s *ConfigStore) LoadDump(dump map[string]ConfigDumpEntry, source string) (
 		if err != nil {
 			return ConfigEvent{}, err
 		}
-		if first, ok := descOrigins[final]; ok {
+		first, ok := descOrigins[final]
+		if ok {
 			return ConfigEvent{}, fmt.Errorf("core: config: load dump collision %q and %q both map to %q", first, name, final)
 		}
 		descOrigins[final] = name
@@ -1701,7 +1714,8 @@ func (s *ConfigStore) remapBatchLocked(updates map[string]ParamValue) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		if first, ok := origins[final]; ok {
+		first, ok := origins[final]
+		if ok {
 			return nil, fmt.Errorf("core: config: remap collision %q and %q both map to %q", first, name, final)
 		}
 		origins[final] = name
@@ -1710,6 +1724,10 @@ func (s *ConfigStore) remapBatchLocked(updates map[string]ParamValue) (map[strin
 	return remapped, nil
 }
 
+// prepareBatchLocked remaps and validates one update batch under
+// the write lock. It returns the event for the next version plus
+// the hooks and validators to run after commit. The caller holds
+// the write lock.
 func (s *ConfigStore) prepareBatchLocked(
 	updates map[string]ParamValue,
 	descs map[string]ParamDescriptor,
@@ -1794,7 +1812,8 @@ func (s *ConfigStore) validateNewLocked(
 	descs map[string]ParamDescriptor,
 	autoDeclare bool,
 ) ([]ConfigApplyHook, []pendingValidator, error) {
-	if desc, ok := descs[name]; ok {
+	desc, ok := descs[name]
+	if ok {
 		err := desc.validateValue(newValue)
 		if err != nil {
 			return nil, nil, fmt.Errorf("core: config: declare %q: %w", name, err)
@@ -1849,7 +1868,8 @@ func (s *ConfigStore) commitPreparedLocked(event ConfigEvent, descs map[string]P
 		entry, ok := s.params[c.Name]
 		if !ok {
 			desc := ParamDescriptor{Type: c.NewValue.Type}
-			if d, has := descs[c.Name]; has {
+			d, has := descs[c.Name]
+			if has {
 				desc = d
 			}
 			s.params[c.Name] = &configEntry{

@@ -725,3 +725,39 @@ func TestMemoryConnIsTestDouble(t *testing.T) {
 		t.Fatalf("join on memory backend: %v", err)
 	}
 }
+
+// TestJoinDiscoveryDomainMismatch proves a nonzero DiscoveryInfo
+// domain that differs from the configured domain fails loudly,
+// while zero (unspecified) joins on the configured domain unchanged.
+func TestJoinDiscoveryDomainMismatch(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	cfg.DomainID = 7
+
+	backend, err := mqtt.New(cfg)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	defer func() {
+		if cerr := backend.Close(); cerr != nil {
+			t.Logf("close: %v", cerr)
+		}
+	}()
+
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 9})
+	if err == nil {
+		t.Fatalf("join with mismatched domain succeeded, want loud error")
+	}
+
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 0})
+	if err != nil {
+		t.Fatalf("join with unspecified domain: %v", err)
+	}
+
+	err = backend.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 7})
+	if err != nil {
+		t.Fatalf("join with configured domain: %v", err)
+	}
+}

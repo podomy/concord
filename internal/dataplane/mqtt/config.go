@@ -172,11 +172,12 @@ func (c MqttConfig) ResolveDomain() (uint32, error) {
 // time, not here; the codec is the second layer (Dial always validates
 // first).
 func (c MqttConfig) Validate() error {
-	if err := checkTransportOptions(c.QoS, c.Version, c.DomainID, c.KeepAliveSecs); err != nil {
+	err := checkTransportOptions(c.QoS, c.Version, c.DomainID, c.KeepAliveSecs)
+	if err != nil {
 		return err
 	}
 
-	err := checkNoWhitespace("broker url", c.BrokerURL)
+	err = checkNoWhitespace("broker url", c.BrokerURL)
 	if err != nil {
 		return err
 	}
@@ -207,7 +208,8 @@ func (c MqttConfig) Validate() error {
 		return err
 	}
 
-	if err := checkBrokerTLS(c.BrokerURL, c.TLS); err != nil {
+	err = checkBrokerTLS(c.BrokerURL, c.TLS)
+	if err != nil {
 		return err
 	}
 

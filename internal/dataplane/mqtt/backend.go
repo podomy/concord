@@ -124,25 +124,21 @@ func (m *memoryConn) Publish(ctx context.Context, topic string, qos byte, retain
 		Props:    cloneProps(props),
 	}
 
-	if len(m.queue) >= maxNetQueue {
-		m.queuedBytes -= queuedSize(m.queue[0].Topic, m.queue[0].Payload)
-		copy(m.queue, m.queue[1:])
-		m.queue[len(m.queue)-1] = stored
-		m.queuedBytes += queuedSize(stored.Topic, stored.Payload)
+	incoming := queuedSize(stored.Topic, stored.Payload)
+	if incoming > maxQueuedBytes {
 		m.dropped++
 		m.cond.Broadcast()
 
 		return nil
 	}
 
-	incoming := queuedSize(stored.Topic, stored.Payload)
-	for len(m.queue) > 0 && m.queuedBytes+incoming > maxQueuedBytes {
+	for len(m.queue) > 0 && (len(m.queue) >= maxNetQueue || m.queuedBytes+incoming > maxQueuedBytes) {
 		m.queuedBytes -= queuedSize(m.queue[0].Topic, m.queue[0].Payload)
 		copy(m.queue, m.queue[1:])
 		m.queue = m.queue[:len(m.queue)-1]
 		m.dropped++
 	}
-	if m.queuedBytes+incoming > maxQueuedBytes {
+	if len(m.queue) >= maxNetQueue || m.queuedBytes+incoming > maxQueuedBytes {
 		m.dropped++
 		m.cond.Broadcast()
 
@@ -288,10 +284,16 @@ type Backend struct {
 	lastGen map[string]uint64
 	// lastAlive holds the newest alive flag per participant.
 	lastAlive map[string]bool
-	// discSeq is the backend-owned discovery sequence, bumped on
-	// every local announce or retract so retained records carry
-	// strictly increasing generations per writer.
+	// discSeq is the backend-owned discovery sequence, seeded from
+	// UnixNano at construction and bumped on every local announce or
+	// retract so retained records carry strictly increasing
+	// generations per writer that survive restarts.
 	discSeq uint64
+	// announceMu serializes announce and retract across generation
+	// assignment, retained publish, and local install, so concurrent
+	// callers publish retained records in generation order instead
+	// of a slow earlier publish overwriting a newer retained record.
+	announceMu sync.Mutex
 	// prefix is the normalized MQTT root.
 	prefix string
 	// domain is the resolved DDS domain id.
@@ -306,8 +308,11 @@ type Backend struct {
 	version Version
 	// warnedHashDrop marks the logged v3 hash limitation.
 	warnedHashDrop bool
-	// takeMu serializes the take paths over the shared inbox.
-	takeMu sync.Mutex
+	// takeSem serializes the take paths over the shared inbox. It is
+	// a buffered-1 channel semaphore so acquisition selects on the
+	// caller context instead of ignoring cancellation while queued.
+	// Lazily initialized under mu for hand-built test backends.
+	takeSem chan struct{}
 	// dataPending buffers data samples taken by the service path.
 	dataPending []dataplane.IncomingMessage
 	// dataPendingBytes tracks buffered data-leg bytes under the byte cap.
@@ -367,12 +372,14 @@ func NewWithConn(cfg MqttConfig, conn Conn) (*Backend, error) {
 	backend := &Backend{
 		lastGen:   make(map[string]uint64),
 		lastAlive: make(map[string]bool),
+		discSeq:   uint64(time.Now().UnixNano()),
 		prefix:    cfg.NormalizedPrefix(),
 		domain:    domain,
 		qos:       cfg.QoS,
 		retained:  cfg.Retained,
 		conn:      conn,
 		version:   cfg.Version,
+		takeSem:   make(chan struct{}, 1),
 		discovery: newEndpointCache(),
 		inbox:     make(chan ConnMessage, inboxCap),
 		done:      make(chan struct{}),
@@ -421,7 +428,8 @@ func (b *Backend) snapshotPublish(ctx context.Context, topicName, typeName strin
 		return empty, fmt.Errorf("mqtt: %s context: %w", op, err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return empty, err
 	}
 
@@ -504,11 +512,13 @@ func (b *Backend) PublishBytes(ctx context.Context, msg dataplane.OutgoingMessag
 // queued is caught before any sample moves. Returns the topic prefix
 // and domain the take must use.
 func (b *Backend) takeSnapshot(ctx context.Context, op string) (string, uint32, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return "", 0, fmt.Errorf("mqtt: %s context: %w", op, err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return "", 0, err
 	}
 
@@ -530,6 +540,41 @@ func (b *Backend) takeSnapshot(ctx context.Context, op string) (string, uint32, 
 	return prefix, domain, nil
 }
 
+// acquireTake takes the shared take semaphore or reports ctx.Err.
+//
+// The semaphore is a buffered-1 channel so a second caller queued
+// behind an in-flight take still honors its own context promptly
+// instead of blocking on a mutex past cancellation. The semaphore is
+// lazily created under mu for hand-built test backends that bypass
+// the constructors.
+func (b *Backend) acquireTake(ctx context.Context, op string) (func(), error) {
+	err := ctx.Err()
+	if err != nil {
+		return nil, fmt.Errorf("mqtt: %s context: %w", op, err)
+	}
+
+	if b == nil {
+		return nil, fmt.Errorf("mqtt: %s on nil backend: %w", op, dataplane.ErrBackendClosed)
+	}
+
+	b.mu.Lock()
+	if b.takeSem == nil {
+		b.takeSem = make(chan struct{}, 1)
+	}
+
+	sem := b.takeSem
+	b.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		err := ctx.Err()
+
+		return nil, fmt.Errorf("mqtt: %s context: %w", op, err)
+	}
+}
+
 // TakeBytes receives one sample of any leg from the MQTT wire form.
 //
 // Data, request, and reply legs all arrive here with IncomingMessage.Leg
@@ -547,8 +592,12 @@ func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, err
 		return dataplane.IncomingMessage{}, fmt.Errorf("mqtt: take context: %w", err)
 	}
 
-	b.takeMu.Lock()
-	defer b.takeMu.Unlock()
+	releaseTake, err := b.acquireTake(ctx, "take")
+	if err != nil {
+		return dataplane.IncomingMessage{}, err
+	}
+
+	defer releaseTake()
 
 	prefix, domain, err := b.takeSnapshot(ctx, "take")
 	if err != nil {
@@ -647,58 +696,106 @@ func (b *Backend) isClosed() bool {
 // drop so delivery stays fresh instead of growing without bound. The
 // byte cap mirrors the connection queues: count alone allows 256 *
 // 32MiB, so over-budget inboxes evict oldest-first with every loss
-// counted.
+// counted. Inbox bytes are reserved under mu before the channel
+// send, so a consumer that receives the sample immediately
+// subtracts from bytes already counted instead of racing the add
+// into a transient undercount. When no eviction is available the
+// admission rechecks once before dropping, because a consumer take
+// may have freed room between the first check and the drop.
 func (b *Backend) stageWire(wire ConnMessage) {
 	if b.noteDiscoveryMessage(wire) {
 		return
 	}
 
 	size := queuedSize(wire.Topic, wire.Payload)
-
-	select {
-	case b.inbox <- wire:
+	if size > maxQueuedBytes {
 		b.mu.Lock()
-		b.inboxBytes += size
+		b.dropped++
 		b.mu.Unlock()
-	default:
+
+		return
+	}
+
+	for {
+		b.mu.Lock()
+		reserved := b.reserveInboxLocked(size)
+		b.mu.Unlock()
+
+		if reserved {
+			if b.sendReservedInbox(wire, size) {
+				return
+			}
+
+			continue
+		}
+
+		// Uniform admission: evict oldest while the count cap or
+		// the byte cap leaves no room, whichever binds first. The
+		// fast path must not bypass the byte cap when the channel
+		// still has count room.
 		select {
 		case evicted := <-b.inbox:
 			b.mu.Lock()
 			b.inboxBytes -= queuedSize(evicted.Topic, evicted.Payload)
-			b.mu.Unlock()
-		default:
-		}
-
-		// Re-check the byte cap after the count eviction: one giant
-		// sample must not evict the whole inbox for itself.
-		b.mu.Lock()
-		overBytes := b.inboxBytes+size > maxQueuedBytes
-		b.mu.Unlock()
-		if overBytes {
-			b.mu.Lock()
 			b.dropped++
 			b.mu.Unlock()
-			return
+
+			continue
+		default:
 		}
 
-		select {
-		case b.inbox <- wire:
-			b.mu.Lock()
-			b.inboxBytes += size
-			b.mu.Unlock()
-		default:
+		// Recheck once before dropping: a consumer take may have
+		// freed count or byte room after the first check.
+		b.mu.Lock()
+		reserved = b.reserveInboxLocked(size)
+		b.mu.Unlock()
+
+		if reserved && b.sendReservedInbox(wire, size) {
+			return
 		}
 
 		b.mu.Lock()
 		b.dropped++
 		b.mu.Unlock()
+
+		return
+	}
+}
+
+// reserveInboxLocked reserves size bytes for one inbox sample when
+// the count and byte caps both admit it. The caller holds mu.
+func (b *Backend) reserveInboxLocked(size uint64) bool {
+	if len(b.inbox) >= inboxCap || b.inboxBytes+size > maxQueuedBytes {
+		return false
+	}
+
+	b.inboxBytes += size
+
+	return true
+}
+
+// sendReservedInbox sends one sample whose bytes reserveInboxLocked
+// already counted, unreserving when the send races full.
+func (b *Backend) sendReservedInbox(wire ConnMessage, size uint64) bool {
+	select {
+	case b.inbox <- wire:
+		return true
+	default:
+		b.mu.Lock()
+		b.inboxBytes -= size
+		b.mu.Unlock()
+
+		return false
 	}
 }
 
 // Dropped returns the count of take-path losses.
 // Dropped returns every evicted sample: the take-path counter plus the
 // connection's own drops (in-memory queue evictions, mid-resume
-// overruns on live connections). Nothing on either path is lost
+// overruns on live connections) plus discovery cache drops (malformed
+// JSON bodies, malformed discovery-leg topics, clamped absurd
+// generations, bounded evictions, and incoming keys dropped against
+// a full cache of live records). Nothing on either path is lost
 // without this counter moving.
 func (b *Backend) Dropped() uint64 {
 	if b == nil || b.inbox == nil {
@@ -708,7 +805,12 @@ func (b *Backend) Dropped() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	return b.dropped + b.conn.Dropped()
+	discoveryDropped := uint64(0)
+	if b.discovery != nil {
+		discoveryDropped = b.discovery.droppedCount()
+	}
+
+	return b.dropped + b.conn.Dropped() + discoveryDropped
 }
 
 // legToKind maps one contract leg to its MQTT wire kind.
@@ -799,14 +901,21 @@ type unsubscriber interface {
 //
 // Live connections subscribe to the data wildcard plus the discovery
 // wildcard before returning, so retained announcements arrive before
-// the first take. In-memory connections need no subscription.
-func (b *Backend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) error {
+// the first take. In-memory connections need no subscription. The
+// configured domain always wins: a DiscoveryInfo carrying a nonzero
+// DomainID that differs from the configured domain is a loud
+// mismatch error, while a zero DomainID means unspecified and joins
+// on the configured domain unchanged (the compat form existing
+// callers use, and the Router fan-out passes info through verbatim
+// to every backend).
+func (b *Backend) JoinDiscovery(ctx context.Context, info dataplane.DiscoveryInfo) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("mqtt: join discovery: %w", err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return err
 	}
 
@@ -822,6 +931,10 @@ func (b *Backend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) 
 	qos := b.qos
 	conn := b.conn
 	b.mu.Unlock()
+
+	if info.DomainID != 0 && info.DomainID != domain {
+		return fmt.Errorf("mqtt: join discovery domain %d mismatches configured domain %d", info.DomainID, domain)
+	}
 
 	sub, ok := conn.(subscriber)
 	if ok {
@@ -866,7 +979,8 @@ func (b *Backend) LeaveDiscovery(ctx context.Context) error {
 		return fmt.Errorf("mqtt: leave discovery context: %w", err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return err
 	}
 
@@ -939,7 +1053,8 @@ func (b *Backend) ReportLiveliness(ctx context.Context, report dataplane.Livelin
 		return fmt.Errorf("mqtt: report context: %w", err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return err
 	}
 
@@ -982,7 +1097,8 @@ func (b *Backend) ReportLiveliness(ctx context.Context, report dataplane.Livelin
 // unblock, then closes the connection to end the pump. Later takes
 // report ErrBackendClosed.
 func (b *Backend) Close() error {
-	if err := b.checkReady(); err != nil {
+	err := b.checkReady()
+	if err != nil {
 		return err
 	}
 
@@ -998,7 +1114,7 @@ func (b *Backend) Close() error {
 
 	close(b.done)
 
-	err := b.conn.Close()
+	err = b.conn.Close()
 	if err != nil {
 		return fmt.Errorf("mqtt: close conn: %w", err)
 	}
@@ -1077,7 +1193,8 @@ func decodeEnvelope(buf []byte) (string, []byte, error) {
 	typeName := string(append([]byte(nil), nameBytes...))
 
 	if len(payloadBytes) == 0 {
-		if err := checkEnvelopeBounds(typeName, nil); err != nil {
+		err := checkEnvelopeBounds(typeName, nil)
+		if err != nil {
 			return "", nil, err
 		}
 		return typeName, nil, nil
@@ -1085,7 +1202,8 @@ func decodeEnvelope(buf []byte) (string, []byte, error) {
 
 	payload := make([]byte, len(payloadBytes))
 	copy(payload, payloadBytes)
-	if err := checkEnvelopeBounds(typeName, payload); err != nil {
+	err := checkEnvelopeBounds(typeName, payload)
+	if err != nil {
 		return "", nil, err
 	}
 

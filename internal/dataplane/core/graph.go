@@ -211,7 +211,8 @@ func addGraphRecord[V any](g *Graph, m map[GID]V, gid GID, info V, validate func
 		return fmt.Errorf("core: %s %s: %w", op, gid.String(), err)
 	}
 	g.mu.Lock()
-	if _, exists := m[gid]; exists {
+	_, exists := m[gid]
+	if exists {
 		g.mu.Unlock()
 		return fmt.Errorf("core: %s %s: already exists", op, gid.String())
 	}
@@ -274,7 +275,8 @@ func (g *Graph) UpsertWriter(gid GID, info EntityInfo) error {
 // increments and the hook fires outside the lock.
 func (g *Graph) RemoveWriter(gid GID) bool {
 	g.mu.Lock()
-	if _, seen := g.writers[gid]; !seen {
+	_, seen := g.writers[gid]
+	if !seen {
 		g.mu.Unlock()
 		return false
 	}
@@ -333,7 +335,8 @@ func (g *Graph) UpsertReader(gid GID, info EntityInfo) error {
 // and the hook fires outside the lock.
 func (g *Graph) RemoveReader(gid GID) bool {
 	g.mu.Lock()
-	if _, seen := g.readers[gid]; !seen {
+	_, seen := g.readers[gid]
+	if !seen {
 		g.mu.Unlock()
 		return false
 	}
@@ -392,7 +395,8 @@ func (g *Graph) UpsertService(gid GID, info ServiceInfo) error {
 // and the hook fires outside the lock.
 func (g *Graph) RemoveService(gid GID) bool {
 	g.mu.Lock()
-	if _, seen := g.services[gid]; !seen {
+	_, seen := g.services[gid]
+	if !seen {
 		g.mu.Unlock()
 		return false
 	}
@@ -477,7 +481,8 @@ func (g *Graph) UpsertParticipant(gid GID, info ParticipantInfo) error {
 // own explicit remove, so a late joiner still replays them.
 func (g *Graph) RemoveParticipant(gid GID) bool {
 	g.mu.Lock()
-	if _, seen := g.participants[gid]; !seen {
+	_, seen := g.participants[gid]
+	if !seen {
 		g.mu.Unlock()
 		return false
 	}
@@ -526,7 +531,8 @@ func DemangleTopicName(ddsTopic string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("core: demangle topic: %w", err)
 	}
-	if ros, handled, err := demanglePrefixedTopic(trimmed, ddsTopic); err != nil || handled {
+	ros, handled, err := demanglePrefixedTopic(trimmed, ddsTopic)
+	if err != nil || handled {
 		return ros, err
 	}
 	return demangleBareTopic(trimmed), nil
@@ -867,7 +873,8 @@ func (g *Graph) ReportParticipantAlive(gid GID, info ParticipantInfo, seq uint64
 		return fmt.Errorf("core: report alive %s expiry overflow", gid.String())
 	}
 	g.mu.Lock()
-	if live, seen := g.liveness[gid]; seen && seq <= live.seq {
+	live, seen := g.liveness[gid]
+	if seen && seq <= live.seq {
 		g.mu.Unlock()
 		return nil
 	}

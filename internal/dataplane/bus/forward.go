@@ -31,5 +31,8 @@ func ForwardOnce(ctx context.Context, src, dst Backend) (IncomingMessage, error)
 // only on context cancellation, a nil backend, or a take/publish
 // failure, each reported as an error naming the failed leg.
 func ForwardLoop(ctx context.Context, src, dst Backend) error {
-	return fmt.Errorf("bus: forward loop: %w", dataplane.ForwardLoop(ctx, src, dst))
+	// The inner loop never returns nil (see its contract above), so its
+	// error is always wrapped; there is no nil case to guard.
+	err := dataplane.ForwardLoop(ctx, src, dst)
+	return fmt.Errorf("bus: forward loop: %w", err)
 }

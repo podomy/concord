@@ -293,21 +293,33 @@ func NewPairedLivelinessTracker(topic, writer string, kind LivelinessPolicy, off
 
 // Topic returns the tracked topic name.
 func (t *LivelinessTracker) Topic() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	return t.topic
 }
 
 // Writer returns the tracked writer name.
 func (t *LivelinessTracker) Writer() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	return t.writer
 }
 
 // Kind returns the tracked liveliness kind.
 func (t *LivelinessTracker) Kind() LivelinessPolicy {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	return t.kind
 }
 
 // Lease returns the enforced lease duration.
 func (t *LivelinessTracker) Lease() Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	return t.lease
 }
 
