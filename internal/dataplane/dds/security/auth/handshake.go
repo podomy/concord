@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +25,12 @@ var (
 	ErrWrongState = errors.New("auth: wrong state")
 	// ErrSelfauth7 reports a handshake message from the local identity.
 	ErrSelfauth7 = errors.New("auth: self handshake")
+	// ErrHandshakeInProgress reports StartInitiator refused because a
+	// live handshake already occupies the session (request sent, reply
+	// sent awaiting final, or authenticated). Callers treat it as
+	// in-progress, not failure: the running handshake completes through
+	// the normal reply/final path.
+	ErrHandshakeInProgress = errors.New("auth: handshake in progress")
 )
 
 // SessionState names one per-peer handshake state.
@@ -322,14 +330,14 @@ func (m *Manager) checkRevoked(peerCert *x509.Certificate) error {
 }
 
 // identitySnapshot copies the identity material under lock.
-func (m *Manager) identitySnapshot() ([]byte, []byte, []byte, *ecdsa.PrivateKey, bool) {
+func (m *Manager) identitySnapshot() ([]byte, []byte, []byte, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	return append([]byte(nil), m.certDER...),
 		append([]byte(nil), m.permDoc...),
 		append([]byte(nil), m.pdata...),
-		m.signer, m.haveIdentity
+		m.haveIdentity
 }
 
 // MintAuthRequest mints one future challenge for the bootstrap token.
@@ -690,6 +698,76 @@ func checkPeerBindingauth7(stored, incoming []byte) error {
 	return nil
 }
 
+// isGUIDFormRemote reports whether remote is a parseable 24-hex GUID
+// prefix, the form the DDS driver passes as the session key.
+func isGUIDFormRemote(remote string) bool {
+	if len(remote) != 24 {
+		return false
+	}
+
+	decoded, err := hex.DecodeString(remote)
+
+	return err == nil && len(decoded) == 12
+}
+
+// checkRemoteCertGUIDauth7 binds a GUID-form remote to its certificate.
+//
+// Chain plus pdata binding alone let any CA-valid certificate pin a
+// session under a spoofed victim GUID prefix, wedging the legitimate
+// peer behind the attacker's pinned DH. When remote parses as a GUID
+// prefix the certificate adjusted GUID prefix must equal it; opaque
+// remotes (loopback and test labels) and empty certificates keep the
+// legacy path so explicitly unauthenticated handshakes still work.
+// The caller owns the failure disposition before any pinning.
+func checkRemoteCertGUIDauth7(remote string, certDER []byte) error {
+	if len(certDER) == 0 || !isGUIDFormRemote(remote) {
+		return nil
+	}
+
+	cert, err := ParseCertificatePEM(certDER)
+	if err != nil {
+		return fmt.Errorf("auth: remote certificate parse for GUID binding: %w", err)
+	}
+
+	prefix, err := AdjustedGUIDPrefix(cert)
+	if err != nil {
+		return fmt.Errorf("auth: remote GUID prefix: %w", err)
+	}
+
+	if !strings.EqualFold(hex.EncodeToString(prefix[:]), remote) {
+		return fmt.Errorf("auth: remote %s does not match certificate GUID: %w", remote, ErrHandshakeFailed)
+	}
+
+	return nil
+}
+
+// guardInitiatorLocked applies the StartInitiator session guards.
+//
+// The caller holds m.mu. Failed sessions are discarded in place so
+// the caller proceeds fresh; live ReqSent, RepSent, and Authenticated
+// sessions refuse with ErrHandshakeInProgress; Discovered and absent
+// sessions pass through untouched.
+func (m *Manager) guardInitiatorLocked(remote string) error {
+	existing, ok := m.sessions[remote]
+	if !ok {
+		return nil
+	}
+
+	switch existing.State {
+	case StateFailed:
+		clearSessionSecret(existing)
+		delete(m.sessions, remote)
+
+		return nil
+	case StateDiscovered:
+		return nil
+	case StateReqSent, StateRepSent, StateAuthenticated:
+		return fmt.Errorf("auth: start against %s in state %d: %w", remote, int(existing.State), ErrHandshakeInProgress)
+	default:
+		return fmt.Errorf("auth: start against %s in state %d: %w", remote, int(existing.State), ErrHandshakeInProgress)
+	}
+}
+
 // StartInitiator begins the initiator side against remote.
 //
 // Without identity material it fails closed by default per 9.3.2 and
@@ -697,10 +775,19 @@ func checkPeerBindingauth7(stored, incoming []byte) error {
 // unauthenticated loopback. Callers needing legacy loopback must opt in
 // via SetAllowUnauthenticated(true); production callers install
 // identity via SetIdentityMaterial instead.
+//
+// Session guards (simultaneous open): a live session in ReqSent,
+// RepSent, or Authenticated refuses with ErrHandshakeInProgress and is
+// never clobbered, so a reply already sent (with its DH2 and derived
+// secret) survives a racing initiator start and the final still
+// completes it. A Failed session is discarded and replaced so a
+// legitimate retry after a bad reply or forged token starts fresh
+// instead of wedging forever; only Discovered sessions (possibly
+// carrying future-challenge pins) and absent sessions proceed as-is.
 func (m *Manager) StartInitiator(remote string, now time.Time) (tokens.HandshakeRequestToken, uint64, error) {
 	var out tokens.HandshakeRequestToken
 
-	certDER, permDoc, pdata, _, _ := m.identitySnapshot()
+	certDER, permDoc, pdata, _ := m.identitySnapshot()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -709,14 +796,14 @@ func (m *Manager) StartInitiator(remote string, now time.Time) (tokens.Handshake
 		return out, 0, fmt.Errorf("auth: initiator without identity requires explicit unauthenticated loopback: %w", ErrHandshakeFailed)
 	}
 
-	session := m.sessionLocked(remote)
-	if session.State == StateFailed {
-		return out, 0, fmt.Errorf("auth: start against failed peer %s: %w", remote, ErrWrongState)
+	err := m.guardInitiatorLocked(remote)
+	if err != nil {
+		return out, 0, err
 	}
 
-	var challenge [32]byte
+	session := m.sessionLocked(remote)
 
-	var err error
+	var challenge [32]byte
 
 	if session.SentFCPresent {
 		challenge = session.SentFC
@@ -780,6 +867,27 @@ func (m *Manager) StartInitiator(remote string, now time.Time) (tokens.Handshake
 }
 
 // HandleRequest processes one initiator request on the replier side.
+//
+// Fixation resistance: the request identity (certificate chain,
+// permissions presence, and pdata GUID binding via
+// verifyRemoteIdentityauth7 plus verifyPeerPDataauth7) verifies BEFORE
+// any peer DH1, certificate, or challenge pins into the session. The
+// request token carries no signature in this implementation, so
+// possession of the certificate key proves only at the final step;
+// until then a spoofed request that fails identity verification must
+// leave no session residue, or one forged packet wedges the victim
+// remote in RepSent/Failed forever. Verification failures on a fresh
+// or discovered session therefore delete the session and return the
+// error; a legitimate retransmitted identical request still hits the
+// seen-set first (ErrStaleHandshake) so callers resend the cached
+// reply. A Failed session is discarded and re-verified from scratch
+// for the same reason. In RepSent (reply sent, awaiting final) a
+// fresh request carrying the SAME pinned certificate replaces the
+// pending handshake (fresh DH1/challenge2/secret): the certificate
+// binding is the identity anchor, DH material stays unproven until
+// the final signature, and replacement is what lets a peer that
+// reset after a bad reply retry successfully. A different or dropped
+// certificate in RepSent preserves the pending session untouched.
 func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestToken, inboundID uint64, now time.Time) (tokens.HandshakeReplyToken, uint64, error) {
 	var out tokens.HandshakeReplyToken
 
@@ -790,47 +898,44 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 		return out, 0, fmt.Errorf("auth: self request dropped: %w", errors.Join(ErrSelfauth7, ErrHandshakeFailed))
 	}
 
-	session := m.sessionLocked(remote)
-
-	_, seen := session.Seen[inboundID]
-	if seen {
-		return out, 0, fmt.Errorf("auth: replay request %d from %s: %w", inboundID, remote, ErrStaleHandshake)
-	}
-
-	if len(session.Seen) >= maxSeenHandshakeIDs {
-		return out, 0, m.failLocked(session, errTooManyHandshakeIDs)
-	}
-	session.Seen[inboundID] = struct{}{}
-
-	if session.State == StateFailed {
-		return out, 0, fmt.Errorf("auth: request from failed peer %s: %w", remote, ErrWrongState)
-	}
-	if session.State != StateDiscovered {
-		return out, 0, fmt.Errorf("auth: request in state %d from %s: %w", int(session.State), remote, ErrWrongState)
+	session, replace, serr := m.requestSessionLocked(remote, inboundID)
+	if serr != nil {
+		return out, 0, serr
 	}
 
 	err := m.checkRequestLocked(session, request)
 	if err != nil {
-		return out, 0, err
+		return out, 0, m.requestFailureLocked(remote, session, replace, "replacement request rejected, pending session preserved", err)
 	}
 
 	challenge2, err := NewChallenge()
 	if err != nil {
-		return out, 0, err
+		return out, 0, m.requestFailureLocked(remote, session, replace, "replacement challenge mint", err)
 	}
 
-	fresh, public, err := m.mintSessionPublicLocked(session)
+	fresh, err := m.auth.FreshEphemeral()
 	if err != nil {
-		return out, 0, err
+		return out, 0, m.requestFailureLocked(remote, session, replace, "replacement ephemeral mint", err)
+	}
+
+	public, err := fresh.PublicKey()
+	if err != nil {
+		return out, 0, m.requestFailureLocked(remote, session, replace, "replacement public key", err)
 	}
 
 	secret, err := fresh.SharedSecret(request.DH1)
 	if err != nil {
-		return out, 0, m.failLocked(session, err)
+		return out, 0, m.requestFailureLocked(remote, session, replace, "replacement secret derivation", err)
+	}
+
+	signature, err := m.signReplyLocked(request, public, challenge2)
+	if err != nil {
+		return out, 0, m.requestFailureLocked(remote, session, replace, "replacement reply sign", err)
 	}
 
 	msgID := m.nextMessageIDLocked()
 
+	session.localAuth = fresh
 	session.State = StateRepSent
 	session.Challenge1 = request.Challenge1
 	session.Challenge2 = challenge2
@@ -846,16 +951,17 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 	session.ReqPData = append([]byte(nil), request.ParticipantData...)
 	session.ReqDSign = request.SignAlgo
 	session.ReqKAgree = request.KeyAgreeAlgo
+	session.ReplyPerm = nil
+	session.ReplyPData = nil
+	session.ReplyDSign = ""
+	session.ReplyKAgree = ""
+	session.FailReason = ""
+	session.RecvFCPresent = false
 
 	var certDER []byte
 
 	if m.haveIdentity {
 		certDER = m.certDER
-	}
-
-	signature, err := m.signReplyLocked(session, request, public)
-	if err != nil {
-		return out, 0, m.failLocked(session, err)
 	}
 
 	out = tokens.HandshakeReplyToken{
@@ -874,70 +980,157 @@ func (m *Manager) HandleRequest(remote string, request tokens.HandshakeRequestTo
 	return out, msgID, nil
 }
 
+// requestSessionLocked selects the session a new request may use.
+//
+// The caller holds m.mu. It reports the session plus whether this is a
+// RepSent replacement (replace true); a non-nil error is ready to
+// return (replay, overflow, or wrong state). Seen ids record before
+// state dispatch exactly as before, so a retransmitted identical
+// request still reports ErrStaleHandshake and the caller resends the
+// cached reply instead of re-pinning. Failed sessions are discarded
+// here so the fresh verification path owns the retry. ReqSent and
+// Authenticated sessions refuse: an initiator-side session must not be
+// displaced by an inbound request.
+func (m *Manager) requestSessionLocked(remote string, inboundID uint64) (*Session, bool, error) {
+	existing, ok := m.sessions[remote]
+	if !ok {
+		session := m.sessionLocked(remote)
+		session.Seen[inboundID] = struct{}{}
+
+		return session, false, nil
+	}
+
+	_, seen := existing.Seen[inboundID]
+	if seen {
+		return nil, false, fmt.Errorf("auth: replay request %d from %s: %w", inboundID, remote, ErrStaleHandshake)
+	}
+
+	if len(existing.Seen) >= maxSeenHandshakeIDs {
+		return nil, false, m.failLocked(existing, errTooManyHandshakeIDs)
+	}
+	existing.Seen[inboundID] = struct{}{}
+
+	switch existing.State {
+	case StateFailed:
+		clearSessionSecret(existing)
+		delete(m.sessions, remote)
+
+		session := m.sessionLocked(remote)
+		session.Seen[inboundID] = struct{}{}
+
+		return session, false, nil
+	case StateRepSent:
+		return existing, true, nil
+	case StateDiscovered:
+		return existing, false, nil
+	case StateReqSent, StateAuthenticated:
+		return nil, false, fmt.Errorf("auth: request in state %d from %s: %w", int(existing.State), remote, ErrWrongState)
+	default:
+		return nil, false, fmt.Errorf("auth: request in state %d from %s: %w", int(existing.State), remote, ErrWrongState)
+	}
+}
+
+// dropSessionLocked deletes one session, zeroing its secret first.
+//
+// The caller holds m.mu. It is a no-op when the map no longer holds
+// that exact session pointer.
+func (m *Manager) dropSessionLocked(remote string, session *Session) {
+	current, ok := m.sessions[remote]
+	if !ok || current != session {
+		return
+	}
+
+	clearSessionSecret(session)
+	delete(m.sessions, remote)
+}
+
+// requestFailureLocked applies the HandleRequest failure disposition.
+//
+// The caller holds m.mu. Replacement requests preserve the pending
+// RepSent session and report ErrWrongState so callers drop without
+// resetting; fresh or discovered sessions delete entirely (fixation
+// resistance) and return the underlying verification error.
+func (m *Manager) requestFailureLocked(remote string, session *Session, replace bool, context string, err error) error {
+	if replace {
+		return fmt.Errorf("auth: %s: %w: %w", context, err, ErrWrongState)
+	}
+
+	m.dropSessionLocked(remote, session)
+
+	return err
+}
+
 // checkRequestPeerauth7 validates peer binding plus pdata for one request.
 //
-// The caller holds m.mu. It fails the session loudly on mismatch.
-func checkRequestPeerauth7(m *Manager, session *Session, request tokens.HandshakeRequestToken) error {
+// The caller holds m.mu. It returns the mismatch error without
+// failing the session: HandleRequest owns the failure disposition
+// (delete on fresh sessions, preserve on RepSent replacement).
+func checkRequestPeerauth7(session *Session, request tokens.HandshakeRequestToken) error {
 	err := checkPeerBindingauth7(session.PeerCertDER, request.IdentityCert)
 	if err != nil {
-		return m.failLocked(session, err)
+		return err
 	}
 
 	err = checkPeerBindingauth7(session.ReqCert, request.IdentityCert)
 	if err != nil {
-		return m.failLocked(session, err)
+		return err
 	}
 
 	err = verifyPeerPDataauth7(request.IdentityCert, request.ParticipantData)
 	if err != nil {
-		return m.failLocked(session, err)
+		return err
 	}
 
 	return nil
 }
 
-// checkRequestLocked validates one initiator request, failing the session.
+// checkRequestLocked validates one initiator request without touching
+// session state.
 //
-// The caller holds m.mu.
+// The caller holds m.mu and owns the failure disposition: HandleRequest
+// deletes fresh sessions on error (fixation resistance) and preserves
+// RepSent sessions. Checks run in order: future-challenge echo when
+// pinned, algorithm and curve agreement, DH1 presence, identity
+// presence, remote identity chain, GUID-form remote binding, then
+// certificate binding plus pdata prefix binding.
 func (m *Manager) checkRequestLocked(session *Session, request tokens.HandshakeRequestToken) error {
 	if session.RecvFCPresent {
 		err := VerifyChallengeEcho(session.RecvFC, request.Challenge1)
 		if err != nil {
-			return m.failLocked(session, err)
+			return err
 		}
 	}
 
 	err := CheckAlgorithm(request.KeyAgreeAlgo)
 	if err != nil {
-		return m.failLocked(session, err)
+		return err
 	}
 
 	want, werr := kagreeCurveID(m.auth.KAgreeName())
 	got, gerr := kagreeCurveID(request.KeyAgreeAlgo)
 	if werr != nil || gerr != nil || want != got {
-		err := fmt.Errorf("auth: request kagree %q not our group: %w", request.KeyAgreeAlgo, ErrHandshakeFailed)
-
-		return m.failLocked(session, err)
+		return fmt.Errorf("auth: request kagree %q not our group: %w", request.KeyAgreeAlgo, ErrHandshakeFailed)
 	}
 
 	if len(request.DH1) == 0 {
-		err := fmt.Errorf("auth: request without dh1: %w", ErrHandshakeFailed)
-
-		return m.failLocked(session, err)
+		return fmt.Errorf("auth: request without dh1: %w", ErrHandshakeFailed)
 	}
 
 	if m.haveIdentity && len(request.IdentityCert) == 0 {
-		err := fmt.Errorf("auth: secure request without c.id: %w", ErrHandshakeFailed)
-
-		return m.failLocked(session, err)
+		return fmt.Errorf("auth: secure request without c.id: %w", ErrHandshakeFailed)
 	}
 
 	err = verifyRemoteIdentityauth7(m, request.IdentityCert, request.Permissions, request.ParticipantData)
 	if err != nil {
-		return m.failLocked(session, err)
+		return err
 	}
 
-	return checkRequestPeerauth7(m, session, request)
+	err = checkRemoteCertGUIDauth7(session.Remote, request.IdentityCert)
+	if err != nil {
+		return err
+	}
+
+	return checkRequestPeerauth7(session, request)
 }
 
 // failLocked marks one session failed with a loud reason. It zeroes the
@@ -974,10 +1167,12 @@ var errTooManyHandshakeIDs = errors.New("auth: too many handshake ids")
 
 // signReplyLocked signs the reply content when identity is installed.
 //
-// The caller holds m.mu. Without identity it fails closed per 9.3.2:
-// HandshakeReply must carry a signature, and an unsigned reply must
-// never complete as authenticated.
-func (m *Manager) signReplyLocked(session *Session, request tokens.HandshakeRequestToken, dh2 []byte) ([]byte, error) {
+// The caller holds m.mu and passes the candidate challenge2 explicitly
+// so HandleRequest can sign before pinning anything into the session.
+// Without identity it fails closed per 9.3.2: HandshakeReply must
+// carry a signature, and an unsigned reply must never complete as
+// authenticated.
+func (m *Manager) signReplyLocked(request tokens.HandshakeRequestToken, dh2 []byte, challenge2 [32]byte) ([]byte, error) {
 	if !m.haveIdentity {
 		return nil, fmt.Errorf("auth: reply without identity material: %w", ErrHandshakeFailed)
 	}
@@ -1000,7 +1195,7 @@ func (m *Manager) signReplyLocked(session *Session, request tokens.HandshakeRequ
 		return nil, fmt.Errorf("auth: reply hash: %w", err)
 	}
 
-	content, err := ReplySignContent(hashC1, hashC2, request.Challenge1, session.Challenge2, request.DH1, dh2)
+	content, err := ReplySignContent(hashC1, hashC2, request.Challenge1, challenge2, request.DH1, dh2)
 	if err != nil {
 		return nil, err
 	}
@@ -1148,6 +1343,11 @@ func (m *Manager) verifyReplyLocked(session *Session, reply tokens.HandshakeRepl
 	}
 
 	err = verifyRemoteIdentityauth7(m, reply.IdentityCert, reply.Permissions, reply.ParticipantData)
+	if err != nil {
+		return err
+	}
+
+	err = checkRemoteCertGUIDauth7(session.Remote, reply.IdentityCert)
 	if err != nil {
 		return err
 	}
@@ -1383,6 +1583,23 @@ func (m *Manager) SharedSecret(remote string) ([]byte, error) {
 	return append([]byte(nil), session.Secret...), nil
 }
 
+// SessionState reports the handshake state for one peer.
+//
+// Drivers use it to tell a ReqSent initiator session from other
+// states without reaching into manager internals. The second result
+// reports whether a session exists for remote at all.
+func (m *Manager) SessionState(remote string) (SessionState, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	session, ok := m.sessions[remote]
+	if !ok {
+		return StateDiscovered, false
+	}
+
+	return session.State, true
+}
+
 // Validation returns the last validation result for one peer.
 func (m *Manager) Validation(remote string) ValidationResult {
 	m.mu.Lock()
@@ -1487,4 +1704,25 @@ func (m *Manager) Fail(remote, reason string) {
 	session.FailReason = reason
 	clearBytes(session.Secret)
 	session.Secret = nil
+}
+
+// ResetSession drops one peer session entirely, zeroing its secret.
+//
+// It is the recovery counterpart to Fail: drivers call it after a
+// reply/final verification failure and on participant eviction so a
+// legitimate retry or rejoin starts from a clean discovered state
+// instead of a permanently failed or authenticated-stale session.
+// Unknown remotes are a no-op. The seen-id set drops with the session,
+// so a retry may reuse message identities the old session consumed.
+func (m *Manager) ResetSession(remote string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	session, ok := m.sessions[remote]
+	if !ok {
+		return
+	}
+
+	clearSessionSecret(session)
+	delete(m.sessions, remote)
 }

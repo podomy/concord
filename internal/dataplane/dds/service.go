@@ -935,7 +935,12 @@ func publishServiceAfterWait(ctx context.Context, b *Backend, snap publishSnapsh
 // through the service endpoint path and announced synchronously before
 // DATA so single shot callers do not exit before matching. Empty routes
 // report ErrNoRoute for retry loops. Non plain payloads fail loudly
-// instead of falling back to framed topics. It holds publishMu for
+// instead of falling back to framed topics. Protected topics deny
+// fail-closed in publishPlainWithPorts: service payloads are plain CDR
+// by contract with foreign peers, and sealing them would change the
+// wire format those peers expect, so no sealed service path exists
+// here (framed topic publishes seal instead; see dispatchPublish).
+// It holds publishMu for
 // declare plus announce plus align, releases across waits, then re-locks
 // plus re-snapshots plus re-aligns before sending so concurrent service
 // plus topic publishes cannot flap the shared GUID and sequence.

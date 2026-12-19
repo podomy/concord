@@ -573,6 +573,22 @@ func (s *Suite) SetNegotiatedTransformKind(kind uint32) {
 	s.negotiatedKind = kind
 }
 
+// NegotiatedTransformKind returns the pinned negotiated crypto kind.
+//
+// Zero means no pin is set and the data path imposes no pin
+// constraint. Callers gate opened wire kinds against the pin
+// capability (see the backend wire-kind check).
+func (s *Suite) NegotiatedTransformKind() uint32 {
+	if s == nil {
+		return 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.negotiatedKind
+}
+
 // IdentityTrustPool returns the verified identity CA pool for handshake use.
 //
 // It triggers the verified load so split-CA pools populate before the
@@ -626,6 +642,74 @@ func (s *Suite) Enabled() bool {
 // IsAuthenticated reports whether one peer completed certificate validation.
 func (s *Suite) IsAuthenticated(identity string) bool {
 	return s.isAuthenticated(identity)
+}
+
+// EvictAuthenticated drops one peer's authenticated binding entirely.
+//
+// It removes the identity from the authenticated map plus both pinning
+// maps (boundCert and boundIdentity), including backend-mangled forms
+// (LocalID+">"+hex) whose canonical base matches, so a rejoining peer
+// must complete a fresh handshake and may re-authenticate even under
+// a rotated certificate. Participant eviction calls it alongside the
+// handshake Manager reset; leaving either side behind lets a stale
+// authentication outlive the eviction. Unknown identities are a no-op
+// and a nil suite tolerates the call.
+func (s *Suite) EvictAuthenticated(identity string) {
+	if s == nil {
+		return
+	}
+
+	base := canonicalIdentity(identity)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fingerprints := evictBoundCertLocked(s, identity, base)
+	deleteIdentityEntriesLocked(s.authenticated, identity, base)
+	evictBoundIdentityLocked(s, identity, base, fingerprints)
+}
+
+// identityNamesPeer reports whether a map key names the evicted peer
+// directly, by canonical base, or in backend-mangled form.
+func identityNamesPeer(key, identity, base string) bool {
+	return key == identity || key == base || canonicalIdentity(key) == base
+}
+
+// evictBoundCertLocked drops boundCert entries for one peer and
+// returns their certificate fingerprints. The caller holds s.mu.
+func evictBoundCertLocked(s *Suite, identity, base string) map[string]struct{} {
+	fingerprints := make(map[string]struct{})
+
+	for key, fingerprint := range s.boundCert {
+		if identityNamesPeer(key, identity, base) {
+			fingerprints[fingerprint] = struct{}{}
+			delete(s.boundCert, key)
+		}
+	}
+
+	return fingerprints
+}
+
+// deleteIdentityEntriesLocked drops map entries naming one peer.
+// The caller holds the owning lock.
+func deleteIdentityEntriesLocked[V any](entries map[string]V, identity, base string) {
+	for key := range entries {
+		if identityNamesPeer(key, identity, base) {
+			delete(entries, key)
+		}
+	}
+}
+
+// evictBoundIdentityLocked drops boundIdentity entries for one peer,
+// by fingerprint collected from boundCert or by bound value naming
+// the peer. The caller holds s.mu.
+func evictBoundIdentityLocked(s *Suite, identity, base string, fingerprints map[string]struct{}) {
+	for fingerprint, bound := range s.boundIdentity {
+		_, known := fingerprints[fingerprint]
+		if known || identityNamesPeer(bound, identity, base) {
+			delete(s.boundIdentity, fingerprint)
+		}
+	}
 }
 
 // ValidateDiscoveryTokens checks SPDP token presence per 7.4 and 9.3.2.
@@ -2427,10 +2511,16 @@ const (
 // origin-authentication kind needs a negotiated transform kind. When no
 // negotiated kind is pinned, the check uses the governance algorithm
 // allow-list as a proxy: protected kinds allow only when the rule lists
-// an AES-GCM transform and does not require origin authentication
-// (which the transform never wires). This still fails closed per
-// 10.5.3.1 - unknown or origin kinds deny, and an empty allow-list
-// denies protected traffic - without guessing a transform decision.
+// an AES-GCM transform. Origin variants satisfy under the same proxy
+// because the backend seals every path origin-bound (originAAD over
+// the sender GUID for SEC triples and SRTPS alike), so
+// SIGN_WITH_ORIGIN_AUTHENTICATION needs what SIGN needs and
+// ENCRYPT_WITH_ORIGIN_AUTHENTICATION needs what ENCRYPT needs. This
+// still fails closed per 10.5.3.1: unknown kinds deny outright, and an
+// empty allow-list denies protected traffic. GMAC signing still
+// requires a listed AES-GCM-family algorithm because the governance
+// vocabulary names no sign-only symmetric algorithm; an unlisted
+// family must not pass on a pinned GMAC kind either.
 // Pinned-kind enforcement lives in
 // transformKindSatisfiesGovernanceWithKindacc8; Suite methods consult
 // the pinned kind when set.
@@ -2439,7 +2529,7 @@ func transformKindSatisfiesGovernanceacc8(rule *access.DomainRule, topicRule *ac
 		return false
 	}
 
-	if access.RequiresOriginAuth(rule, topicRule) {
+	if !protectionKindsValid(rule, topicRule) {
 		return false
 	}
 
@@ -2463,15 +2553,19 @@ func transformKindSatisfiesGovernanceacc8(rule *access.DomainRule, topicRule *ac
 // transformKindSatisfiesGovernanceWithKindacc8 enforces exact kind mapping.
 //
 // Per 9.5.3 and 10.5.3, SIGN needs a sign-capable kind (GMAC or GCM)
-// and ENCRYPT needs an encrypt-capable kind (GCM only). Origin kinds
-// always deny. NONE needs no kind. Zero kind falls back to the
+// and ENCRYPT needs an encrypt-capable kind (GCM only). Origin
+// variants map to their base needs (see governanceNeeds) because the
+// backend always origin-binds its seals, so a GMAC kind satisfies
+// SIGN_WITH_ORIGIN_AUTHENTICATION and a GCM kind satisfies
+// ENCRYPT_WITH_ORIGIN_AUTHENTICATION. Unknown kinds deny for every
+// pinned kind. NONE needs no kind. Zero kind falls back to the
 // allow-list proxy so callers without negotiation keep fail-closed
 // behavior.
 func transformKindSatisfiesGovernanceWithKindacc8(rule *access.DomainRule, topicRule *access.TopicRule, kind uint32) bool {
 	if rule == nil {
 		return false
 	}
-	if access.RequiresOriginAuth(rule, topicRule) {
+	if !protectionKindsValid(rule, topicRule) {
 		return false
 	}
 	needsSign, needsEncrypt := governanceNeeds(rule, topicRule)
@@ -2507,6 +2601,12 @@ func isEncryptCapableKind(kind uint32) bool {
 }
 
 // governanceNeeds reports whether any channel needs SIGN or ENCRYPT.
+//
+// Origin variants share their base kind needs: the backend
+// origin-binds every seal, so SIGN_WITH_ORIGIN_AUTHENTICATION needs
+// signing exactly like SIGN and ENCRYPT_WITH_ORIGIN_AUTHENTICATION
+// needs encrypting exactly like ENCRYPT. Callers deny unknown kinds
+// via protectionKindsValid before consulting these needs.
 func governanceNeeds(rule *access.DomainRule, topicRule *access.TopicRule) (needSign, needEncrypt bool) {
 	kinds := []string{rule.DiscoveryProtection, rule.LivelinessProtection, rule.RTPSProtection}
 	if topicRule != nil {
@@ -2515,22 +2615,46 @@ func governanceNeeds(rule *access.DomainRule, topicRule *access.TopicRule) (need
 
 	for _, kind := range kinds {
 		switch kind {
-		case access.ProtectionSign:
+		case access.ProtectionSign, access.ProtectionSignWithOrigin:
 			needSign = true
-		case access.ProtectionEncrypt:
+		case access.ProtectionEncrypt, access.ProtectionEncryptWithOrigin:
 			needSign = true
 			needEncrypt = true
 		case access.ProtectionNone, "":
 		default:
-			// Unknown kinds are handled by RequiresOriginAuth or proxy
-			// deny paths; treat any other non-NONE kind as needing both
-			// to stay fail-closed.
+			// Unknown kinds deny via protectionKindsValid; treat any
+			// other non-NONE kind as needing both to stay fail-closed
+			// if a caller ever skips that check.
 			needSign = true
 			needEncrypt = true
 		}
 	}
 
 	return needSign, needEncrypt
+}
+
+// protectionKindsValid reports whether every governed kind is in the vocabulary.
+//
+// Empty kinds count as unset (NONE-equivalent) like the other
+// checks. Any unknown kind denies, so a typoed or future protection
+// kind can never ride a permissive pinned transform through.
+func protectionKindsValid(rule *access.DomainRule, topicRule *access.TopicRule) bool {
+	kinds := []string{rule.DiscoveryProtection, rule.LivelinessProtection, rule.RTPSProtection}
+	if topicRule != nil {
+		kinds = append(kinds, topicRule.MetadataProtection, topicRule.DataProtection)
+	}
+
+	for _, kind := range kinds {
+		if kind == "" {
+			continue
+		}
+
+		if !access.ValidProtectionKind(kind) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // ruleListsGCMTransform reports whether the rule allows an AES-GCM transform.
@@ -2557,7 +2681,8 @@ func protectionRequiresTransform(kind string) bool {
 //
 // When a negotiated kind is pinned via SetNegotiatedTransformKind it
 // enforces exact SIGN versus ENCRYPT mapping; otherwise the allow-list
-// proxy applies.
+// proxy applies. Origin-authentication variants follow their base
+// kind mapping because backend seals are always origin-bound.
 func (s *Suite) transformSatisfies(rule *access.DomainRule, topicRule *access.TopicRule) bool {
 	var kind uint32
 	if s != nil {
@@ -2585,10 +2710,10 @@ func (s *Suite) tryAllowParticipant(peer PeerDescriptor, props ParticipantProper
 		return false
 	}
 
-	if access.RequiresOriginAuth(rule, nil) {
-		return false
-	}
-
+	// Origin-authentication variants pass here when the transform
+	// satisfies governance: backend seals always origin-bind, so
+	// transformSatisfies maps them to their base SIGN or ENCRYPT
+	// needs and still denies unknown kinds outright.
 	if !s.transformSatisfies(rule, nil) {
 		return false
 	}
@@ -2662,10 +2787,9 @@ func (s *Suite) tryAllowEndpoint(peer PeerDescriptor, topic string, isReader boo
 		return false
 	}
 
-	if access.RequiresOriginAuth(rule, topicRule) {
-		return false
-	}
-
+	// Origin variants follow transformSatisfies (see the participant
+	// gate above); unauthenticated peers still deny below because
+	// origin kinds are not NONE.
 	if !s.transformSatisfies(rule, topicRule) {
 		return false
 	}
@@ -2751,10 +2875,8 @@ func (s *Suite) verifiedLocalRuleGrant(domainID uint32) (*access.DomainRule, *ac
 		return nil, nil, false
 	}
 
-	if access.RequiresOriginAuth(rule, nil) {
-		return nil, nil, false
-	}
-
+	// Origin variants follow transformSatisfies, which maps them to
+	// their base needs and denies unknown kinds (see tryAllowParticipant).
 	if !s.transformSatisfies(rule, nil) {
 		return nil, nil, false
 	}
@@ -2803,10 +2925,7 @@ func (s *Suite) allowLocalTopicRuleacc8Scoped(rule *access.DomainRule, grant *ac
 		return false
 	}
 
-	if access.RequiresOriginAuth(rule, topicRule) {
-		return false
-	}
-
+	// Origin variants follow transformSatisfies (see tryAllowParticipant).
 	if !s.transformSatisfies(rule, topicRule) {
 		return false
 	}
@@ -2845,8 +2964,9 @@ func (s *Suite) tryAllowLocalEndpointacc8Scoped(identity, topic string, isReader
 //
 // It returns false when documents are unverified so legacy refusal
 // classes stay untouched. When verified, it names the missing domain
-// rule, algorithm mismatch, authentication gap, or grant gap with the
-// matching refusal class per INV-1, INV-4, and INV-8.
+// rule, unsatisfied transform, algorithm mismatch, authentication
+// gap, or grant gap with the matching refusal class per INV-1, INV-4,
+// and INV-8.
 func (s *Suite) verifiedDenyParticipant(peer PeerDescriptor, props ParticipantProperties) (RefusalClass, string, bool) {
 	gov, perms, _, ok, _ := s.verifiedState()
 	if !ok || gov == nil || perms == nil {
@@ -2858,8 +2978,11 @@ func (s *Suite) verifiedDenyParticipant(peer PeerDescriptor, props ParticipantPr
 		return RefusalNoHandshake, "participant domain has no governance rule", true
 	}
 
-	if access.RequiresOriginAuth(rule, nil) {
-		return RefusalIncompleteMaterial, "participant domain requires origin authentication, unsupported", true
+	// Origin variants deny here only through the transform gate:
+	// unlisted AES-GCM or an incapable pinned kind (or an unknown
+	// protection kind) leaves tryAllowParticipant denied above.
+	if !s.transformSatisfies(rule, nil) {
+		return RefusalIncompleteMaterial, "participant governance transform not satisfied by negotiated kind or allow list", true
 	}
 
 	if algorithmGated(peer) && !algorithmAllowed(rule, props.KeyExchangeAlgorithm) {
@@ -2903,7 +3026,7 @@ func (s *Suite) verifiedDenyEndpoint(peer PeerDescriptor, topic string, isReader
 		return RefusalUnknownAlgorithm, "endpoint algorithm not in governance allow list", true
 	}
 
-	class, reason, decided := denyEndpointOrigin(rule, topic)
+	class, reason, decided := s.denyEndpointTransform(rule, topic)
 	if decided {
 		return class, reason, true
 	}
@@ -2930,19 +3053,23 @@ func (s *Suite) verifiedDenyEndpoint(peer PeerDescriptor, topic string, isReader
 	return RefusalNoHandshake, "endpoint " + direction + " topic not covered by permissions grant", true
 }
 
-// denyEndpointOrigin refuses origin-auth topics before auth checks.
+// denyEndpointTransform refuses endpoints whose governance transform
+// is unsatisfied, before auth checks.
 //
-// It returns decided false when the topic rule is present and needs no
-// origin authentication, letting the caller continue to authentication
-// and grant checks.
-func denyEndpointOrigin(rule *access.DomainRule, topic string) (RefusalClass, string, bool) {
+// It returns decided false when the topic rule is present and its
+// transform satisfies governance, letting the caller continue to
+// authentication and grant checks. Origin-authentication variants
+// reach this gate only through transformSatisfies: backend seals
+// always origin-bind, so they map to their base SIGN or ENCRYPT needs,
+// while unknown kinds and unlisted transforms still deny here.
+func (s *Suite) denyEndpointTransform(rule *access.DomainRule, topic string) (RefusalClass, string, bool) {
 	topicRule := access.FindTopicRule(rule, topic)
 	if topicRule == nil {
 		return RefusalNoHandshake, "endpoint topic has no governance rule", true
 	}
 
-	if access.RequiresOriginAuth(rule, topicRule) {
-		return RefusalIncompleteMaterial, "endpoint topic requires origin authentication, unsupported", true
+	if !s.transformSatisfies(rule, topicRule) {
+		return RefusalIncompleteMaterial, "endpoint governance transform not satisfied by negotiated kind or allow list", true
 	}
 
 	return "", "", false

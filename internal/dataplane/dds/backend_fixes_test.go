@@ -198,7 +198,7 @@ func TestDispatchFramedRequiresMatchingReader(t *testing.T) {
 	}
 	msg := dataplane.OutgoingMessage{TopicName: topic, TypeName: "std_msgs__msg__String", TypeHash: StringTypeHash, Payload: []byte{0xFF, 0xFE, 0xFD}}
 	backend.publishMu.Lock()
-	err := backend.dispatchFramedPublish(context.Background(), msg, snap, incompatible, snap.publisher.GUID(), ports)
+	err := backend.dispatchFramedPublish(context.Background(), msg, snap, incompatible, ports)
 	if err == nil || !errors.Is(err, ErrNoRoute) {
 		// dispatchFramedPublish unlocks on the gate path; only unlock on success path here.
 		// On error the lock is already released, so do not double-unlock.
@@ -348,7 +348,10 @@ func TestSecureIngressRejectsTampered(t *testing.T) {
 	key := bytes.Repeat([]byte{0x0c}, 32)
 	salt := bytes.Repeat([]byte{0x0d}, 32)
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0x01, 0x02}}
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 	sessionKey := mustSECSessionKey(t, key, salt, 1)
 	var origin [16]byte
 	origin[0] = 0xE5

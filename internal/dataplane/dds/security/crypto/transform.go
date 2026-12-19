@@ -485,26 +485,28 @@ func (t *Transform) SeenCount() int {
 	return len(t.seen)
 }
 
-// INTERFACE REQUEST: origin AAD binds the sender GUID into the GCM
-// additional data so a ciphertext cut from one origin cannot verify
-// under another. This package already carries headerBytes plus aad
-// through Encode and Decode, but the submessage paths in backend.go
-// and spdp.go (not this package) currently seal and open with an
-// empty AAD. Proposed exact design for the owning batch:
-// func originAADcry9(origin [16]byte, headerBytes, externalAAD []byte) []byte
-// returning origin[:] plus headerBytes plus externalAAD, then
-// backend.go secWrapSubmessage calls gcm.Seal with originAADcry9 as
-// the aad, and secUnwrapSplit plus secOpenEncryptedBody plus
-// secVerifySignedBody call gcm.Open with the same originAADcry9.
-// Origin comes from the SEC_PREFIX sender key lookup, never from the
-// body. Mismatched origins fail closed inside GCM Open.
+// NOTE: origin AAD binds the sender GUID into the GCM additional
+// data so a ciphertext cut from one origin cannot verify under
+// another. This package carries headerBytes plus aad through Encode
+// and Decode, and the submessage paths in backend.go and
+// security_wire_compat.go (not this package) apply the same
+// construction: originAAD(origin, headerBytes) returns origin[:]
+// plus headerBytes, secWrapSubmessageWithOrigin
+// and secUnwrapSplitWithOrigin seal and open with it, and origin comes
+// from the sender key lookup (header prefix plus writer or
+// participant entity), never from the body. Mismatched origins fail
+// closed inside GCM Open. The prefix-only secWrapSubmessage and
+// secUnwrapTriple helpers remain for wire-compat vectors only.
 //
-// INTERFACE REQUEST: SRTPS egress protects whole RTPS messages with
+// NOTE: SRTPS egress protects whole RTPS messages with
 // SRTPS_PREFIX plus body plus SRTPS_POSTFIX, distinct from the
-// submessage SEC_PREFIX triple this package models. Proposed exact
-// design for the owning batch in backend.go:
-// func secWrapSRTPSmessagecry9(kind, transformID, session uint32, suffix uint64, sessionKey, plainMessage []byte) ([]byte, error)
-// sealing the full framed RTPS message with originAADcry9 as aad,
-// and func secUnwrapSRTPSmessagecry9(framedMessage []byte, lookup func(transformID, session uint32) (key, salt []byte, err error), origin [16]byte) ([]byte, error)
-// opening it. Session keys derive via DeriveSessionKey as today. Do
-// not touch backend.go or spdp.go from this package.
+// submessage SEC_PREFIX triple this package models. The owning
+// implementation lives in security_wire_compat.go:
+// secWrapSRTPSMessage(kind, transformID, session uint32, suffix
+// uint64, sessionKey []byte, origin [16]byte, inner []byte) seals the
+// post-header submessage region with originAAD as aad (GMAC verbatim
+// under a tag, GCM into one SEC_BODY), and secUnwrapSRTPSMessage
+// opens it. Session keys derive via DeriveSessionKey as today. The
+// backend SRTPS choke (wrapSRTPSForEgress) and the SPDP route branch
+// (spdpRoutePayload) wire those helpers into protected datagram
+// sends, plain bootstrap SPDP copies excepted.

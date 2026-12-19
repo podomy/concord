@@ -1486,7 +1486,13 @@ func (b *Backend) applyRemoteGaps(guid WriterGUID, seqs []uint64) {
 }
 
 // buildRepairMessage wraps one stored payload in DATA with its original seq plus one HEARTBEAT. First
-// and last come from history so evicted prefix is not claimed.
+// and last come from history so evicted prefix is not claimed. History
+// stores the plain payload (see sendSecureTriple), so under an enabled
+// suite both subs reseal fresh via sealSubsForWriter: each rides in its
+// own SEC triple because the receiver opens one inner submessage per
+// triple and would drop the whole datagram over a plain trailing
+// HEARTBEAT. Sealing failures return an error instead of falling back
+// to plain.
 func (b *Backend) buildRepairMessage(
 	guid WriterGUID,
 	payload []byte,
@@ -1544,9 +1550,17 @@ func (b *Backend) buildRepairMessage(
 		Body:  beat.Encode(true),
 	}
 
+	subs, err := b.sealSubsForWriter(guid, []rtps.RawSubmessage{raw, hbRaw})
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dds: repair seal: %w",
+			err,
+		)
+	}
+
 	msg, err := rtps.EncodeMessage(
 		header,
-		[]rtps.RawSubmessage{raw, hbRaw},
+		subs,
 	)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1558,8 +1572,53 @@ func (b *Backend) buildRepairMessage(
 	return msg, nil
 }
 
+// buildRepairFragMessage wraps one stored fragment in DATA_FRAG for
+// repair, sealing it via sealSubsForWriter when governance requires a
+// transform.
+//
+// The receiver reassembles from verified submessages only: after
+// resolveProtectedSubs opens the triple, the plain DATA_FRAG inner
+// routes to handleDataFrag behind its authenticateSender gate, so a
+// sealed fragment repairs exactly like a verified plain one. Sealing
+// failures return an error instead of falling back to plain fragments
+// the protected receiver would drop whole anyway.
+func (b *Backend) buildRepairFragMessage(guid WriterGUID, seq uint64, fragNum, total uint32, fragmentSize uint16, sampleSize uint32, fragData []byte) ([]byte, error) {
+	msg, err := b.buildFragMessage(guid, seq, fragNum, total, fragmentSize, sampleSize, fragData)
+	if err != nil {
+		return nil, err
+	}
+
+	header, subs, err := rtps.DecodeMessage(msg, nil)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dds: repair frag decode: %w",
+			err,
+		)
+	}
+
+	subs, err = b.sealSubsForWriter(guid, subs)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dds: repair frag seal: %w",
+			err,
+		)
+	}
+
+	encoded, err := rtps.EncodeMessage(header, subs)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dds: repair frag encode: %w",
+			err,
+		)
+	}
+
+	return encoded, nil
+}
+
 // sendRepairFrags re-emits one stored sample larger than a single DATA as
-// an ordered DATA_FRAG run plus a terminal heartbeat for that seq. It
+// an ordered DATA_FRAG run plus a terminal heartbeat for that seq, each
+// sealed via buildRepairFragMessage / buildHeartbeatMessage when
+// governance requires it. It
 // mirrors sendPlainFragRun plus the repair heartbeat so a reliable reader
 // reassembles the sample and advances past it. Frags pace like the initial
 // send so a repair does not recreate the burst the pacing removes.
@@ -1579,7 +1638,7 @@ func (b *Backend) sendRepairFrags(ctx context.Context, guid WriterGUID, seq uint
 	}
 	for fragNum := uint32(1); fragNum <= total; fragNum++ {
 		fragData := fragSlice(payload, fragNum, total, fragmentSize)
-		msg, err := b.buildFragMessage(guid, seq, fragNum, total, fragmentSize, sampleSize, fragData)
+		msg, err := b.buildRepairFragMessage(guid, seq, fragNum, total, fragmentSize, sampleSize, fragData) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 		if err != nil {
 			return err
 		}
@@ -1591,7 +1650,7 @@ func (b *Backend) sendRepairFrags(ctx context.Context, guid WriterGUID, seq uint
 			return fmt.Errorf("dds: repair frag pacing ended: %w", ctx.Err())
 		}
 	}
-	hb, err := b.buildHeartbeatMessage(guid, seq)
+	hb, err := b.buildHeartbeatMessage(guid, seq) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 	if err != nil {
 		return err
 	}
@@ -1599,7 +1658,10 @@ func (b *Backend) sendRepairFrags(ctx context.Context, guid WriterGUID, seq uint
 }
 
 // buildGapMessage wraps one GAP plus one HEARTBEAT for a missing seq. It tells a reliable reader to
-// skip seq it will never receive because history evicted it.
+// skip seq it will never receive because history evicted it. Under an
+// enabled suite both subs seal via sealSubsForWriter when governance
+// requires it; the receiver plain-topic gate would otherwise drop the
+// whole datagram.
 func (b *Backend) buildGapMessage(
 	guid WriterGUID,
 	gapStart uint64,
@@ -1653,9 +1715,17 @@ func (b *Backend) buildGapMessage(
 		Body:  beat.Encode(true),
 	}
 
+	subs, err := b.sealSubsForWriter(guid, []rtps.RawSubmessage{gapRaw, hbRaw})
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dds: gap seal: %w",
+			err,
+		)
+	}
+
 	msg, err := rtps.EncodeMessage(
 		header,
-		[]rtps.RawSubmessage{gapRaw, hbRaw},
+		subs,
 	)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1813,7 +1883,9 @@ func (b *Backend) buildAckMessage(
 // participant has none yet, since NACKs during discovery must still go
 // out. Fallback broadcasts are rate limited per writer to one per
 // fallbackAckInterval; direct-route sends stay unlimited. Failures return
-// loudly so callers count them.
+// loudly so callers count them. Plain ACKNACK egress passes the
+// checkUserControlEgressAllowed gate; under RTPS protection the
+// sendToPortsHosts SRTPS choke seals it instead of denying here.
 func (b *Backend) sendUserAckNack(ctx context.Context, remote WriterGUID, reader rtps.EntityID, base uint64, numBits uint32, bitmap []uint32) error {
 	if base == 0 {
 		return fmt.Errorf("dds: user nack base 0: %w", ErrInvalidFrame)
@@ -1860,7 +1932,7 @@ func (b *Backend) sendUserAckNack(ctx context.Context, remote WriterGUID, reader
 		return fmt.Errorf("dds: user nack without transport: %w", ErrDataPathNotWired)
 	}
 
-	msg, err := b.buildAckMessage(remote, reader, base, numBits, bitmap)
+	msg, err := b.buildGatedAckMessage(remote, reader, base, numBits, bitmap)
 	if err != nil {
 		return err
 	}
@@ -1911,6 +1983,86 @@ func (b *Backend) shouldRateLimitFallback(remote WriterGUID, now time.Time) bool
 	return limited
 }
 
+// buildGatedAckMessage builds one ACKNACK datagram and passes the
+// plain-egress gate before it may leave.
+//
+// Building and gating share one helper so sendUserAckNack keeps its
+// route and rate-limit flow in one place.
+func (b *Backend) buildGatedAckMessage(remote WriterGUID, reader rtps.EntityID, base uint64, numBits uint32, bitmap []uint32) ([]byte, error) {
+	msg, err := b.buildAckMessage(remote, reader, base, numBits, bitmap)
+	if err != nil {
+		return nil, err
+	}
+
+	err = b.checkUserControlEgressAllowed(msg)
+	if err != nil {
+		return nil, err
+	}
+
+	return msg, nil
+}
+
+// checkUserControlEgressAllowed gates one plain user-control datagram
+// before it leaves.
+//
+// Sealed datagrams (per-submessage SEC triples from the repair and
+// heartbeat builders) pass. Plain datagrams pass only when discovery
+// governance allows plain control traffic, mirroring the receiver
+// plain-ingress gate for ACKNACK and HEARTBEAT/GAP. Whole-message RTPS
+// protection is exempt here because the sendToPortsHosts choke seals
+// the datagram under SRTPS exactly once (wrapSRTPSForEgress): denying
+// it here would break ACKNACK under RTPS protection even with keys
+// installed. Denied sends log sampled and return the governance error
+// so callers count the drop instead of leaking plain control bytes the
+// protected receiver would refuse anyway. Undecodable datagrams pass
+// through untouched: the SRTPS choke and the receiver both fail closed
+// on them downstream.
+func (b *Backend) checkUserControlEgressAllowed(msg []byte) error {
+	if !b.secureEnabled() {
+		return nil
+	}
+
+	_, subs, err := rtps.DecodeMessage(msg, nil)
+	if err != nil {
+		return nil //nolint:nilerr // undecodable datagrams fail closed downstream (SRTPS choke and receiver decode), so the gate passes them through untouched
+	}
+
+	for _, sub := range subs {
+		if sub.ID == secPrefixID || sub.ID == SecuredSubmessageSRTPSPrefix {
+			return nil
+		}
+	}
+
+	suite := b.plainEgressSuite()
+	if suite == nil {
+		return nil
+	}
+
+	b.mu.RLock()
+	domain := b.domainID
+	b.mu.RUnlock()
+
+	pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+	if err != nil {
+		sampleDropLog("dds: user control egress denied without verified participant governance")
+
+		return fmt.Errorf("dds: user control egress without verified participant governance: %w", err)
+	}
+
+	if protectionRequiresTransform(pcfg.RTPSProtection) {
+		return nil
+	}
+
+	err = b.checkDiscoveryEgressAllowed(domain)
+	if err != nil {
+		sampleDropLog("dds: user control plain egress refused by governance, datagram dropped")
+
+		return err
+	}
+
+	return nil
+}
+
 // sendUserControl fanouts one control datagram to all routes best effort.
 func (b *Backend) sendUserControl(
 	ctx context.Context,
@@ -1922,6 +2074,11 @@ func (b *Backend) sendUserControl(
 			"dds: user control context: %w",
 			err,
 		)
+	}
+
+	err = b.checkUserControlEgressAllowed(msg)
+	if err != nil {
+		return err
 	}
 
 	ports, uni := b.snapshotRoutesAndUnicast()
@@ -2041,7 +2198,7 @@ func (b *Backend) repairOneSeq(
 		if fragNeedsSplit(uint32(len(payload))) { //nolint:gosec // G115: repair history holds at most tens of MiB, fits uint32
 			return b.sendRepairFrags(ctx, guid, seq, payload)
 		}
-		msg, err := b.buildRepairMessage(
+		msg, err := b.buildRepairMessage( //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 			guid,
 			payload,
 			seq,
@@ -2060,7 +2217,7 @@ func (b *Backend) repairOneSeq(
 		return nil
 	}
 
-	msg, err := b.buildGapMessage(
+	msg, err := b.buildGapMessage( //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 		guid,
 		seq,
 		first,
@@ -2327,7 +2484,7 @@ func (b *Backend) sendFragMissGap(ctx context.Context, guid WriterGUID, seq, fir
 	if last == 0 || seq == 0 || seq > last {
 		return
 	}
-	msg, err := b.buildGapMessage(guid, seq, first, last)
+	msg, err := b.buildGapMessage(guid, seq, first, last) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 	if err != nil {
 		b.bumpDemuxError()
 		log.Printf("dds: demux frag repair gap build: %v", err)
@@ -2432,7 +2589,7 @@ func (b *Backend) sendGapRange(ctx context.Context, guid WriterGUID, first, last
 
 // sendOneBoundZeroGap sends one GAP and reports whether to continue.
 func (b *Backend) sendOneBoundZeroGap(ctx context.Context, guid WriterGUID, seq, first, last uint64) bool {
-	msg, err := b.buildGapMessage(guid, seq, first, last)
+	msg, err := b.buildGapMessage(guid, seq, first, last) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 	if err != nil {
 		b.bumpDemuxError()
 		log.Printf("dds: demux repair bound-zero gap build: %v", err)

@@ -7,6 +7,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/x509"
 	"fmt"
+	"io"
+	"os"
+	"strings"
 	"time"
 
 	ddssecurity "github.com/podomy/concord/internal/dataplane/dds/security"
@@ -195,6 +198,26 @@ func (b *Backend) InstallSecureIdentity(certDER, permDoc, privPEM []byte, caSubj
 	return nil
 }
 
+// SecureGUIDPrefix returns the certificate-derived GUID prefix
+// recorded by InstallSecureIdentity.
+//
+// The second result reports whether a secure identity was installed
+// (secureGUIDSet): tolerance backends and nil receivers return false
+// with the zero prefix. Callers embedding two secure backends (the
+// daemon hint and discovery planes) compare these prefixes at
+// startup, because two backends sharing one identity certificate
+// derive the same prefix and collide on the wire.
+func (b *Backend) SecureGUIDPrefix() ([12]byte, bool) {
+	if b == nil {
+		return [12]byte{}, false
+	}
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	return b.secureGUIDPrefix, b.secureGUIDSet
+}
+
 // applySecureIdentityToLocalLocked arms secure SPDP announces on one
 // local participant from the stored identity material.
 //
@@ -284,19 +307,56 @@ func checkSecureIdentityMaterial(cert *x509.Certificate, privPEM []byte) error {
 	return nil
 }
 
-// checkPlainEgressAllowed fails closed when governance protects the topic.
+// checkPlainEgressAllowed fails closed when governance protects the topic
+// at the submessage or discovery scope.
 //
-// Per 10.5.3.1, SIGN/ENCRYPT protection kinds must drive transform, never
-// plain DATA. Full SRTPS/SUBMESSAGE egress is an interface request (no
-// session keys are negotiated on the plain publish path), so protected
-// topics deny plain egress loudly with ErrSecuredTransformUnavailable
-// instead of sending plain. Open topics with NONE/NONE allow plain.
-// Unverified governance also denies plain: unknown protection must not
-// downgrade to plaintext. Discovery, liveliness, and RTPS protections
-// also deny plain DATA: an RTPS message carrying plain DATA leaks even
-// when topic data plus metadata are NONE, so the DATA path checks the
-// participant domain rule as well as the topic rule by design.
+// Per 10.5.3.1, SIGN/ENCRYPT data, metadata, discovery, and liveliness
+// kinds must drive a per-submessage (or discovery) transform, never plain
+// DATA on the wire, so those kinds deny plain egress loudly with
+// ErrSecuredTransformUnavailable instead of sending plain. Open topics
+// with NONE/NONE allow plain. Unverified governance also denies plain:
+// unknown protection must not downgrade to plaintext.
+//
+// RTPS protection alone does not deny here (rtpsSatisfied=true): every
+// publishPlainWithPorts route - sendData for a single DATA and the
+// DATA_FRAG run plus terminal heartbeat for a fragmented sample - fans
+// out through sendToPortsHosts, whose wrapSRTPSForEgress choke seals the
+// whole datagram under SRTPS before any host receives bytes and fails
+// closed when session keys are missing, ambiguous, or governance is
+// unverified. Allowing the pre-send gate therefore never leaks plain
+// bytes: the choke is the enforcement point, mirroring
+// checkDiscoveryEgressAllowed and checkUserControlEgressAllowed. The
+// ingress mirror is checkPlainIngressAllowed, which satisfies the RTPS
+// kind only for submessages that actually arrived inside a verified
+// SRTPS wrap.
 func (b *Backend) checkPlainEgressAllowed(topic string, domain uint32) error {
+	return b.checkPlainAllowed(topic, domain, true)
+}
+
+// checkPlainIngressAllowed mirrors checkPlainEgressAllowed on ingress.
+//
+// rtpsSatisfied reports that the submessage arrived inside a whole
+// message SRTPS wrap that resolveProtectedSubs already authenticated
+// and opened (sender authenticated, frame verified under the
+// participant key, replay-claimed): the message-level protection then
+// satisfies the RTPS kind. Without that signal the RTPS kind denies
+// plain exactly as the strict pre-SRTPS gate did, so an authenticated
+// sender cannot downgrade RTPS governance to wire-plain submessages.
+// Data, metadata, discovery, and liveliness kinds deny plain in both
+// modes: SRTPS proves the sender and the whole frame, but it is not a
+// per-submessage transform for those kinds.
+func (b *Backend) checkPlainIngressAllowed(topic string, domain uint32, rtpsSatisfied bool) error {
+	return b.checkPlainAllowed(topic, domain, rtpsSatisfied)
+}
+
+// checkPlainAllowed is the shared plain topic gate behind the egress
+// and ingress mirrors.
+//
+// rtpsSatisfied=true skips only the participant RTPS term (egress: the
+// sendToPortsHosts SRTPS choke will seal the datagram or fail closed;
+// ingress: the datagram already arrived verified under SRTPS). Every
+// other requiring kind denies plain in both modes.
+func (b *Backend) checkPlainAllowed(topic string, domain uint32, rtpsSatisfied bool) error {
 	if b == nil {
 		return nil
 	}
@@ -319,7 +379,7 @@ func (b *Backend) checkPlainEgressAllowed(topic string, domain uint32) error {
 	if err != nil {
 		return fmt.Errorf("dds: plain egress without verified participant governance for %q: %w", topic, err)
 	}
-	return checkParticipantProtection(topic, pcfg)
+	return checkParticipantProtectionMode(topic, pcfg, !rtpsSatisfied)
 }
 
 // plainEgressSuite returns the security suite for egress checks.
@@ -341,14 +401,25 @@ func checkTopicProtection(topic string, cfg access.TopicSecurityConfig) error {
 }
 
 // checkParticipantProtection denies plain when discovery, liveliness, or RTPS need transform.
+//
+// This strict form treats the RTPS kind as requiring a transform even
+// at the message scope; callers whose datagram is (egress) or was
+// (ingress) already covered by an SRTPS wrap use
+// checkParticipantProtectionMode with includeRTPS=false instead.
 func checkParticipantProtection(topic string, pcfg access.ParticipantSecurityConfig) error {
+	return checkParticipantProtectionMode(topic, pcfg, true)
+}
+
+// checkParticipantProtectionMode denies plain when discovery or
+// liveliness need transform, plus RTPS when includeRTPS holds.
+func checkParticipantProtectionMode(topic string, pcfg access.ParticipantSecurityConfig, includeRTPS bool) error {
 	if protectionRequiresTransform(pcfg.DiscoveryProtection) {
 		return fmt.Errorf("dds: plain egress refused for %q, discovery %s needs transform: %w", topic, pcfg.DiscoveryProtection, ErrSecuredTransformUnavailable)
 	}
 	if protectionRequiresTransform(pcfg.LivelinessProtection) {
 		return fmt.Errorf("dds: plain egress refused for %q, liveliness %s needs transform: %w", topic, pcfg.LivelinessProtection, ErrSecuredTransformUnavailable)
 	}
-	if protectionRequiresTransform(pcfg.RTPSProtection) {
+	if includeRTPS && protectionRequiresTransform(pcfg.RTPSProtection) {
 		return fmt.Errorf("dds: plain egress refused for %q, rtps %s needs transform: %w", topic, pcfg.RTPSProtection, ErrSecuredTransformUnavailable)
 	}
 	return nil
@@ -359,13 +430,24 @@ func protectionRequiresTransform(kind string) bool {
 	return kind != "" && kind != access.ProtectionNone
 }
 
-// checkDiscoveryEgressAllowed fails closed when discovery, liveliness, or
-// RTPS protection requires a transform per 10.5.3.1 and 9.4.2.4.
+// checkDiscoveryEgressAllowed fails closed when discovery or
+// liveliness protection requires a transform per 10.5.3.1 and 9.4.2.4.
 //
 // Heartbeat, SEDP announce, and SPDP announce paths call this before
-// sending plain: protected discovery denies plain with
-// ErrSecuredTransformUnavailable instead of leaking. Open participant
-// governance allows plain so tolerance flow stays byte-identical.
+// sending plain: protected discovery or liveliness denies plain with
+// ErrSecuredTransformUnavailable instead of leaking, because no
+// discovery-scoped SEC wrap exists for SEDP to satisfy those kinds.
+// RTPS protection alone does not deny here: the sendToPortsHosts
+// choke wraps the whole datagram under SRTPS exactly once when the
+// RTPS kind demands a transform (SPDP route copies wrap per
+// recipient in spdpSender, SEDP rides the choke), so the
+// message-level protection satisfies the gate and denying would
+// strand endpoint discovery under SRTPS governance. The ingress
+// mirror (plainDiscoveryIngressAllowed) shares this decision, so
+// an SRTPS-unwrapped inner SEDP submessage passes the same way;
+// plain builtin subs from an authenticated sender are still gated
+// by sender authentication there. Open participant governance
+// allows plain so tolerance flow stays byte-identical.
 func (b *Backend) checkDiscoveryEgressAllowed(domain uint32) error {
 	if b == nil {
 		return nil
@@ -384,16 +466,189 @@ func (b *Backend) checkDiscoveryEgressAllowed(domain uint32) error {
 	if protectionRequiresTransform(pcfg.LivelinessProtection) {
 		return fmt.Errorf("dds: plain discovery egress refused, liveliness %s needs transform: %w", pcfg.LivelinessProtection, ErrSecuredTransformUnavailable)
 	}
-	if protectionRequiresTransform(pcfg.RTPSProtection) {
-		return fmt.Errorf("dds: plain discovery egress refused, rtps %s needs transform: %w", pcfg.RTPSProtection, ErrSecuredTransformUnavailable)
+	return nil
+}
+
+// wireKindSatisfies reports whether one wire transform kind satisfies
+// one governance protection kind.
+//
+// NONE (and unset) allows any valid wire kind: the sender chose to
+// protect, and accepting the stronger transform is harmless under
+// open governance. SIGN kinds accept the sign-capable kinds (GMAC
+// 1/3 and GCM 2/4). ENCRYPT kinds require a GCM kind (2/4) so a
+// GMAC-sealed sample can never satisfy encrypted governance by
+// accident. Unknown protection kinds deny fail-closed.
+func wireKindSatisfies(wireKind uint32, protectionKind string) bool {
+	switch protectionKind {
+	case "", access.ProtectionNone:
+		_, err := secKindKeySize(wireKind)
+		return err == nil
+	case access.ProtectionSign, access.ProtectionSignWithOrigin:
+		_, err := secKindKeySize(wireKind)
+		return err == nil
+	case access.ProtectionEncrypt, access.ProtectionEncryptWithOrigin:
+		return secKindEncrypts(wireKind)
+	default:
+		return false
+	}
+}
+
+// wireKindWithinNegotiatedPin reports whether one wire transform kind
+// stays within the capability of the pinned negotiated kind.
+//
+// The handshake driver pins the negotiated key material kind (wire
+// AES256_GCM for the 32-byte material it mints), while per-channel
+// sealing still picks GMAC for SIGN governance and GCM for ENCRYPT
+// governance from that same material. Exact kind equality would
+// therefore reject every legitimate SIGN seal, so the pin gates on
+// capability instead: the wire kind must use the pinned key size,
+// and it may encrypt only when the pinned kind itself encrypts (a
+// GMAC pin never upgrades to a GCM wire kind). A zero pin imposes
+// no constraint.
+func wireKindWithinNegotiatedPin(wireKind, pinned uint32) bool {
+	if pinned == 0 {
+		return true
+	}
+	wireSize, werr := secKindKeySize(wireKind)
+	if werr != nil {
+		return false
+	}
+	pinSize, perr := secKindKeySize(pinned)
+	if perr != nil {
+		return false
+	}
+	if wireSize != pinSize {
+		return false
+	}
+	if secKindEncrypts(wireKind) && !secKindEncrypts(pinned) {
+		return false
+	}
+	return true
+}
+
+// checkWireKindAllowed enforces the negotiated pin plus governance
+// for one opened wire kind.
+//
+// Tolerance mode (nil or disabled suite) allows every kind so the
+// plain path stays byte-identical. An enabled suite drops kinds
+// outside the pinned capability and kinds that do not satisfy the
+// governing protection kind.
+func (b *Backend) checkWireKindAllowed(wireKind uint32, protectionKind string) error {
+	if b == nil {
+		return nil
+	}
+	suite := b.plainEgressSuite()
+	if suite == nil || !suite.Enabled() {
+		return nil
+	}
+	pinned := suite.NegotiatedTransformKind()
+	if !wireKindWithinNegotiatedPin(wireKind, pinned) {
+		return fmt.Errorf("dds: secure ingress wire kind %d outside negotiated pin %d: %w", wireKind, pinned, ErrSecuredTransformUnavailable)
+	}
+	if !wireKindSatisfies(wireKind, protectionKind) {
+		return fmt.Errorf("dds: secure ingress wire kind %d does not satisfy protection %q: %w", wireKind, protectionKind, ErrSecuredTransformUnavailable)
 	}
 	return nil
 }
 
+// wireKindProtectionForOrigin resolves the governance protection kind
+// governing one SEC triple origin.
+//
+// A known remote writer origin resolves through its topic: the first
+// requiring kind in the same data, metadata, RTPS, liveliness,
+// discovery order the egress seal path picks (see
+// protectionKindForBearingSub), so ingress requires exactly what
+// egress would have sealed with. Builtin and unknown origins fall
+// back to the participant discovery, liveliness, then RTPS kinds.
+// Tolerance mode resolves to no protection. Unverified governance
+// in secure mode denies fail-closed with an error.
+func (b *Backend) wireKindProtectionForOrigin(origin [16]byte) (string, error) {
+	if b == nil {
+		return "", nil
+	}
+	b.mu.RLock()
+	suite := b.secSuite
+	domain := b.domainID
+	b.mu.RUnlock()
+	if suite == nil || !suite.Enabled() {
+		return "", nil
+	}
+	var guid WriterGUID
+	copy(guid[:], origin[:])
+	topic, ok := b.topicForWriterGUID(guid)
+	if ok {
+		cfg, err := suite.GetTopicSecurityConfigInDomain(topic, domain)
+		if err != nil {
+			return "", fmt.Errorf("dds: secure ingress without verified governance for %q: %w", topic, err)
+		}
+		pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+		if err != nil {
+			return "", fmt.Errorf("dds: secure ingress without verified participant governance for %q: %w", topic, err)
+		}
+		return protectionKindForBearingSub(cfg, pcfg), nil
+	}
+	pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+	if err != nil {
+		return "", fmt.Errorf("dds: secure ingress without verified participant governance: %w", err)
+	}
+	for _, kind := range []string{pcfg.DiscoveryProtection, pcfg.LivelinessProtection, pcfg.RTPSProtection} {
+		if protectionRequiresTransform(kind) {
+			return kind, nil
+		}
+	}
+	return "", nil
+}
+
+// checkSecTripleWireKind enforces pin plus governance for one opened
+// SEC triple under its origin.
+func (b *Backend) checkSecTripleWireKind(wireKind uint32, origin [16]byte) error {
+	protection, err := b.wireKindProtectionForOrigin(origin)
+	if err != nil {
+		return err
+	}
+	return b.checkWireKindAllowed(wireKind, protection)
+}
+
+// rtpsWireKindProtection resolves the participant RTPS protection
+// kind governing one SRTPS unwrap.
+//
+// Tolerance mode resolves to no protection. Unverified governance
+// in secure mode denies fail-closed with an error, mirroring the
+// egress choke.
+func (b *Backend) rtpsWireKindProtection() (string, error) {
+	if b == nil {
+		return "", nil
+	}
+	b.mu.RLock()
+	suite := b.secSuite
+	domain := b.domainID
+	b.mu.RUnlock()
+	if suite == nil || !suite.Enabled() {
+		return "", nil
+	}
+	pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+	if err != nil {
+		return "", fmt.Errorf("dds: secure ingress without verified participant governance: %w", err)
+	}
+	return pcfg.RTPSProtection, nil
+}
+
+// checkSRTPSWireKind enforces pin plus RTPS governance for one
+// opened SRTPS wrap.
+func (b *Backend) checkSRTPSWireKind(wireKind uint32) error {
+	protection, err := b.rtpsWireKindProtection()
+	if err != nil {
+		return err
+	}
+	return b.checkWireKindAllowed(wireKind, protection)
+}
+
 // checkHeartbeatEgressAllowed gates plain HEARTBEAT per 10.5.3.1.
 //
-// Liveliness plus RTPS protection kinds drive the decision: protected
-// liveliness denies plain heartbeat fail-closed.
+// Discovery plus liveliness protection kinds drive the decision via
+// checkDiscoveryEgressAllowed: protected liveliness denies plain
+// heartbeat fail-closed, while RTPS-only protection is satisfied by
+// the SRTPS choke wrap at send.
 func (b *Backend) checkHeartbeatEgressAllowed(domain uint32) error {
 	return b.checkDiscoveryEgressAllowed(domain)
 }
@@ -427,4 +682,92 @@ func (b *Backend) SetNegotiatedTransformKind(kind uint32) {
 		return
 	}
 	suite.SetNegotiatedTransformKind(kind)
+}
+
+// secureIdentityFileCap bounds one identity material file read at
+// construction. Identity certificates, keys, and permissions documents
+// are small; anything past the cap is a wiring mistake, not material
+// to parse.
+const secureIdentityFileCap = 1 << 20
+
+// loadSecureIdentityFiles reads the local identity material named by
+// an enabled SecurityConfig for InstallSecureIdentity.
+//
+// It returns the identity certificate in DER (cert.Raw from the parsed
+// PEM), the permissions document bytes, the private key PEM bytes, and
+// the certificate issuer subject string for the identity token. Each
+// file is read through a capped reader so an oversized path fails
+// closed instead of loading unbounded bytes. Key matching and chain
+// trust are deliberately not duplicated here: InstallSecureIdentity
+// owns those checks, so a mismatched key still fails there with its
+// own error. Any missing, oversized, or unparsable file fails closed:
+// empty paths and oversized files wrap ErrSecurityConfigInvalid, and
+// IO or parse failures wrap the underlying error.
+func loadSecureIdentityFiles(cfg SecurityConfig) (certDER, permDoc, privPEM []byte, caSubject string, err error) {
+	if strings.TrimSpace(cfg.IdentityCertificatePath) == "" {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure identity certificate path is empty: %w", ErrSecurityConfigInvalid)
+	}
+
+	if strings.TrimSpace(cfg.IdentityPrivateKeyPath) == "" {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure identity private key path is empty: %w", ErrSecurityConfigInvalid)
+	}
+
+	if strings.TrimSpace(cfg.PermissionsDocumentPath) == "" {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure permissions document path is empty: %w", ErrSecurityConfigInvalid)
+	}
+
+	certPEM, err := readSecureIdentityFile(cfg.IdentityCertificatePath)
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure identity certificate file: %w", err)
+	}
+
+	cert, err := auth.ParseCertificatePEM(certPEM)
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure identity certificate parse: %w", err)
+	}
+
+	permDoc, err = readSecureIdentityFile(cfg.PermissionsDocumentPath)
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure permissions document file: %w", err)
+	}
+
+	privPEM, err = readSecureIdentityFile(cfg.IdentityPrivateKeyPath)
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("dds: secure identity private key file: %w", err)
+	}
+
+	return cert.Raw, permDoc, privPEM, cert.Issuer.String(), nil
+}
+
+// readSecureIdentityFile reads one identity material file up to the
+// construction cap.
+//
+// The cap-plus-one probe distinguishes an exactly-at-cap file (valid)
+// from an oversized one (refused) without trusting file metadata.
+func readSecureIdentityFile(path string) ([]byte, error) {
+	file, err := os.Open(path) //nolint:gosec // G304: operator-owned SecurityConfig path, same trust as sibling material reads.
+	if err != nil {
+		return nil, fmt.Errorf("dds: open secure identity file %q: %w", path, err)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, secureIdentityFileCap+1))
+	if err != nil {
+		cerr := file.Close()
+		if cerr != nil {
+			err = cerr
+		}
+
+		return nil, fmt.Errorf("dds: read secure identity file %q: %w", path, err)
+	}
+
+	err = file.Close()
+	if err != nil {
+		return nil, fmt.Errorf("dds: close secure identity file %q: %w", path, err)
+	}
+
+	if len(data) > secureIdentityFileCap {
+		return nil, fmt.Errorf("dds: secure identity file %q above %d bytes: %w", path, secureIdentityFileCap, ErrSecurityConfigInvalid)
+	}
+
+	return data, nil
 }
