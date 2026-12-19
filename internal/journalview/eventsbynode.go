@@ -73,12 +73,13 @@ func (e *EventsByNode) putEvent(b *bolt.Bucket, event journal.Event) error {
 //
 //nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByNode) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 
 	db := e.kvStore.DB()
-	err := db.Update(func(tx *bolt.Tx) error {
+	err = db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByNode))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
@@ -94,23 +95,23 @@ func (e *EventsByNode) Apply(ctx context.Context, event journal.Event) error {
 }
 
 // ApplyBatch applies many events in one write transaction.
-//
-//nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByNode) ApplyBatch(ctx context.Context, events []journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 	if len(events) == 0 {
 		return nil
 	}
 
-	err := e.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	err = e.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByNode))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
 		}
 		for _, event := range events {
-			if err := e.putEvent(b, event); err != nil {
+			err := e.putEvent(b, event)
+			if err != nil {
 				return err
 			}
 		}
@@ -124,7 +125,8 @@ func (e *EventsByNode) ApplyBatch(ctx context.Context, events []journal.Event) e
 
 // resetBucket deletes the existing eventsbynode bucket if present and creates a fresh one.
 func (e *EventsByNode) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
-	if err := tx.DeleteBucket([]byte(bucketNameEventsByNode)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
+	err := tx.DeleteBucket([]byte(bucketNameEventsByNode))
+	if err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
 		return nil, fmt.Errorf("kv delete bucket: %w", err)
 	}
 
@@ -147,7 +149,8 @@ func (e *EventsByNode) replayEvents(ctx context.Context, jr journalreader.Reader
 			return nil
 		}
 
-		if err = e.putEvent(b, *event); err != nil {
+		err = e.putEvent(b, *event)
+		if err != nil {
 			return fmt.Errorf("put event: %w", err)
 		}
 	}
@@ -157,12 +160,13 @@ func (e *EventsByNode) replayEvents(ctx context.Context, jr journalreader.Reader
 //
 //nolint:dupl // Projection methods intentionally keep rebuild flow local to each view.
 func (e *EventsByNode) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancelled"); err != nil {
+	err := checkContext(ctx, "context cancelled")
+	if err != nil {
 		return err
 	}
 
 	db := e.kvStore.DB()
-	err := db.Update(func(tx *bolt.Tx) error {
+	err = db.Update(func(tx *bolt.Tx) error {
 		b, err := e.resetBucket(tx)
 		if err != nil {
 			return err
@@ -179,7 +183,8 @@ func (e *EventsByNode) Rebuild(ctx context.Context, jr journalreader.Reader) err
 
 // Get retrieves a single journal event for a specific node ID and event ID.
 func (e *EventsByNode) Get(ctx context.Context, nodeID, id uuid.UUID) (*journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -228,10 +233,9 @@ func (e *EventsByNode) Get(ctx context.Context, nodeID, id uuid.UUID) (*journal.
 }
 
 // List retrieves all stored journal events for a given node ID.
-//
-//nolint:dupl // Projection list methods intentionally keep bucket-specific cursor logic local.
 func (e *EventsByNode) List(ctx context.Context, nodeID uuid.UUID) ([]journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -254,7 +258,8 @@ func (e *EventsByNode) List(ctx context.Context, nodeID uuid.UUID) ([]journal.Ev
 		c := b.Cursor()
 
 		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			if cerr := ctx.Err(); cerr != nil {
+			cerr := ctx.Err()
+			if cerr != nil {
 				return fmt.Errorf("list cancelled: %w", cerr)
 			}
 			var event journal.Event

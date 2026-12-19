@@ -26,7 +26,10 @@ import (
 //    distinct key at one generation only arises under CA misuse; it heals on
 //    the next generation bump, which supersedes both.
 // 4. Rebuild replays the journal in order and converges with live Apply.
-// 5. Malformed peer.keypinned payloads return an error.
+// 5. Live Apply rejects malformed peer.keypinned payloads. Replay instead
+//    skips shape-invalid pins (no node, short key, over-max generation):
+//    pre-validation journal lines must not wedge startup, while IO and
+//    deserialize failures still fail the rebuild.
 
 const bucketNamePinnedKeys = "pinnedkeys"
 
@@ -50,19 +53,32 @@ func NewPinnedKeys(kv *kvstore.KVStore) *PinnedKeys {
 	}
 }
 
-// putPin stores pin unless a pin at an equal or higher generation is already
-// stored for the node. A malformed pin skips with nil instead of failing:
-// rebuild and relay replay every line, and one bad line must never wedge
-// the views, matching the Workloads invalid-spec policy.
-// maxPinGeneration bounds accepted pin generations far past any
+// MaxPinGeneration bounds accepted pin generations far past any
 // real rotation count. A forged pin at an astronomical generation
 // would otherwise stick forever (nothing can supersede it), so
-// absurd generations are skipped like other invalid pins.
+// absurd generations are rejected like other invalid pins.
 const MaxPinGeneration = 1 << 20
 
+// errInvalidPin marks a shape-invalid pin: no node, a key that is not
+// 32 bytes, or a generation over MaxPinGeneration. Live Apply surfaces
+// it as an error; replayEvents skips it so a pre-validation journal line
+// cannot wedge Rebuild (and with it startup). IO and deserialize
+// failures never wrap this sentinel and still fail both paths.
+var errInvalidPin = errors.New("invalid key pin")
+
+// putPin stores pin unless a pin at an equal or higher generation is already
+// stored for the node. An invalid pin fails instead of skipping silently:
+// a silent skip would let a caller believe an unstored pin stuck, which
+// re-admits every later handshake on the first-seen path.
 func (v *PinnedKeys) putPin(b *bolt.Bucket, pin KeyPin) error {
-	if len(pin.PublicKey) != 32 || pin.NodeID == uuid.Nil || pin.Generation > MaxPinGeneration {
-		return nil
+	if pin.NodeID == uuid.Nil {
+		return fmt.Errorf("key pin names no node: %w", errInvalidPin)
+	}
+	if len(pin.PublicKey) != 32 {
+		return fmt.Errorf("key pin must be 32 bytes, got %d: %w", len(pin.PublicKey), errInvalidPin)
+	}
+	if pin.Generation > MaxPinGeneration {
+		return fmt.Errorf("key pin generation %d over maximum %d: %w", pin.Generation, uint64(MaxPinGeneration), errInvalidPin)
 	}
 
 	key, err := pin.NodeID.MarshalBinary()
@@ -70,9 +86,11 @@ func (v *PinnedKeys) putPin(b *bolt.Bucket, pin KeyPin) error {
 		return fmt.Errorf("serialization: %w", err)
 	}
 
-	if stored := b.Get(key); stored != nil {
+	stored := b.Get(key)
+	if stored != nil {
 		var existing KeyPin
-		if err := json.Unmarshal(stored, &existing); err != nil {
+		err := json.Unmarshal(stored, &existing)
+		if err != nil {
 			return fmt.Errorf("deserialization: %w", err)
 		}
 		if existing.Generation >= pin.Generation {
@@ -85,7 +103,8 @@ func (v *PinnedKeys) putPin(b *bolt.Bucket, pin KeyPin) error {
 		return fmt.Errorf("serialization: %w", err)
 	}
 
-	if err := b.Put(key, serialized); err != nil {
+	err = b.Put(key, serialized)
+	if err != nil {
 		return fmt.Errorf("kv put: %w", err)
 	}
 
@@ -95,7 +114,8 @@ func (v *PinnedKeys) putPin(b *bolt.Bucket, pin KeyPin) error {
 // Apply records the pin carried by a peer.keypinned event, ignoring every
 // other event type.
 func (v *PinnedKeys) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancelled"); err != nil {
+	err := checkContext(ctx, "context cancelled")
+	if err != nil {
 		return err
 	}
 
@@ -104,11 +124,12 @@ func (v *PinnedKeys) Apply(ctx context.Context, event journal.Event) error {
 	}
 
 	var pin KeyPin
-	if err := json.Unmarshal(event.Payload, &pin); err != nil {
+	err = json.Unmarshal(event.Payload, &pin)
+	if err != nil {
 		return fmt.Errorf("json unmarshal: %w", err)
 	}
 
-	err := v.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	err = v.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNamePinnedKeys))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
@@ -125,7 +146,8 @@ func (v *PinnedKeys) Apply(ctx context.Context, event journal.Event) error {
 
 // ApplyBatch records every pin in events in one write transaction.
 func (v *PinnedKeys) ApplyBatch(ctx context.Context, events []journal.Event) error {
-	if err := checkContext(ctx, "context cancelled"); err != nil {
+	err := checkContext(ctx, "context cancelled")
+	if err != nil {
 		return err
 	}
 	var pins []KeyPin
@@ -134,7 +156,8 @@ func (v *PinnedKeys) ApplyBatch(ctx context.Context, events []journal.Event) err
 			continue
 		}
 		var pin KeyPin
-		if err := json.Unmarshal(event.Payload, &pin); err != nil {
+		err = json.Unmarshal(event.Payload, &pin)
+		if err != nil {
 			return fmt.Errorf("json unmarshal: %w", err)
 		}
 		pins = append(pins, pin)
@@ -142,13 +165,14 @@ func (v *PinnedKeys) ApplyBatch(ctx context.Context, events []journal.Event) err
 	if len(pins) == 0 {
 		return nil
 	}
-	err := v.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	err = v.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNamePinnedKeys))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
 		}
 		for _, pin := range pins {
-			if err := v.putPin(b, pin); err != nil {
+			err := v.putPin(b, pin)
+			if err != nil {
 				return err
 			}
 		}
@@ -163,7 +187,8 @@ func (v *PinnedKeys) ApplyBatch(ctx context.Context, events []journal.Event) err
 // resetBucket deletes the existing pinnedkeys bucket if present and creates a
 // fresh one.
 func (v *PinnedKeys) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
-	if err := tx.DeleteBucket([]byte(bucketNamePinnedKeys)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
+	err := tx.DeleteBucket([]byte(bucketNamePinnedKeys))
+	if err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
 		return nil, fmt.Errorf("kv delete bucket: %w", err)
 	}
 
@@ -178,11 +203,12 @@ func (v *PinnedKeys) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
 // Rebuild reconstructs the PinnedKeys view by resetting the storage bucket
 // and replaying all peer.keypinned journal events in order.
 func (v *PinnedKeys) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancelled"); err != nil {
+	err := checkContext(ctx, "context cancelled")
+	if err != nil {
 		return err
 	}
 
-	err := v.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	err = v.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, err := v.resetBucket(tx)
 		if err != nil {
 			return err
@@ -198,7 +224,9 @@ func (v *PinnedKeys) Rebuild(ctx context.Context, jr journalreader.Reader) error
 }
 
 // replayEvents reads pin events sequentially from the journal reader and
-// folds them into the bucket under the view invariants.
+// folds them into the bucket under the view invariants. Shape-invalid pins
+// (errInvalidPin) are skipped: they predate live payload validation and
+// must not wedge Rebuild. IO and deserialize failures still abort replay.
 func (v *PinnedKeys) replayEvents(ctx context.Context, jr journalreader.Reader, b *bolt.Bucket) error {
 	for {
 		event, err := readEvent(ctx, jr)
@@ -214,11 +242,16 @@ func (v *PinnedKeys) replayEvents(ctx context.Context, jr journalreader.Reader, 
 		}
 
 		var pin KeyPin
-		if err := json.Unmarshal(event.Payload, &pin); err != nil {
+		err = json.Unmarshal(event.Payload, &pin)
+		if err != nil {
 			return fmt.Errorf("json unmarshal: %w", err)
 		}
 
-		if err := v.putPin(b, pin); err != nil {
+		err = v.putPin(b, pin)
+		if err != nil {
+			if errors.Is(err, errInvalidPin) {
+				continue
+			}
 			return fmt.Errorf("put pin: %w", err)
 		}
 	}
@@ -226,7 +259,8 @@ func (v *PinnedKeys) replayEvents(ctx context.Context, jr journalreader.Reader, 
 
 // Get returns the pin stored for a node ID, or nil when nothing is pinned.
 func (v *PinnedKeys) Get(ctx context.Context, id uuid.UUID) (*KeyPin, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -248,7 +282,8 @@ func (v *PinnedKeys) Get(ctx context.Context, id uuid.UUID) (*KeyPin, error) {
 		}
 
 		var decoded KeyPin
-		if err := json.Unmarshal(stored, &decoded); err != nil {
+		err := json.Unmarshal(stored, &decoded)
+		if err != nil {
 			return fmt.Errorf("deserialization: %w", err)
 		}
 
@@ -273,7 +308,8 @@ func RecordKeyPin(ctx context.Context, j journal.Journal, views []View, selfID u
 	// Pins are local trust, not data to hint: RecordEventSilent keeps a
 	// handshake pin from waking a full mesh pull for every peer.
 	event := journal.NewEvent(selfID, EventTypePeerKeyPinned, payload)
-	if err := RecordEventSilent(ctx, j, views, event); err != nil {
+	err = RecordEventSilent(ctx, j, views, event)
+	if err != nil {
 		return fmt.Errorf("record key pin: %w", err)
 	}
 

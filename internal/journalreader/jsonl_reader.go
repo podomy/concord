@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/podomy/concord/internal/journal"
 )
@@ -22,10 +23,17 @@ import (
 // offset of each line stays valid as long as the file is append-only.
 // A crash-torn final line is dropped with EOF: at most one line is
 // ever lost, the committed prefix always reads back.
+//
+// One mutex serializes Read, SeekTo, and Close: concurrent callers
+// are safe (reads never interleave mid-line), though sequential
+// reading from one goroutine remains the intended use. Close is
+// idempotent; reads and seeks after Close fail.
 type JSONLReader struct {
 	file   *os.File
 	reader *bufio.Reader
 	offset int64
+	mu     sync.Mutex
+	closed bool
 }
 
 // maxJournalLineBytes caps one journal line. Events are small, but a cap
@@ -48,7 +56,8 @@ func getJournalPath() (string, error) {
 	}
 
 	appDir := filepath.Join(dir, "concord")
-	if err := os.MkdirAll(appDir, 0o700); err != nil {
+	err = os.MkdirAll(appDir, 0o700)
+	if err != nil {
 		return "", fmt.Errorf("create config directory: %w", err)
 	}
 
@@ -105,6 +114,13 @@ func (r *JSONLReader) ReadWithOffset(ctx context.Context) (*journal.Event, int64
 	case <-ctx.Done():
 		return nil, 0, fmt.Errorf("read cancelled: %w", ctx.Err())
 	default:
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return nil, 0, fmt.Errorf("read from closed journal reader") //nolint:perfsprint // plain error, no wrap target
 	}
 
 	text, start, terminated, err := r.nextLine()
@@ -191,6 +207,12 @@ func isTornTail(file *os.File, start, bodyLen int64) bool {
 // ReadWithOffset (or zero for the file start). The offset must be a line
 // boundary; seeking mid-line reads garbage.
 func (r *JSONLReader) SeekTo(offset int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return fmt.Errorf("seek closed journal reader") //nolint:perfsprint // plain error, no wrap target
+	}
 	_, err := r.file.Seek(offset, io.SeekStart)
 	if err != nil {
 		return fmt.Errorf("seek journal: %w", err)
@@ -200,11 +222,23 @@ func (r *JSONLReader) SeekTo(offset int64) error {
 	return nil
 }
 
-// Close closes the underlying journal file.
+// Close closes the underlying journal file. It is idempotent and
+// safe for concurrent callers: the first successful call closes the
+// file and later calls return nil. The closed flag is set only
+// after the file closes successfully, so a failed first Close
+// stays retryable instead of wedging the handle marked-closed.
 func (r *JSONLReader) Close() error {
-	if err := r.file.Close(); err != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return nil
+	}
+	err := r.file.Close()
+	if err != nil {
 		return fmt.Errorf("close journal reader: %w", err)
 	}
+	r.closed = true
 
 	return nil
 }

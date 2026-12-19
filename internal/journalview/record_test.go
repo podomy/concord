@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -132,7 +134,8 @@ func TestRecordEventsSilentByIDLastOnViewFailure(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	j, err := journal.OpenJSONLPath(filepath.Join(t.TempDir(), "journal.jsonl"))
+	journalPath := filepath.Join(t.TempDir(), "journal.jsonl")
+	j, err := journal.OpenJSONLPath(journalPath)
 	if err != nil {
 		t.Fatalf("open jsonl: %v", err)
 	}
@@ -184,6 +187,84 @@ func TestRecordEventsSilentByIDLastOnViewFailure(t *testing.T) {
 	if got == nil {
 		t.Fatal("ByID missing after successful retry")
 	}
+
+	// Regression: the failed first attempt appended the batch, so
+	// the retry must not append it again. Exactly one journal line
+	// per event after failure plus retry.
+	assertJournalLinesForID(t, journalPath, event.ID, 1)
+}
+
+// assertJournalLinesForID fails unless exactly want lines in the
+// journal file carry id.
+func assertJournalLinesForID(t *testing.T, path string, id uuid.UUID, want int) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	count := 0
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		var probe struct {
+			ID uuid.UUID `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(line), &probe); err == nil && probe.ID == id {
+			count++
+		}
+	}
+	if count != want {
+		t.Fatalf("journal lines for %s = %d, want %d", id, count, want)
+	}
+}
+
+// Types carrying NUL or control characters are rejected at record
+// time: the by-type index keys on type + NUL + ID, so an embedded
+// NUL would let List("a") leak an "a\x00junk" event.
+func TestRecordRejectsControlCharType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	journalPath := filepath.Join(t.TempDir(), "journal.jsonl")
+	j, err := journal.OpenJSONLPath(journalPath)
+	if err != nil {
+		t.Fatalf("open jsonl: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := j.Close(); err != nil {
+			t.Fatalf("close journal: %v", err)
+		}
+	})
+	kv, err := kvstore.OpenDBPath(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open kv: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := kv.Close(); err != nil {
+			t.Fatalf("close kv: %v", err)
+		}
+	})
+	byType := NewEventsByType(kv)
+
+	for _, typ := range []string{"a\x00junk", "a\nb", "a\tb\x7f", ""} {
+		event := journal.NewEvent(uuid.New(), typ, json.RawMessage(`{}`))
+		if err := RecordEventSilent(ctx, j, []View{byType}, event); err == nil {
+			t.Fatalf("record type %q succeeded, want rejection", typ)
+		}
+		if err := RecordEventsSilent(ctx, j, []View{byType}, []journal.Event{event}); err == nil {
+			t.Fatalf("batch record type %q succeeded, want rejection", typ)
+		}
+		if err := byType.Apply(ctx, event); err == nil {
+			t.Fatalf("byType apply type %q succeeded, want rejection", typ)
+		}
+	}
+
+	got, err := byType.List(ctx, "a")
+	if err != nil {
+		t.Fatalf("list a: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("List(a) leaked %d events, want 0: %v", len(got), got)
+	}
+	assertJournalLinesForID(t, journalPath, uuid.Nil, 0)
 }
 
 func requireRecordedEvent(

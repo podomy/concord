@@ -19,7 +19,8 @@ func RebuildViews(ctx context.Context, views []View) error {
 	}
 
 	for _, view := range views {
-		if err := rebuildView(ctx, view); err != nil {
+		err := rebuildView(ctx, view)
+		if err != nil {
 			return err
 		}
 	}
@@ -34,15 +35,18 @@ func rebuildView(ctx context.Context, view View) error {
 		return fmt.Errorf("open journal reader: %w", err)
 	}
 
-	if err = view.Rebuild(ctx, jr); err != nil {
-		if closeErr := jr.Close(); closeErr != nil {
+	err = view.Rebuild(ctx, jr)
+	if err != nil {
+		closeErr := jr.Close()
+		if closeErr != nil {
 			return fmt.Errorf("view rebuild: %w; close journal reader: %w", err, closeErr)
 		}
 
 		return fmt.Errorf("view rebuild: %w", err)
 	}
 
-	if err = jr.Close(); err != nil {
+	err = jr.Close()
+	if err != nil {
 		return fmt.Errorf("close journal reader: %w", err)
 	}
 

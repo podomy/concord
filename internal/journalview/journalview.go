@@ -13,7 +13,8 @@ import (
 
 // checkContext checks if the context has been cancelled or timed out, returning a wrapped error if so.
 func checkContext(ctx context.Context, message string) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("%s: %w", message, err)
 	}
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -252,5 +253,71 @@ func TestJSONLReaderTerminatedCorruptTailErrors(t *testing.T) {
 		if err := reader.Close(); err != nil {
 			t.Fatalf("close journal reader: %v", err)
 		}
+	}
+}
+
+// Close is idempotent and concurrent-safe; reads and seeks after
+// close fail instead of touching a closed file.
+func TestJSONLReaderCloseIdempotentConcurrent(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+	reader, err := OpenJSONLReaderPath(path)
+	if err != nil {
+		t.Fatalf("open journal reader: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := reader.Close(); err != nil {
+				t.Errorf("concurrent close: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := reader.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if _, err := reader.Read(context.Background()); err == nil {
+		t.Fatal("expected read-after-close error")
+	}
+	if err := reader.SeekTo(0); err == nil {
+		t.Fatal("expected seek-after-close error")
+	}
+}
+
+// A failed Close does not mark the reader closed, so the caller
+// can retry instead of the handle wedging marked-closed while the
+// file is actually still open. Mirrors the journal JSONL seam: no
+// close-func injection needed, break the underlying handle first.
+func TestJSONLReaderCloseFailureRetryable(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+	reader, err := OpenJSONLReaderPath(path)
+	if err != nil {
+		t.Fatalf("open journal reader: %v", err)
+	}
+	// Break the underlying handle so the first Close fails.
+	if err := reader.file.Close(); err != nil {
+		t.Fatalf("break underlying file: %v", err)
+	}
+	if err := reader.Close(); err == nil {
+		t.Fatal("close of broken file: want error, got nil")
+	}
+	if reader.closed {
+		t.Fatal("reader marked closed after failed Close; retry would wedge")
+	}
+	// A retry still attempts the close (and still fails on the
+	// broken handle) instead of reporting a wedged nil success.
+	if err := reader.Close(); err == nil {
+		t.Fatal("retry close of broken file: want error, got nil")
 	}
 }

@@ -75,3 +75,20 @@ func TestValidatePayload(t *testing.T) {
 		}
 	}
 }
+
+// A forged key pin at an astronomical generation fails validation
+// loudly instead of silently sticking in the view past every honest
+// rotation; the cap itself still validates.
+func TestValidatePayloadKeyPinOverMaxGeneration(t *testing.T) {
+	t.Parallel()
+
+	over := json.RawMessage(`{"node_id":"3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","generation":1048577}`)
+	if err := ValidatePayload(EventTypePeerKeyPinned, over); err == nil {
+		t.Error("over-max generation pin accepted, want error")
+	}
+
+	atMax := json.RawMessage(`{"node_id":"3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","generation":1048576}`)
+	if err := ValidatePayload(EventTypePeerKeyPinned, atMax); err != nil {
+		t.Errorf("at-max generation pin rejected: %v", err)
+	}
+}

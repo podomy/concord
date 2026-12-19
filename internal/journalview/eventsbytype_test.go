@@ -5,8 +5,11 @@
 package journalview
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/journal"
+	"github.com/podomy/concord/internal/journalreader"
 )
 
 func TestEventsByTypeGet(t *testing.T) {
@@ -198,4 +202,80 @@ func TestEventsByTypeListMissingKey(t *testing.T) {
 	if len(journalEvents) != 0 {
 		t.Fatalf("expected no events, got %d", len(journalEvents))
 	}
+}
+
+// A pre-validation poison row (NUL inside the type) already in the
+// journal must not brick Rebuild: replay skips it, the good events
+// around it land, List never returns it, and the record path
+// (Apply) still rejects the same type loudly.
+func TestEventsByTypeRebuildSkipsPoisonType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	good1 := journal.NewEvent(uuid.New(), "node.started", json.RawMessage(`{}`))
+	poison := journal.NewEvent(uuid.New(), "node\x00startedjunk", json.RawMessage(`{}`))
+	good2 := journal.NewEvent(uuid.New(), "node.started", json.RawMessage(`{}`))
+
+	path := writeEventsJournal(t, []journal.Event{good1, poison, good2})
+	jr, err := journalreader.OpenJSONLReaderPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := jr.Close(); err != nil {
+			t.Fatalf("close reader: %v", err)
+		}
+	}()
+
+	kv := testKVStore(t)
+	view := NewEventsByType(kv)
+	if err := view.Rebuild(ctx, jr); err != nil {
+		t.Fatalf("rebuild with poison row: %v", err)
+	}
+	listed, err := view.List(ctx, "node.started")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("listed good events = %d (%v), want 2", len(listed), listed)
+	}
+	for _, ev := range listed {
+		if ev.ID == poison.ID {
+			t.Fatal("poison row leaked into List")
+		}
+	}
+	prefixListed, err := view.List(ctx, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range prefixListed {
+		if ev.ID == poison.ID {
+			t.Fatal("poison row leaked into prefix List")
+		}
+	}
+	// The record path still rejects the invalid type.
+	if err := view.Apply(ctx, poison); err == nil {
+		t.Fatal("Apply accepted a NUL type; record path must reject")
+	}
+}
+
+// writeEventsJournal marshals events as JSON lines into a temp
+// journal file and returns its path.
+func writeEventsJournal(t *testing.T, events []journal.Event) string {
+	t.Helper()
+	lines := make([][]byte, 0, len(events))
+	for _, ev := range events {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, raw)
+	}
+	content := bytes.Join(lines, []byte("\n"))
+	content = append(content, '\n')
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

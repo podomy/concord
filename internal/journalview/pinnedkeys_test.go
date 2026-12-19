@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"testing"
 
 	"github.com/google/uuid"
@@ -137,15 +138,107 @@ func TestPinnedKeysIgnoresOtherTypes(t *testing.T) {
 	}
 }
 
-func TestPinnedKeysSkipsShortKey(t *testing.T) {
+func TestPinnedKeysRejectsShortKey(t *testing.T) {
 	t.Parallel()
 
 	view := NewPinnedKeys(testKVStore(t))
 
-	if err := view.Apply(context.Background(), pinEvent(uuid.New(), []byte("short"), 0)); err != nil {
-		t.Fatalf("short key apply = %v, want skip without error", err)
+	id := uuid.New()
+	if err := view.Apply(context.Background(), pinEvent(id, []byte("short"), 0)); err == nil {
+		t.Fatal("short key apply succeeded, want error")
 	}
-	if got, err := view.Get(context.Background(), uuid.New()); err != nil || got != nil {
+	if got, err := view.Get(context.Background(), id); err != nil || got != nil {
 		t.Fatalf("get = %+v, %v after short key, want nothing stored", got, err)
+	}
+}
+
+// A generation past the cap fails at apply and at payload validation, so
+// no path records or replays it as a stuck pin.
+func TestPinnedKeysRejectsOverMaxGeneration(t *testing.T) {
+	t.Parallel()
+
+	view := NewPinnedKeys(testKVStore(t))
+	id := uuid.New()
+	pub := bytes.Repeat([]byte{0x07}, 32)
+	over := uint64(MaxPinGeneration) + 1
+
+	event := pinEvent(id, pub, over)
+	if err := view.Apply(context.Background(), event); err == nil {
+		t.Fatal("over-max generation apply succeeded, want error")
+	}
+	if got, err := view.Get(context.Background(), id); err != nil || got != nil {
+		t.Fatalf("get = %+v, %v after over-max pin, want nothing stored", got, err)
+	}
+	if err := ValidatePayload(EventTypePeerKeyPinned, event.Payload); err == nil {
+		t.Fatal("over-max generation ValidatePayload succeeded, want error")
+	}
+}
+
+// fakePinReader serves a fixed event slice as a journal reader for
+// rebuild tests.
+type fakePinReader struct {
+	events []journal.Event
+	idx    int
+}
+
+// Read returns the next queued event, or io.EOF at the end.
+func (r *fakePinReader) Read(_ context.Context) (*journal.Event, error) {
+	if r.idx >= len(r.events) {
+		return nil, io.EOF
+	}
+	ev := r.events[r.idx]
+	r.idx++
+	return &ev, nil
+}
+
+// Close is a no-op for the fake reader.
+func (r *fakePinReader) Close() error { return nil }
+
+// Regression: a pre-validation journal line carrying an over-max
+// generation (or another shape-invalid pin) must not fail Rebuild.
+// Replay skips it, stores nothing for that node, and still replays the
+// valid pins around it; live Apply stays strict (covered above).
+func TestPinnedKeysRebuildSkipsInvalidPins(t *testing.T) {
+	t.Parallel()
+
+	view := NewPinnedKeys(testKVStore(t))
+	ctx := context.Background()
+
+	goodA := uuid.New()
+	overMax := uuid.New()
+	shortKey := uuid.New()
+	goodD := uuid.New()
+	pub := bytes.Repeat([]byte{0x07}, 32)
+
+	reader := &fakePinReader{events: []journal.Event{
+		pinEvent(goodA, pub, 0),
+		pinEvent(overMax, pub, uint64(MaxPinGeneration)+1),
+		pinEvent(shortKey, []byte("short"), 0),
+		pinEvent(uuid.Nil, pub, 0),
+		pinEvent(goodD, pub, 1),
+	}}
+	if err := view.Rebuild(ctx, reader); err != nil {
+		t.Fatalf("rebuild with invalid pins: %v", err)
+	}
+
+	for _, tc := range []struct {
+		id   uuid.UUID
+		want bool
+	}{
+		{goodA, true},
+		{overMax, false},
+		{shortKey, false},
+		{goodD, true},
+	} {
+		got, err := view.Get(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("get %s: %v", tc.id, err)
+		}
+		if tc.want && got == nil {
+			t.Fatalf("node %s: want pin after rebuild, got none", tc.id)
+		}
+		if !tc.want && got != nil {
+			t.Fatalf("node %s: invalid pin stored after rebuild: %+v", tc.id, got)
+		}
 	}
 }
