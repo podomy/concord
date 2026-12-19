@@ -19,6 +19,7 @@ import (
 	"io"
 	"maps"
 	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -841,6 +842,16 @@ func checkChunkSize(store blobIface, chunk string) error {
 	return nil
 }
 
+// blobTickBudget bounds one anti-entropy tick. The tick runs on the
+// daemon-lifetime context, so without a derived deadline a peer that
+// stalls mid-body (headers sent, body never arriving) would hold its
+// worker and the tick's WaitGroup indefinitely. Every fetch in the
+// tick is created with the tick context (manifest, tags, blob
+// bodies), so expiry aborts the reads and the next tick retries. It
+// is a variable so tests can shrink it instead of sleeping through
+// the production value.
+var blobTickBudget = 30 * time.Second
+
 // tickBlobs runs one anti-entropy pass: wanted digests first, then
 // peer-published tags, capped per tick. It prunes tombstoned or gone
 // wanted entries when a live view is set and sweeps departed peer
@@ -849,17 +860,31 @@ func (b *BlobSyncer) tickBlobs(ctx context.Context) {
 	if b.store == nil {
 		return
 	}
-	b.pruneTickWanted()
-	wanted := b.snapshotWanted()
 	peers, err := b.collectBlobPeers()
 	if err != nil {
 		b.logger.Warn("blob peers unavailable", logs.Error(err))
 		return
 	}
+	b.tickBlobsPeers(ctx, peers)
+}
+
+// tickBlobsPeers runs one pass against an already-collected peer set
+// under a per-tick deadline derived from the caller context. It
+// prunes tombstoned or gone wanted entries when a live view is set
+// and sweeps departed cursors (both after peer collection, so an
+// empty peer set still prunes and sweeps), then discovers and
+// fetches under the tick deadline, so a stalled body aborts the tick
+// instead of wedging a worker. Discovery skips when every wanted
+// root is already complete locally (the allWantedComplete fast path).
+func (b *BlobSyncer) tickBlobsPeers(ctx context.Context, peers []blobPeer) {
+	tickCtx, cancel := context.WithTimeout(ctx, blobTickBudget)
+	defer cancel()
+	b.pruneTickWanted()
+	wanted := b.snapshotWanted()
 	b.sweepDepartedCursors(peers)
 	var discovered []string
-	if !b.allWantedComplete(ctx, wanted) {
-		discovered = b.discoverRoots(ctx, peers)
+	if !b.allWantedComplete(tickCtx, wanted) {
+		discovered = b.discoverRoots(tickCtx, peers)
 	}
 	wantedWork, discoveredWork := b.selectTickWork(wanted, discovered)
 	work := append(slices.Clone(wantedWork), discoveredWork...)
@@ -877,7 +902,7 @@ func (b *BlobSyncer) tickBlobs(ctx context.Context) {
 	for _, root := range discoveredWork {
 		rawCaps[root] = maxDiscoveredRawBytes
 	}
-	failed := b.fetchWantedRootsMode(ctx, work, peers, rawCaps)
+	failed := b.fetchWantedRootsMode(tickCtx, work, peers, rawCaps)
 	if len(failed) > 0 {
 		b.logger.Warn("blob tick incomplete",
 			logs.Int("missing", len(failed)),
@@ -1016,6 +1041,43 @@ type blobPeer struct {
 	base string
 }
 
+// deadPeerSet remembers peers that timed out during one dispatch, so
+// later roots in the same dispatch skip them instead of each burning
+// a fresh set of transport timeouts. One set lives for one
+// fetchWantedRootsMode dispatch; the next tick (or Ensure call)
+// starts empty and retries every peer. A nil set disables tracking,
+// which is how the direct fetchOneRoot callers (tests) run.
+type deadPeerSet struct {
+	mu   sync.Mutex
+	dead map[uuid.UUID]struct{}
+}
+
+// newDeadPeerSet creates an empty per-dispatch dead peer set.
+func newDeadPeerSet() *deadPeerSet {
+	return &deadPeerSet{dead: make(map[uuid.UUID]struct{})}
+}
+
+// has reports whether id timed out earlier this dispatch.
+func (s *deadPeerSet) has(id uuid.UUID) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.dead[id]
+	return ok
+}
+
+// add remembers id as timed out for the rest of the dispatch.
+func (s *deadPeerSet) add(id uuid.UUID) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dead[id] = struct{}{}
+}
+
 // collectBlobPeers lists alive members and maps them to registry base
 // URLs. The IP comes from member.Address.Addr with the registry port,
 // never member.Address itself: that port is memberlist gossip, and
@@ -1086,12 +1148,13 @@ func (b *BlobSyncer) fetchWantedRootsMode(ctx context.Context, wanted []string, 
 	var mu sync.Mutex
 	failed := make(map[string]error)
 	done := make(map[string]struct{})
+	dead := newDeadPeerSet()
 	workers := min(blobMaxConcurrent, len(wanted))
 	for w := range workers {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			b.blobWorker(ctx, worker, peers, jobs, &mu, failed, done)
+			b.blobWorker(ctx, worker, peers, jobs, &mu, failed, done, dead)
 		}(w)
 	}
 	go func() {
@@ -1136,7 +1199,7 @@ func (b *BlobSyncer) missingWithoutPeers(ctx context.Context, wanted []string) m
 // the job index so load spreads across peers instead of converging on
 // the sorted first peer. Start staggers by worker slot plus 0-200ms
 // jitter so restarts do not burst in lockstep.
-func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPeer, jobs <-chan blobJob, mu *sync.Mutex, failed map[string]error, done map[string]struct{}) {
+func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPeer, jobs <-chan blobJob, mu *sync.Mutex, failed map[string]error, done map[string]struct{}, dead *deadPeerSet) {
 	slept := false
 	index := 0
 	for job := range jobs {
@@ -1156,7 +1219,7 @@ func (b *BlobSyncer) blobWorker(ctx context.Context, worker int, peers []blobPee
 		}
 		ordered := rotateBlobPeers(peers, index)
 		index++
-		if b.fetchOneRootMode(ctx, root, ordered, job.rawCap) {
+		if b.fetchOneRootMode(ctx, root, ordered, job.rawCap, dead) {
 			mu.Lock()
 			done[root] = struct{}{}
 			mu.Unlock()
@@ -1248,13 +1311,17 @@ func rotateBlobPeers(peers []blobPeer, n int) []blobPeer {
 // peer failures stay debug level because the next peer or tick
 // retries them.
 func (b *BlobSyncer) fetchOneRoot(ctx context.Context, root string, peers []blobPeer) bool {
-	return b.fetchOneRootMode(ctx, root, peers, maxBlobRawBytes)
+	return b.fetchOneRootMode(ctx, root, peers, maxBlobRawBytes, nil)
 }
 
 // fetchOneRootMode is fetchOneRoot with an explicit raw-fallback
-// cap (zero = manifest-only). Discovered roots pass
-// maxDiscoveredRawBytes; wanted roots pass maxBlobRawBytes.
-func (b *BlobSyncer) fetchOneRootMode(ctx context.Context, root string, peers []blobPeer, rawCap int64) bool {
+// cap (zero = manifest-only) and the dispatch dead-peer set.
+// Discovered roots pass maxDiscoveredRawBytes; wanted roots pass
+// maxBlobRawBytes. Peers that timed out earlier in the same dispatch
+// are skipped, and a peer whose fetch times out here joins the set
+// for the remaining roots. A nil dead set disables tracking, which
+// is how the direct fetchOneRoot callers (tests) run.
+func (b *BlobSyncer) fetchOneRootMode(ctx context.Context, root string, peers []blobPeer, rawCap int64, dead *deadPeerSet) bool {
 	complete, err := b.isComplete(ctx, root)
 	if err != nil {
 		b.logger.Warn("blob completeness check failed", logs.String("digest", root), logs.Error(err))
@@ -1268,10 +1335,16 @@ func (b *BlobSyncer) fetchOneRootMode(ctx context.Context, root string, peers []
 		if err != nil {
 			return false
 		}
+		if dead.has(peer.id) {
+			continue
+		}
 		fetchErr := b.fetchRootFromPeerMode(ctx, peer, root, rawCap)
 		if fetchErr == nil {
 			b.clearRootCursors(peers, root)
 			return true
+		}
+		if isTimeoutError(fetchErr) {
+			dead.add(peer.id)
 		}
 		b.logger.Debug("blob fetch failed, trying next peer",
 			logs.String("digest", root),
@@ -1314,7 +1387,12 @@ func (b *BlobSyncer) clearRootCursors(peers []blobPeer, root string) {
 // untagged content under rawCap (zero disables the fallback). Raw
 // failures back off per (peer, root): while backing off, the
 // fallback fails fast without streaming bytes from that peer
-// again. Both errors join when neither serves.
+// again. Both errors join when neither serves. A timeout-class
+// manifest failure skips the raw fallback entirely: the peer just
+// proved it cannot answer in time, and a second full-timeout request
+// to the same peer only doubles the stall (and records no raw
+// failure, because no raw fetch was attempted). The next peer or
+// tick retries.
 func (b *BlobSyncer) fetchRootFromPeerMode(ctx context.Context, peer blobPeer, root string, rawCap int64) error {
 	tag := strings.TrimPrefix(root, "sha256:")
 	raw, dm, err := b.client.FetchManifestTag(ctx, peer.base, blobSyncRepo, tag)
@@ -1322,6 +1400,9 @@ func (b *BlobSyncer) fetchRootFromPeerMode(ctx context.Context, peer blobPeer, r
 		return b.fetchManifestRoot(ctx, peer, root, raw, dm)
 	}
 	manifestErr := err
+	if isTimeoutError(manifestErr) {
+		return fmt.Errorf("fetch root %s: %w", root, manifestErr)
+	}
 	if rawCap <= 0 {
 		return fmt.Errorf("fetch root %s: %w", root, manifestErr)
 	}
@@ -1337,6 +1418,20 @@ func (b *BlobSyncer) fetchRootFromPeerMode(ctx context.Context, peer blobPeer, r
 		b.noteRawFailure(peer, root)
 	}
 	return fmt.Errorf("fetch root %s: %w", root, errors.Join(manifestErr, err))
+}
+
+// isTimeoutError reports whether err is a deadline expiry or a
+// network timeout: the classes where retrying the same peer right
+// away only burns another full timeout.
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	if ok {
+		return netErr.Timeout()
+	}
+	return false
 }
 
 // fetchManifestRoot fetches the published manifest's missing chunks,

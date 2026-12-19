@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"sync"
@@ -666,6 +667,182 @@ func TestSyncOneAppliesEventsBeforeCursor(t *testing.T) {
 	}
 	if len(j.events) != 1 {
 		t.Fatalf("idempotent apply failed, len=%d", len(j.events))
+	}
+}
+
+// blockingSyncer stalls one peer until its context ends and answers
+// every other peer at once, recording when each side returned.
+type blockingSyncer struct {
+	mu         sync.Mutex
+	blockAddr  string
+	nextCursor string
+	fastAt     time.Time
+	slowAt     time.Time
+}
+
+// Sync stalls the blocked address until ctx ends and answers every
+// other peer at once with a valid (canonical UUID) next cursor.
+func (f *blockingSyncer) Sync(ctx context.Context, peer netip.AddrPort, _ transport.Peer, _ transport.SyncRequest) (transport.SyncResponse, error) {
+	if peer.String() == f.blockAddr {
+		<-ctx.Done()
+		f.mu.Lock()
+		f.slowAt = time.Now()
+		f.mu.Unlock()
+		return transport.SyncResponse{}, fmt.Errorf("stalled sync: %w", ctx.Err())
+	}
+	f.mu.Lock()
+	f.fastAt = time.Now()
+	f.mu.Unlock()
+	return transport.SyncResponse{NextCursor: f.nextCursor}, nil
+}
+
+// A peer stalled at the transport timeout waits out only the tick
+// budget, and the fast peer still syncs inside that window instead
+// of queued behind the stall. Not parallel: it shrinks the package
+// tick budget for the duration of the test.
+func TestPullPeriodicSlowPeerDoesNotBlockFastPeer(t *testing.T) {
+	old := pullTickBudget
+	pullTickBudget = time.Second
+	t.Cleanup(func() { pullTickBudget = old })
+
+	slowID := uuid.New()
+	fastID := uuid.New()
+	slow := keyedNode(slowID, "192.0.2.1:7946")
+	fast := keyedNode(fastID, "192.0.2.2:7946")
+	// The blocked address uses the transport port syncOne dials, and
+	// the fast reply cursor must be a valid UUID or advance rejects it.
+	fake := &blockingSyncer{blockAddr: "192.0.2.1:8443", nextCursor: cursorWB}
+	cursors := map[uuid.UUID]string{}
+
+	started := time.Now()
+	pullPeriodic(context.Background(), logs.NewNop(), testPullState(fake, cursors),
+		map[uuid.UUID]peerdiscovery.Node{slowID: slow, fastID: fast},
+		map[uuid.UUID]struct{}{})
+	elapsed := time.Since(started)
+	if elapsed > 5*time.Second {
+		t.Fatalf("pullPeriodic took %v, want it bounded near the 1s tick budget", elapsed)
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.fastAt.IsZero() {
+		t.Fatal("fast peer never synced")
+	}
+	if !fake.slowAt.IsZero() && fake.fastAt.After(fake.slowAt) {
+		t.Fatalf("fast peer synced after the slow peer returned (%v > %v); pulls were not concurrent", fake.fastAt, fake.slowAt)
+	}
+	if cursors[fastID] != cursorWB {
+		t.Fatalf("fast peer cursor = %q, want %q", cursors[fastID], cursorWB)
+	}
+	if cursors[slowID] != "" {
+		t.Fatalf("slow peer cursor = %q, want unadvanced", cursors[slowID])
+	}
+}
+
+// ctxIgnoringStalledSyncer blocks until released, ignoring its
+// context the way a wedged transport call would: only the tick
+// budget-plus-grace wait can bound it.
+type ctxIgnoringStalledSyncer struct {
+	release chan struct{}
+	mu      sync.Mutex
+	calls   int
+}
+
+// Sync blocks on the release channel regardless of ctx, then fails.
+func (f *ctxIgnoringStalledSyncer) Sync(_ context.Context, _ netip.AddrPort, _ transport.Peer, _ transport.SyncRequest) (transport.SyncResponse, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	<-f.release
+	return transport.SyncResponse{}, errors.New("stalled peer released") //nolint:wrapcheck // test fake error
+}
+
+// callCount returns the recorded Sync calls.
+func (f *ctxIgnoringStalledSyncer) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// A meet peer that ignores its context must not block the tick past
+// budget plus grace: the tick logs it, skips it in the periodic pass
+// (already attempted), and moves on with its cursor unadvanced. Not
+// parallel: it shrinks the package tick budget and grace.
+func TestPullTickStalledMeetDoesNotBlockTick(t *testing.T) {
+	oldBudget, oldGrace := pullTickBudget, pullTickGrace
+	pullTickBudget = 200 * time.Millisecond
+	pullTickGrace = 200 * time.Millisecond
+	t.Cleanup(func() {
+		pullTickBudget = oldBudget
+		pullTickGrace = oldGrace
+	})
+
+	self := uuid.New()
+	peerID := uuid.New()
+	peer := keyedNode(peerID, "192.0.2.9:7946")
+	src := &fakeMembers{list: []peerdiscovery.Node{
+		{ID: self, Address: mustAddrPort("127.0.0.1:7946"), State: peerdiscovery.NodeStateAlive},
+		peer,
+	}}
+	fake := &ctxIgnoringStalledSyncer{release: make(chan struct{})}
+	cursors := map[uuid.UUID]string{}
+
+	startedAt := time.Now()
+	_ = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), nil)
+	elapsed := time.Since(startedAt)
+	if elapsed > 3*time.Second {
+		t.Fatalf("pullTick took %v with a stalled meet peer, want it bounded near budget plus grace", elapsed)
+	}
+
+	// Release the lingering goroutine so it unwinds (its tick context
+	// is already expired, and its Sync now fails, so it never
+	// reaches the apply lock or the cursor).
+	close(fake.release)
+	time.Sleep(300 * time.Millisecond)
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("calls = %d, want 1 (meet only, periodic skips the attempted peer)", got)
+	}
+	if cursors[peerID] != "" {
+		t.Fatalf("cursor = %q, want unadvanced after a stalled meet", cursors[peerID])
+	}
+}
+
+// When the apply lock cannot be acquired within the tick context, the
+// page is skipped this tick: no apply, no cursor advance, so the next
+// tick refetches it. Not parallel: it holds the shared apply
+// semaphore.
+func TestSyncOneApplyLockTimeoutLeavesCursor(t *testing.T) {
+	peerID := uuid.New()
+	member := dummyNode(peerID)
+	cursors := map[uuid.UUID]string{peerID: cursorProgress}
+	ev := mustEvent()
+	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: ev.ID.String(), Events: []journal.Event{ev}}}
+	j := &memJournal{}
+	state := pullState{
+		syncer:  fake,
+		journal: j,
+		byID:    &journalIndex{j: j},
+		port:    8443,
+		cursors: cursors,
+	}
+
+	applyPageSem <- struct{}{}
+	defer func() { <-applyPageSem }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	startedAt := time.Now()
+	if syncOne(ctx, logs.NewNop(), state, member) {
+		t.Fatal("expected failure when the apply lock times out")
+	}
+	if elapsed := time.Since(startedAt); elapsed > 2*time.Second {
+		t.Fatalf("syncOne took %v, want it bounded by the lock timeout", elapsed)
+	}
+	if cursors[peerID] != cursorProgress {
+		t.Fatalf("cursor = %q, want unadvanced %q when apply was skipped", cursors[peerID], cursorProgress)
+	}
+	if len(j.events) != 0 {
+		t.Fatalf("applied = %d events, want 0 when apply was skipped", len(j.events))
 	}
 }
 

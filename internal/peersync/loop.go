@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,50 @@ const (
 	// the loop.
 	maxPagesPerTick = 10
 )
+
+// pullTickBudget bounds one whole tick (meet pulls plus the periodic
+// pass) across all peers. A peer stalled at the transport timeout must
+// not burn successive page timeouts and starve every later peer in the
+// pass; the next tick retries it from the same cursor. It is a variable
+// so tests can shrink it instead of sleeping through the production
+// value.
+var pullTickBudget = 15 * time.Second
+
+// pullTickGrace bounds how long a tick waits past its budget for
+// in-flight peer goroutines to notice the expired tick context and
+// unwind. Past budget plus grace the tick logs the stragglers and
+// moves on: a goroutine that ignores its context may linger, but the
+// tick loop itself never wedges on it. It is a variable so tests can
+// shrink it alongside pullTickBudget.
+var pullTickGrace = 5 * time.Second
+
+// slowPullThreshold is the per-peer pull duration at or past which
+// the sync logs carry a duration_ms field, so a lagging peer is
+// visible in the log instead of hiding behind a normal-looking line.
+const slowPullThreshold = 2 * time.Second
+
+// applyPageSem serializes journal and view applies across the
+// concurrent tick pulls. Network fetches run in parallel (that is
+// where the time goes); applies stay ordered so cursor advances
+// and event dedup keep their per-page semantics. It is a channel
+// semaphore (capacity one: send acquires, receive releases) rather
+// than a mutex so acquisition can select on the tick context: a
+// tick that cannot acquire within its budget skips the apply
+// without advancing the cursor instead of wedging behind a
+// lingering goroutine that still holds the lock (see acquireApply).
+var applyPageSem = make(chan struct{}, 1)
+
+// acquireApply takes the apply semaphore or returns the context
+// error when ctx ends first. The returned release function must be
+// called exactly once (it returns the semaphore token).
+func acquireApply(ctx context.Context) (func(), error) {
+	select {
+	case applyPageSem <- struct{}{}:
+		return func() { <-applyPageSem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("acquire apply lock: %w", ctx.Err())
+	}
+}
 
 // MemberSource lists current membership (memberlist).
 // *peerdiscovery.MemberService implements it.
@@ -62,11 +107,25 @@ type MemberSource interface {
 // blocks until ctx is cancelled.
 //
 // Hints wake the loop early. A hint carries a journal tip observed on the
-// hint bus and triggers the same pullTick as the ticker. Hints are
+// hint bus and pulls only its origin peer (see handleHint). Hints are
 // advisory: a nil channel disables them and the ticker still converges,
 // and a closed channel disables them the same way (receiving from a
-// closed channel would otherwise spin). The loop stays single
-// threaded, so cursors need no locking.
+// closed channel would otherwise spin).
+//
+// Tick pulls (meet and periodic) fetch peers concurrently, one
+// goroutine per peer, under one shared budget (pullTickBudget). The
+// invariants that keep that safe: the cursor map is guarded by
+// cursorMu (lookup and advance only; canonical UUID validation is
+// unchanged), journal and view applies are serialized by
+// applyPageSem so applies and cursor advances keep per-page order,
+// and journal append stays idempotent at the record layer. A tick
+// waits at most budget plus grace (pullTickGrace) for its
+// goroutines, logs any stragglers by peer and phase, and continues;
+// lingering goroutines stay safe against later ticks because cursor
+// access is locked, apply acquisition is context-aware (a page that
+// cannot acquire within its tick context is skipped with its cursor
+// unadvanced and retried next tick), and the hint fast-path stays a
+// single origin-only syncOne outside the tick machinery.
 func RunPullLoop(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -220,8 +279,13 @@ func pullTick(
 	}
 
 	current := membersExceptSelf(selfID, list)
-	attempted := pullMeet(ctx, logger, state, previous, current)
-	pullPeriodic(ctx, logger, state, current, attempted)
+	// One budget context covers the whole tick: meet pulls first,
+	// then the periodic pass, both bounded by the same deadline so a
+	// stalled meet peer cannot leave the periodic pass a fresh window.
+	tickCtx, cancel := context.WithTimeout(ctx, pullTickBudget)
+	defer cancel()
+	attempted := pullMeet(tickCtx, logger, state, previous, current)
+	pullPeriodic(tickCtx, logger, state, current, attempted)
 	return current
 }
 
@@ -237,9 +301,13 @@ func membersExceptSelf(selfID uuid.UUID, members []peerdiscovery.Node) map[uuid.
 	return current
 }
 
-// pullMeet Syncs peers that became alive this tick (first sight or dead→alive).
-// Returns every attempted ID; the periodic pass skips them so one tick
-// never dials a peer twice, failed or not (the next tick retries).
+// pullMeet Syncs peers that became alive this tick (first sight or
+// dead-to-alive). Returns every attempted ID; the periodic pass skips
+// them so one tick never dials a peer twice, failed or not (the next
+// tick retries). Meet pulls run concurrently under the tick budget
+// context and wait bounded (see runTickSyncs): a peer that ignores its
+// context delays neither the other meet pulls nor the tick itself past
+// budget plus grace.
 func pullMeet(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -247,13 +315,15 @@ func pullMeet(
 	previous, current map[uuid.UUID]peerdiscovery.Node,
 ) map[uuid.UUID]struct{} {
 	attempted := map[uuid.UUID]struct{}{}
+	var members []peerdiscovery.Node
 	for id, member := range current {
 		if !becameAlive(previous, id, member) {
 			continue
 		}
 		attempted[id] = struct{}{}
-		syncOne(ctx, logger, state, member)
+		members = append(members, member)
 	}
+	runTickSyncs(ctx, logger, state, "meet", members)
 	return attempted
 }
 
@@ -269,7 +339,14 @@ func becameAlive(previous map[uuid.UUID]peerdiscovery.Node, id uuid.UUID, member
 
 // pullPeriodic Syncs every currently alive peer that was not already
 // touched this tick (avoids double Sync on the meet tick, including
-// meet attempts that failed: the next tick retries them).
+// meet attempts that failed: the next tick retries them). Peers pull
+// concurrently under the tick budget context: a stalled peer now
+// delays only itself, and the pass as a whole stops waiting at budget
+// plus grace (see runTickSyncs) instead of burning a transport timeout
+// per page per peer. Pages within one peer stay sequential, and each
+// peer keeps its own cursor. Called from pullTick the context already
+// carries the whole-tick deadline; a direct caller without one gets a
+// fresh budget derived here.
 func pullPeriodic(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -277,15 +354,99 @@ func pullPeriodic(
 	current map[uuid.UUID]peerdiscovery.Node,
 	attemptedThisTick map[uuid.UUID]struct{},
 ) {
+	_, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, pullTickBudget)
+		defer cancel()
+	}
+	var members []peerdiscovery.Node
 	for id, member := range current {
 		if member.State != peerdiscovery.NodeStateAlive {
 			continue
 		}
-		_, ok := attemptedThisTick[id]
-		if ok {
+		_, attempted := attemptedThisTick[id]
+		if attempted {
 			continue
 		}
-		syncOne(ctx, logger, state, member)
+		members = append(members, member)
+	}
+	runTickSyncs(ctx, logger, state, "periodic", members)
+}
+
+// tickPending tracks one in-flight tick goroutine so a timeout can
+// name the peers that have not finished.
+type tickPending struct {
+	id   uuid.UUID
+	done chan struct{}
+}
+
+// tickWaitDeadline is when a tick phase stops waiting: the context
+// deadline (the tick budget) plus the grace window, or now plus both
+// when the context carries no deadline.
+func tickWaitDeadline(ctx context.Context) time.Time {
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		return deadline.Add(pullTickGrace)
+	}
+	return time.Now().Add(pullTickBudget).Add(pullTickGrace)
+}
+
+// runTickSyncs launches syncOne per member concurrently under ctx and
+// waits bounded: until every goroutine finishes, or ctx deadline plus
+// grace, whichever comes first. On timeout it logs one Warn per
+// unfinished peer (peer and phase) and returns anyway; lingering
+// goroutines may outlive the tick but stay safe against later ticks
+// (cursorMu guards the cursor map, acquireApply is context-aware).
+func runTickSyncs(
+	ctx context.Context,
+	logger *logs.Logger,
+	state pullState,
+	phase string,
+	members []peerdiscovery.Node,
+) {
+	if len(members) == 0 {
+		return
+	}
+	pending := make([]tickPending, 0, len(members))
+	var wg sync.WaitGroup
+	allDone := make(chan struct{})
+	for _, member := range members {
+		done := make(chan struct{})
+		pending = append(pending, tickPending{id: member.ID, done: done})
+		wg.Add(1)
+		go func(member peerdiscovery.Node, done chan struct{}) {
+			defer wg.Done()
+			defer close(done)
+			syncOne(ctx, logger, state, member)
+		}(member, done)
+	}
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+
+	waitFor := time.Until(tickWaitDeadline(ctx))
+	if waitFor <= 0 {
+		waitFor = pullTickGrace
+	}
+	timer := time.NewTimer(waitFor)
+	defer timer.Stop()
+	select {
+	case <-allDone:
+		return
+	case <-timer.C:
+	}
+	for _, p := range pending {
+		select {
+		case <-p.done:
+			continue
+		default:
+		}
+		logger.Warn("peer pull exceeded tick budget, goroutine may linger past this tick",
+			logs.String("peer_id", p.id.String()),
+			logs.String("phase", phase),
+		)
 	}
 }
 
@@ -293,7 +454,9 @@ func pullPeriodic(
 // idempotently and advancing the cursor only on successful applies. A full
 // page means more may wait, so it keeps pulling; a short page ends the run.
 // It reports whether the first page succeeded: a later page failing still
-// counts as synced this tick, since the progress so far is stored.
+// counts as synced this tick, since the progress so far is stored. A page
+// whose apply cannot acquire applyPageSem within ctx is skipped with its
+// cursor unadvanced (the next tick refetches it).
 func syncOne(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -311,6 +474,7 @@ func syncOne(
 		return false
 	}
 
+	started := time.Now()
 	events, applied := 0, 0
 	for page := range maxPagesPerTick {
 		req := transport.SyncRequest{
@@ -320,7 +484,27 @@ func syncOne(
 
 		res, err := state.syncer.Sync(ctx, addr, peer, req)
 		if err != nil {
-			logger.Warn("peer sync failed",
+			fields := []logs.Attr{
+				logs.String("peer_id", member.ID.String()),
+				logs.String("addr", addr.String()),
+				logs.String("cursor", req.Cursor),
+				logs.Error(err),
+			}
+			elapsed := time.Since(started)
+			if elapsed >= slowPullThreshold {
+				fields = append(fields, logs.Uint64("duration_ms", uint64(elapsed.Milliseconds()))) //nolint:gosec // elapsed since start is never negative, so milliseconds fit uint64
+			}
+			logger.Warn("peer sync failed", fields...)
+			return page > 0
+		}
+
+		// Context-aware acquire: a lingering apply from an earlier
+		// tick must not wedge this tick. When the budget ends without
+		// the lock, this page is skipped with its cursor unadvanced
+		// and the next tick refetches it.
+		releaseApply, err := acquireApply(ctx)
+		if err != nil {
+			logger.Warn("peer sync apply deferred, lock not acquired within tick budget",
 				logs.String("peer_id", member.ID.String()),
 				logs.String("addr", addr.String()),
 				logs.String("cursor", req.Cursor),
@@ -328,8 +512,8 @@ func syncOne(
 			)
 			return page > 0
 		}
-
 		pageApplied, stop, err := applyPage(ctx, logger, state, member, req, res)
+		releaseApply()
 		if err != nil {
 			return page > 0
 		}
@@ -340,13 +524,18 @@ func syncOne(
 		}
 	}
 
-	logger.Debug("peer sync ok",
+	fields := []logs.Attr{
 		logs.String("peer_id", member.ID.String()),
 		logs.String("addr", addr.String()),
 		logs.Int("events", events),
 		logs.Int("applied", applied),
 		logs.String("next_cursor", state.cursors.lookup(member.ID)),
-	)
+	}
+	elapsed := time.Since(started)
+	if elapsed >= slowPullThreshold {
+		fields = append(fields, logs.Uint64("duration_ms", uint64(elapsed.Milliseconds()))) //nolint:gosec // elapsed since start is never negative, so milliseconds fit uint64
+	}
+	logger.Debug("peer sync ok", fields...)
 	return true
 }
 

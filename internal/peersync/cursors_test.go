@@ -145,6 +145,47 @@ func TestCursorValidationRejectsMalformed(t *testing.T) {
 	}
 }
 
+// Concurrent lookup and advance on one shared cursor set (one
+// goroutine per peer in a tick) must not race the map: each peer's
+// final cursor is its own last advance. Run under -race this is the
+// cursorMu regression test.
+func TestCursorSetConcurrentAdvanceLookup(t *testing.T) {
+	t.Parallel()
+
+	const workers = 8
+	const rounds = 100
+	set := newCursorSet()
+	peers := make([]uuid.UUID, workers)
+	lasts := make([]string, workers)
+	for i := range peers {
+		peers[i] = uuid.New()
+	}
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for range rounds {
+				next := uuid.NewString()
+				if !set.advance(peers[w], next) {
+					t.Errorf("advance(%q) refused", next)
+					return
+				}
+				lasts[w] = next
+				// A racing lookup on another peer must be safe even
+				// while it may still observe an empty cursor.
+				_ = set.lookup(peers[(w+1)%workers])
+			}
+		}(w)
+	}
+	wg.Wait()
+	for w := range workers {
+		if got := set.lookup(peers[w]); got != lasts[w] {
+			t.Fatalf("peer %d cursor = %q, want own last advance %q", w, got, lasts[w])
+		}
+	}
+}
+
 // memoryCursorStore is an in-memory CursorStore for pull-loop tests: no
 // database, no disk, hermetic by construction.
 type memoryCursorStore struct {

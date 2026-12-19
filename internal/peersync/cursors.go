@@ -5,6 +5,7 @@ package peersync
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
@@ -21,6 +22,14 @@ import (
 // discards the overlap. See docs/cursors.md for the full mechanics.
 type cursorSet map[uuid.UUID]string
 
+// cursorMu guards every cursorSet map. Tick pulls run one goroutine
+// per peer, so concurrent lookups and advances (even for distinct
+// peers updating a shared map) must not race the map. The startup
+// load builds its map locally before the loop starts, and bbolt
+// save/remove touch the database (serialized by bbolt) rather than
+// the map, so neither needs cursorMu.
+var cursorMu sync.Mutex
+
 // newCursorSet creates an empty per-peer cursor set.
 func newCursorSet() cursorSet {
 	return cursorSet{}
@@ -29,6 +38,8 @@ func newCursorSet() cursorSet {
 // lookup returns the stored cursor for peer, or "" when nothing has been
 // pulled from them yet (first contact).
 func (c cursorSet) lookup(peer uuid.UUID) string {
+	cursorMu.Lock()
+	defer cursorMu.Unlock()
 	return c[peer]
 }
 
@@ -64,6 +75,8 @@ func (c cursorSet) advance(peer uuid.UUID, next string) bool {
 	if !ok {
 		return false
 	}
+	cursorMu.Lock()
+	defer cursorMu.Unlock()
 	c[peer] = canonical
 	return true
 }
