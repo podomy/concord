@@ -9,7 +9,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -17,6 +19,11 @@ import (
 
 	"github.com/podomy/concord/internal/clock"
 )
+
+// maxCAFileBytes caps CA cert and key reads at 64 KiB, far past any
+// real PEM for the RSA sizes accepted here, so a swapped or grown file
+// cannot load unbounded memory.
+const maxCAFileBytes = 64 << 10
 
 // WriteCA creates a new self-signed CA and writes ca.crt and ca.key to the
 // default certs directory.
@@ -30,6 +37,14 @@ import (
 // mode 0600 first, and a warning naming the backup goes to stderr. The
 // generation still supersedes: there is no revocation list, the new CA
 // simply replaces the old binding (see Ensure).
+//
+// Both new files are fully staged (temp file, fsync, close) before either
+// rename runs, so a staging failure leaves the old pair untouched. A crash
+// between the two renames can still leave new ca.crt beside old ca.key (or
+// the reverse): restore both .bak files together as a pair (see
+// docs/deployment.md) and rerun provisioning. A directory fsync failure
+// after the renames is not reported: the install already succeeded and
+// WriteCA has no logger to carry the durability warning.
 func WriteCA() error {
 	caDER, _, caKey, err := createCA()
 	if err != nil {
@@ -49,12 +64,35 @@ func WriteCA() error {
 	if err != nil {
 		return fmt.Errorf("backup CA key: %w", err)
 	}
-	if err = writePEM(paths.CA, "CERTIFICATE", caDER); err != nil {
-		return fmt.Errorf("write pem: %w", err)
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(caKey)})
+
+	tmpCert, err := stageCAFile(filepath.Clean(paths.CA), certPEM)
+	if err != nil {
+		return fmt.Errorf("stage ca cert: %w", err)
 	}
-	if err = writePEM(paths.CAKey, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(caKey)); err != nil {
-		return fmt.Errorf("write pem: %w", err)
+	tmpKey, err := stageCAFile(filepath.Clean(paths.CAKey), keyPEM)
+	if err != nil {
+		_ = os.Remove(tmpCert) //nolint:errcheck // best-effort cleanup of staged cert temp
+		return fmt.Errorf("stage ca key: %w", err)
 	}
+
+	err = os.Rename(tmpCert, paths.CA)
+	if err != nil {
+		_ = os.Remove(tmpCert) //nolint:errcheck // best-effort cleanup of staged cert temp
+		_ = os.Remove(tmpKey)  //nolint:errcheck // best-effort cleanup of staged key temp
+		return fmt.Errorf("rename ca cert: %w", err)
+	}
+	err = os.Rename(tmpKey, paths.CAKey)
+	if err != nil {
+		_ = os.Remove(tmpKey) //nolint:errcheck // best-effort cleanup of staged key temp
+		return fmt.Errorf("rename ca key: %w", err)
+	}
+	// Both renames landed: the pair is installed. Directory fsync only
+	// affects crash durability of the renames, so its failure is ignored
+	// here rather than reported as a failed install that actually stuck.
+	_ = syncCertDir(filepath.Dir(paths.CA)) //nolint:errcheck // post-install dirsync is best-effort, WriteCA has no logger
 	return nil
 }
 
@@ -65,24 +103,126 @@ func WriteCA() error {
 // message must survive any log configuration.
 func backupCAFile(path string) error {
 	// #nosec G304: paths come from DefaultPaths (local config dir).
-	raw, err := os.ReadFile(path)
+	raw, err := readCAFileCapped(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("read existing %s: %w", path, err)
 	}
+	// readCAFileCapped returns at most maxCAFileBytes+1 bytes, so the cap
+	// itself proves the file was truncated by the read. Refuse before any
+	// .bak is written: a truncated backup claimed complete is worse than
+	// no backup, and WriteCA must not overwrite the originals on this path.
+	if len(raw) > maxCAFileBytes {
+		return fmt.Errorf("existing %s too large %d bytes, refusing truncated backup", path, len(raw))
+	}
 	bak := path + ".bak"
 	// #nosec G703: bak appends a fixed suffix to a DefaultPaths entry (local config dir).
-	if err := os.WriteFile(bak, raw, 0o600); err != nil {
+	err = writeCAFileAtomic(bak, raw)
+	if err != nil {
 		return fmt.Errorf("back up %s to %s: %w", path, bak, err)
 	}
-	// WriteFile applies the mode only on creation; an older backup with
-	// wider permissions stays tight.
-	if err := os.Chmod(bak, 0o600); err != nil {
-		return fmt.Errorf("chmod backup %s: %w", bak, err)
-	}
 	fmt.Fprintf(os.Stderr, "warning: WriteCA replaced %s; previous copy kept at %s (mode 0600)\n", path, bak) //nolint:errcheck // best-effort stderr warning, WriteCA has no logger
+	return nil
+}
+
+// readCAFileCapped reads path through an opened handle capped at
+// maxCAFileBytes+1 bytes, so a file grown after any stat cannot load
+// unbounded memory.
+func readCAFileCapped(path string) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // paths come from DefaultPaths (local config dir)
+	if err != nil {
+		return nil, fmt.Errorf("open ca file: %w", err)
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, maxCAFileBytes+1))
+	if err != nil {
+		_ = f.Close() //nolint:errcheck // close error folded into read error
+		return nil, fmt.Errorf("read ca file: %w", err)
+	}
+	err = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("close ca file: %w", err)
+	}
+	return buf, nil
+}
+
+// stageCAFile writes data to a synced temp file beside path (mode 0600)
+// and returns the temp name. The caller renames it over path; when two
+// files must land as a pair (WriteCA), staging both first means a staging
+// failure renames neither. On error the temp file is removed.
+func stageCAFile(path string, data []byte) (string, error) {
+	dir := filepath.Dir(path)
+	err := os.MkdirAll(dir, 0o700)
+	if err != nil {
+		return "", fmt.Errorf("create certs dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp ca file: %w", err)
+	}
+	tmpName := tmp.Name()
+	err = tmp.Chmod(0o600)
+	if err != nil {
+		_ = tmp.Close()        //nolint:errcheck // best-effort cleanup after failed chmod
+		_ = os.Remove(tmpName) //nolint:errcheck // best-effort temp cleanup
+		return "", fmt.Errorf("chmod temp ca file: %w", err)
+	}
+	_, err = tmp.Write(data)
+	if err != nil {
+		_ = tmp.Close()        //nolint:errcheck // best-effort cleanup after failed write
+		_ = os.Remove(tmpName) //nolint:errcheck // best-effort temp cleanup
+		return "", fmt.Errorf("write ca file: %w", err)
+	}
+	err = tmp.Sync()
+	if err != nil {
+		_ = tmp.Close()        //nolint:errcheck // best-effort cleanup after failed sync
+		_ = os.Remove(tmpName) //nolint:errcheck // best-effort temp cleanup
+		return "", fmt.Errorf("sync ca file: %w", err)
+	}
+	err = tmp.Close()
+	if err != nil {
+		_ = os.Remove(tmpName) //nolint:errcheck // best-effort temp cleanup
+		return "", fmt.Errorf("close ca file: %w", err)
+	}
+	return tmpName, nil
+}
+
+// writeCAFileAtomic writes data to path via a temp file in the same
+// directory: chmod 0600, fsync the file, rename over path, then fsync
+// the directory. A crash leaves either the old file or the new file,
+// never a truncated half-write. A directory fsync failure after the
+// rename is ignored: the install already succeeded, so reporting it
+// would claim a failed write that actually stuck.
+func writeCAFileAtomic(path string, data []byte) error {
+	tmpName, err := stageCAFile(path, data)
+	if err != nil {
+		return err
+	}
+	err = os.Rename(tmpName, path)
+	if err != nil {
+		_ = os.Remove(tmpName) //nolint:errcheck // best-effort temp cleanup
+		return fmt.Errorf("rename ca file: %w", err)
+	}
+	_ = syncCertDir(filepath.Dir(path)) //nolint:errcheck // post-install dirsync is best-effort, no logger here
+	return nil
+}
+
+// syncCertDir fsyncs dir so a rename inside it is durable.
+func syncCertDir(dir string) error {
+	f, err := os.Open(dir) //nolint:gosec // dir is a DefaultPaths directory
+	if err != nil {
+		return fmt.Errorf("open certs dir for sync: %w", err)
+	}
+	err = f.Sync()
+	if err != nil {
+		_ = f.Close() //nolint:errcheck // close error folded into sync error
+		return fmt.Errorf("sync certs dir: %w", err)
+	}
+	err = f.Close()
+	if err != nil {
+		return fmt.Errorf("close certs dir: %w", err)
+	}
 	return nil
 }
 
@@ -104,9 +244,12 @@ func loadCA(paths Paths) (*x509.Certificate, *rsa.PrivateKey, error) {
 // loadCACert reads and parses the CA certificate at path.
 func loadCACert(path string) (*x509.Certificate, error) {
 	// #nosec G304: paths come from DefaultPaths (local config dir).
-	caPEM, err := os.ReadFile(path)
+	caPEM, err := readCAFileCapped(path)
 	if err != nil {
 		return nil, fmt.Errorf("read ca cert: %w", err)
+	}
+	if int64(len(caPEM)) > maxCAFileBytes {
+		return nil, fmt.Errorf("ca cert too large %d bytes", len(caPEM))
 	}
 	block, _ := pem.Decode(caPEM)
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -122,9 +265,12 @@ func loadCACert(path string) (*x509.Certificate, error) {
 // loadCAKey reads and parses the CA private key at path.
 func loadCAKey(path string) (*rsa.PrivateKey, error) {
 	// #nosec G304: paths come from DefaultPaths (local config dir).
-	keyPEM, err := os.ReadFile(path)
+	keyPEM, err := readCAFileCapped(path)
 	if err != nil {
 		return nil, fmt.Errorf("read ca key: %w", err)
+	}
+	if int64(len(keyPEM)) > maxCAFileBytes {
+		return nil, fmt.Errorf("ca key too large %d bytes", len(keyPEM))
 	}
 	keyBlock, _ := pem.Decode(keyPEM)
 	if keyBlock == nil {
@@ -177,7 +323,7 @@ func parsePKCS8RSAKey(der []byte) (*rsa.PrivateKey, error) {
 // implementation cap (20 octets).
 // Used only by WriteCA (provisioning), never by Ensure or node startup.
 func createCA() (caDER []byte, caCert *x509.Certificate, caKey *rsa.PrivateKey, err error) {
-	caKey, err = rsa.GenerateKey(rand.Reader, 2048)
+	caKey, err = rsa.GenerateKey(rand.Reader, MinCAKeyBits)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("rsa generate ca key: %w", err)
 	}
@@ -207,26 +353,4 @@ func createCA() (caDER []byte, caCert *x509.Certificate, caKey *rsa.PrivateKey, 
 		return nil, nil, nil, fmt.Errorf("parse ca certificate: %w", err)
 	}
 	return caDER, caCert, caKey, nil
-}
-
-// writePEM writes der as a single PEM block of the given type to path.
-// Files are created or truncated with mode 0600 (owner read/write only).
-func writePEM(path, blockType string, der []byte) (err error) {
-	f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			if err != nil {
-				err = fmt.Errorf("close %s: %w; original error: %w", path, closeErr, err)
-				return
-			}
-			err = fmt.Errorf("close %s: %w", path, closeErr)
-		}
-	}()
-	if err = pem.Encode(f, &pem.Block{Type: blockType, Bytes: der}); err != nil {
-		return fmt.Errorf("encode %s: %w", path, err)
-	}
-	return nil
 }

@@ -45,7 +45,8 @@ func Dir() (string, error) {
 	}
 
 	certsDir := filepath.Join(dir, "concord", "certs")
-	if err := os.MkdirAll(certsDir, 0o700); err != nil {
+	err = os.MkdirAll(certsDir, 0o700)
+	if err != nil {
 		return "", fmt.Errorf("create certs directory: %w", err)
 	}
 

@@ -12,6 +12,8 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+
+	"github.com/podomy/concord/internal/clock"
 )
 
 const (
@@ -57,7 +59,10 @@ func buildNodeKeyBinding(nodeID uuid.UUID, generation uint64, pub []byte) []byte
 // rotation. The highest generation seen for a node wins, so a signature over
 // one generation can never authorize another. The output is raw RSA signature
 // bytes, not a certificate, and carries no timestamp or validity window. It is
-// the node's membership credential for the Noise transport.
+// the node's membership credential for the Noise transport. Signing first
+// re-validates the on-disk CA with requireCA plus validateCA at the current
+// time, so an expired, non-CA, or weak CA fails closed here instead of
+// minting bindings nobody should trust.
 //
 // VerifyNodeKey checks the same binding against the CA public key. Both sides
 // go through buildNodeKeyBinding so the signed bytes can never diverge.
@@ -71,9 +76,19 @@ func SignNodeKey(nodeID uuid.UUID, generation uint64, pub []byte) ([]byte, error
 		return nil, fmt.Errorf("default paths: %w", err)
 	}
 
-	_, caKey, err := loadCA(paths)
+	err = requireCA(paths)
+	if err != nil {
+		return nil, err
+	}
+
+	caCert, caKey, err := loadCA(paths)
 	if err != nil {
 		return nil, fmt.Errorf("load ca: %w", err)
+	}
+
+	err = validateCA(caCert, caKey, clock.Now())
+	if err != nil {
+		return nil, fmt.Errorf("validate ca: %w", err)
 	}
 
 	msg := buildNodeKeyBinding(nodeID, generation, pub)
@@ -90,9 +105,15 @@ func SignNodeKey(nodeID uuid.UUID, generation uint64, pub []byte) ([]byte, error
 // VerifyNodeKey checks that pub belongs to nodeID at generation under a fleet
 // CA signature. The caCert argument is the parsed ca.crt, used only as a
 // carrier for the CA RSA public key: never X.509 chain rules and never the
-// certificate dates. A nil error means the key is a fleet member. Comparing
-// generations across competing bindings is the caller's job, not this
-// function's.
+// certificate dates. Expiry and CA structure are startup-only enforcement:
+// Ensure and SignNodeKey run validateCA against clock.Now, and
+// transport.LoadCACert rejects non-CA, weak, or expired certs at load.
+// VerifyNodeKey deliberately admits a validly signed parcel whose carrier
+// cert has since expired, because sessions already established at the
+// expiry boundary must not flap; a restart re-runs the load checks and
+// fails closed. A nil error means the key is a fleet member at signature
+// time. Comparing generations across competing bindings is the caller's
+// job, not this function's.
 func VerifyNodeKey(
 	caCert *x509.Certificate,
 	nodeID uuid.UUID,
@@ -111,6 +132,9 @@ func VerifyNodeKey(
 	rsaPub, ok := caCert.PublicKey.(*rsa.PublicKey)
 	if !ok {
 		return fmt.Errorf("verify node key: ca key is %T, want *rsa.PublicKey", caCert.PublicKey)
+	}
+	if rsaPub.N.BitLen() < MinCAKeyBits {
+		return fmt.Errorf("verify node key: ca key is %d bits, want at least %d", rsaPub.N.BitLen(), MinCAKeyBits)
 	}
 
 	msg := buildNodeKeyBinding(nodeID, generation, pub)
