@@ -65,8 +65,8 @@ const imageSmallBlobCapBytes = 10 << 20
 // newSandboxLauncher builds the launcher for one image start. A var so
 // tests stub the sandbox boundary; production returns the host-sharing
 // SandboxLauncher for the assembled rootfs.
-var newSandboxLauncher = func(root string, memMB int64) proc.Launcher {
-	return proc.SandboxLauncher{Root: root, MemoryMB: memMB, Network: true}
+var newSandboxLauncher = func(root string, memMB int64, logger *logs.Logger) proc.Launcher {
+	return proc.SandboxLauncher{Root: root, MemoryMB: memMB, Network: true, Logger: logger}
 }
 
 // startImageProcess stages an image workload rootfs and starts it
@@ -108,7 +108,7 @@ func startImageProcess(
 	if cfg.Dir == "/" && imgCfg.Config.WorkingDir != "" && imgCfg.Config.WorkingDir != "/" {
 		logger.Warn("image workdir falls back to /", logs.String("id", spec.ID.String()), logs.String("workdir", imgCfg.Config.WorkingDir))
 	}
-	launcher := newSandboxLauncher(rootfs, spec.Resources.MemoryMB)
+	launcher := newSandboxLauncher(rootfs, spec.Resources.MemoryMB, logger)
 	return launchWithConfig(ctx, logger, launcher, j, nodeID, spec, cfg, running, exitEvents, peerService, views)
 }
 
@@ -791,6 +791,7 @@ func buildImageStartConfig(spec workload.Spec, imgCfg blob.ImageConfig, sampler 
 	env = appendMemLimit(env, spec.Resources.MemoryMB)
 	cfg := proc.StartConfig{
 		ID:      spec.ID,
+		Epoch:   spec.AssignmentEpoch,
 		BinPath: argv[0],
 		Args:    argv[1:],
 		Env:     env,

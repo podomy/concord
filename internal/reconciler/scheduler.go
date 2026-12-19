@@ -133,9 +133,10 @@ func scheduleWorkloads(
 	advanceEvictTick()
 	pending := pendingIndexes(specs, alive)
 	reserved := make(map[uuid.UUID]uint64)
+	counts := make(map[uuid.UUID]int)
 	evictions := 0
 	for _, i := range pending {
-		schedulePending(ctx, logger, j, views, nodeID, members, specs, reserved, i, &evictions)
+		schedulePending(ctx, logger, j, views, nodeID, members, specs, reserved, counts, i, &evictions)
 	}
 }
 
@@ -179,13 +180,14 @@ func schedulePending(
 	members []peerdiscovery.Node,
 	specs []workload.Spec,
 	reserved map[uuid.UUID]uint64,
+	counts map[uuid.UUID]int,
 	i int,
 	evictions *int,
 ) {
 	spec := &specs[i]
 	initial := spec.AssignedNodeID == uuid.Nil
 
-	chosenMember, ok := pickNode(members, *spec, reserved)
+	chosenMember, ok := pickNodeCounts(members, *spec, reserved, counts)
 	if !ok {
 		if *evictions >= maxEvictionsPerTick {
 			logger.Debug("preemption budget spent, leaving for next tick",
@@ -213,10 +215,12 @@ func schedulePending(
 	if spec.Resources.MemoryMB > 0 {
 		reserved[chosenMember.ID] += reservationBytes(spec.Resources.MemoryMB)
 	}
+	counts[chosenMember.ID]++
 	if initial {
 		err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec assigned")
 		if err != nil {
 			reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
+			counts[chosenMember.ID]--
 			spec.AssignedNodeID = prevAssigned
 			return
 		}
@@ -226,6 +230,7 @@ func schedulePending(
 	err := recordAssignment(ctx, logger, j, views, nodeID, *spec, "workload.spec reassigned")
 	if err != nil {
 		reserved[chosenMember.ID] -= reservationBytes(spec.Resources.MemoryMB)
+		counts[chosenMember.ID]--
 		spec.AssignmentEpoch = prevEpoch
 		spec.AssignedNodeID = prevAssigned
 		return
@@ -474,9 +479,13 @@ func aliveNodeIDs(members []peerdiscovery.Node) map[uuid.UUID]struct{} {
 	return alive
 }
 
-// reservationBytes converts a non-negative memory request to bytes for
-// the per-tick reservation ledger. Non-positive requests reserve
-// nothing, so the uint64 conversion below never wraps.
+// reservationBytes converts a memory request to per-tick reserved
+// megabytes for the memory ledger consulted by fitsMemory and
+// victimCovers. It is purely a memory quantity: a zero-memory request
+// reserves zero megabytes. Spreading zero-memory batches is the job
+// of the separate assignments-this-tick count ledger (see counts in
+// scheduleWorkloads and prefersNode), never of a phantom megabyte
+// here. The uint64 conversion never wraps for non-positive requests.
 func reservationBytes(memoryMB int64) uint64 {
 	if memoryMB <= 0 {
 		return 0
@@ -508,15 +517,33 @@ func recordAssignment(ctx context.Context, logger *logs.Logger, j journal.Journa
 	return nil
 }
 
-// pickNode selects the alive peer with the lowest pressure that fits the
-// workload's memory request minus this tick's reservations, preferring
-// healthy peers; fewest running workloads breaks pressure ties, and the
-// lowest node ID string breaks the rest so the choice is deterministic
-// across observers regardless of member order. Non-alive members never
-// place: initial assignments and orphan reassignments alike wait for an
-// alive node instead of stranding a workload where it cannot run. It
-// reports false when no member fits, and the caller leaves the spec for
-// the next tick instead of placing where it cannot run.
+// pickNode selects the alive peer with the lowest pressure that fits
+// the workload's memory request minus this tick's memory reservations.
+// It is pickNodeCounts without a this-tick assignment count ledger
+// (every node counts zero), kept for callers and tests that place one
+// spec at a time. Production placement goes through pickNodeCounts so
+// the count ledger survives the tick.
+//
+//nolint:unparam // reserved stays in the one-spec-at-a-time shape tests pin; the tick path passes both ledgers via pickNodeCounts.
+func pickNode(members []peerdiscovery.Node, spec workload.Spec, reserved map[uuid.UUID]uint64) (peerdiscovery.Node, bool) {
+	return pickNodeCounts(members, spec, reserved, nil)
+}
+
+// pickNodeCounts is pickNode with the this-tick assignment counts:
+// counts[id] is how many workloads this tick already placed on id.
+// The count breaks pressure ties before the gossiped workload count
+// (see prefersNode), which is what spreads a zero-memory batch across
+// nodes with unequal gossip counts inside one tick. It selects the
+// alive peer with the lowest pressure that fits the workload's memory
+// request minus this tick's reservations, preferring healthy peers;
+// fewest assignments this tick breaks pressure ties, then fewest
+// running workloads, and the lowest node ID string breaks the rest so
+// the choice is deterministic across observers regardless of member
+// order. Non-alive members never place: initial assignments and
+// orphan reassignments alike wait for an alive node instead of
+// stranding a workload where it cannot run. It reports false when no
+// member fits, and the caller leaves the spec for the next tick
+// instead of placing where it cannot run.
 //
 // Placement policy, kept stable: a measured node is preferred at any
 // load, even 95 percent, over an unknown-pressure (fresh-boot gossip
@@ -525,7 +552,7 @@ func recordAssignment(ctx context.Context, logger *logs.Logger, j journal.Journa
 // capacity (MemoryMB 0) never blocks: missing data must not strand
 // workloads. There are no taints or tolerations yet: pressure steers,
 // fit gates, nothing else filters.
-func pickNode(members []peerdiscovery.Node, spec workload.Spec, reserved map[uuid.UUID]uint64) (peerdiscovery.Node, bool) {
+func pickNodeCounts(members []peerdiscovery.Node, spec workload.Spec, reserved map[uuid.UUID]uint64, counts map[uuid.UUID]int) (peerdiscovery.Node, bool) {
 	var best peerdiscovery.Node
 	found := false
 
@@ -542,7 +569,7 @@ func pickNode(members []peerdiscovery.Node, spec workload.Spec, reserved map[uui
 			best, found = member, true
 			continue
 		}
-		if prefersNode(member, best) {
+		if prefersNode(member, best, counts) {
 			best = member
 		}
 	}
@@ -552,14 +579,21 @@ func pickNode(members []peerdiscovery.Node, spec workload.Spec, reserved map[uui
 
 // prefersNode reports whether member beats best under the placement
 // order: alive over non-alive, known pressure over unknown, lowest
-// pressure, fewest workloads, lowest node ID string. An all-zero CPU/Mem/Disk triple means
+// pressure, fewest assignments this tick (counts), fewest gossiped
+// workloads, lowest node ID string. The this-tick count is consulted
+// before the gossip count because gossip is a static snapshot for the
+// whole tick: without it every placement in the tick re-picks the same
+// gossip winner and a batch piles onto one node. The count ledger is
+// separate from the memory reservation ledger (reserved megabytes,
+// see reservationBytes): a zero-memory assignment still increments
+// the count while reserving zero megabytes. An all-zero CPU/Mem/Disk triple means
 // fresh-boot gossip with no samples yet: it deprioritizes below any
 // measured node but never excludes, so unknown nodes still place when
 // they are the only candidates. If all candidates are unknown, pressure
-// ties and the workload count decides among them. The final ID tiebreak
+// ties and the counts decide among them. The final ID tiebreak
 // keeps the pick identical for every observer even when memberlists
 // arrive in different orders.
-func prefersNode(member, best peerdiscovery.Node) bool {
+func prefersNode(member, best peerdiscovery.Node, counts map[uuid.UUID]int) bool {
 	if member.State == peerdiscovery.NodeStateAlive && best.State != peerdiscovery.NodeStateAlive {
 		return true
 	}
@@ -574,6 +608,9 @@ func prefersNode(member, best peerdiscovery.Node) bool {
 	memberPressure, bestPressure := nodePressure(member), nodePressure(best)
 	if memberPressure != bestPressure {
 		return memberPressure < bestPressure
+	}
+	if counts[member.ID] != counts[best.ID] {
+		return counts[member.ID] < counts[best.ID]
 	}
 	if member.Metadata.Workloads != best.Metadata.Workloads {
 		return member.Metadata.Workloads < best.Metadata.Workloads
