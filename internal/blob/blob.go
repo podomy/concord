@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -565,7 +566,7 @@ func decodeManifest(digest string, buf []byte) (Manifest, error) {
 }
 
 // loadManifest reads and validates the manifest for a root digest.
-// The file is read with a 1MB cap to bound memory on corrupt files.
+// The file is read with the 16MB manifest cap to bound memory on corrupt files.
 func (s *Store) loadManifest(digest string) (Manifest, error) {
 	var m Manifest
 	_, err := VerifyDigest(digest)
@@ -1139,25 +1140,16 @@ func isTagVisible(e fs.DirEntry) (string, bool) {
 	return name, true
 }
 
-// collectTags filters dir entries to visible tag names.
-func collectTags(entries []fs.DirEntry) []string {
-	out := []string{}
-	for _, e := range entries {
-		name, ok := isTagVisible(e)
-		if !ok {
-			continue
-		}
-		out = append(out, name)
-	}
-	return out
-}
-
 // maxTagsList caps ListTags output so a tag-spammed repo cannot grow
 // a caller without limit. Matches the registry serve cap.
 const maxTagsList = 4096
 
 // ListTags returns the sorted tag names bound under a repo.
-// Crash temp files and dotfiles are skipped.
+// Crash temp files and dotfiles are skipped. Reading is batched
+// and the kept set is periodically trimmed to the smallest
+// maxTagsList names, so memory stays bounded no matter how many
+// tag files a spammed repo holds; the result is identical to
+// sorting everything and truncating.
 func (s *Store) ListTags(repo string) []string {
 	out := []string{}
 	parts, ok := checkRepoParts(repo)
@@ -1165,11 +1157,31 @@ func (s *Store) ListTags(repo string) []string {
 		return out
 	}
 	elems := append([]string{s.dir, "tags"}, parts...)
-	entries, err := os.ReadDir(filepath.Join(elems...))
+	dir, err := os.Open(filepath.Join(elems...)) //nolint:gosec // repo parts are validated segments under the store dir
 	if err != nil {
 		return out
 	}
-	out = collectTags(entries)
+	defer func() {
+		_ = dir.Close() //nolint:errcheck // read-only tag listing
+	}()
+	for {
+		entries, err := dir.ReadDir(512)
+		for _, e := range entries {
+			if name, visible := isTagVisible(e); visible {
+				out = append(out, name)
+			}
+		}
+		if len(out) > 2*maxTagsList {
+			sort.Strings(out)
+			out = slices.Clone(out[:maxTagsList])
+		}
+		if err != nil {
+			break
+		}
+		if len(entries) == 0 {
+			break
+		}
+	}
 	sort.Strings(out)
 	if len(out) > maxTagsList {
 		out = out[:maxTagsList]

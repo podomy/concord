@@ -113,6 +113,110 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 	return nil
 }
 
+// batchAppender is an optional journal capability: append many
+// events in one write with one fsync.
+type batchAppender interface {
+	AppendBatch(ctx context.Context, events []journal.Event) error
+}
+
+// batchView is an optional view capability: apply many events in
+// one write transaction.
+type batchView interface {
+	ApplyBatch(ctx context.Context, events []journal.Event) error
+}
+
+// RecordEventsSilent appends a batch of events (one journal write
+// and sync when the journal supports it) and applies them to every
+// view (one transaction per view when supported). Validation matches
+// RecordEventSilent per event and runs before anything is appended.
+// On a view failure the journal already holds the batch; callers
+// retry and dedup by event ID, exactly as the single-event path.
+func RecordEventsSilent(ctx context.Context, j journal.Journal, views []View, events []journal.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	for _, event := range events {
+		if err := validateRecordable(event); err != nil {
+			return err
+		}
+	}
+	if err := appendEvents(ctx, j, events); err != nil {
+		return err
+	}
+	if err := applyEvents(ctx, views, events); err != nil {
+		return fmt.Errorf("apply events to views: %w", err)
+	}
+	return nil
+}
+
+// validateRecordable checks one event's identity and payload shape.
+func validateRecordable(event journal.Event) error {
+	if event.ID == uuid.Nil {
+		return fmt.Errorf("record event with nil id") //nolint:perfsprint // plain error, no wrap target
+	}
+	if event.Type == "" {
+		return fmt.Errorf("record event with empty type") //nolint:perfsprint // plain error, no wrap target
+	}
+	if err := ValidatePayload(event.Type, event.Payload); err != nil {
+		return fmt.Errorf("validate event payload: %w", err)
+	}
+	return nil
+}
+
+// appendEvents appends the batch through the journal's batch path
+// when available, else one Append per event.
+func appendEvents(ctx context.Context, j journal.Journal, events []journal.Event) error {
+	if appender, ok := j.(batchAppender); ok {
+		if err := appender.AppendBatch(ctx, events); err != nil {
+			return fmt.Errorf("append events: %w", err)
+		}
+		return nil
+	}
+	for _, event := range events {
+		if err := j.Append(ctx, event); err != nil {
+			return fmt.Errorf("append event: %w", err)
+		}
+	}
+	return nil
+}
+
+// applyEvents applies the batch to every view, batch-capable views
+// first-class and the rest per event. Errors join like the
+// single-event path.
+func applyEvents(ctx context.Context, views []View, events []journal.Event) error {
+	var applyErr error
+	for _, view := range views {
+		err := applyBatchToView(ctx, view, events)
+		if err != nil {
+			applyErr = errors.Join(applyErr, fmt.Errorf("apply events to view: %w", err))
+		}
+	}
+	if applyErr != nil {
+		return fmt.Errorf("apply batches: %w", applyErr)
+	}
+	return nil
+}
+
+// applyBatchToView applies one batch to one view.
+func applyBatchToView(ctx context.Context, view View, events []journal.Event) error {
+	if batcher, ok := view.(batchView); ok {
+		if err := batcher.ApplyBatch(ctx, events); err != nil {
+			return fmt.Errorf("apply batch: %w", err)
+		}
+		return nil
+	}
+	var err error
+	for _, event := range events {
+		if aerr := view.Apply(ctx, event); aerr != nil {
+			err = errors.Join(err, aerr)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("apply events: %w", err)
+	}
+	return nil
+}
+
 // RecordEvent appends an event like RecordEventSilent, then observes it
 // through the hint observer for hint publication. Relay apply must use
 // RecordEventSilent instead so one event hints once, at its origin.

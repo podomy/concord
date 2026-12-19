@@ -115,11 +115,12 @@ Size, secrets, garbage: documented, not solved
   doctrine still applies to large models: stage at the depot, pre-warm
   while charging, stagger rollouts (docs/deployment.md).
 - Secrets. Blobs replicate in plaintext to every node over peer
-  underlay addresses. The registry binds 0.0.0.0:8444 with no
-  authentication, so reachability is the only gate: anyone who can
-  dial the port can fetch. Digest checks protect integrity, not
-  confidentiality or authorization, so fleet credentials ride only
-  where the LAN itself is trusted. Anything with a narrower
+  underlay addresses. The registry binds 0.0.0.0:8444 and requires
+  a gossip-key-derived token from non-loopback callers (loopback
+  stays exempt), so LAN reachability alone no longer suffices.
+  Digest checks protect integrity; the token travels in plaintext,
+  so on-path observers can sniff and replay it, and fleet
+  credentials still ride only where the LAN itself is trusted. Anything with a narrower
   audience than the fleet (customer data, per-tenant keys) should
   be encrypted before the push and decrypted inside the workload
   at start: Concord stays a byte store that never sees the key,
@@ -130,10 +131,11 @@ Size, secrets, garbage: documented, not solved
 
 Blob transport posture. File and image bytes move as plaintext HTTP
 to peer underlay addresses on port 8444; the registry binds
-0.0.0.0:8444 unauthenticated. Integrity comes from digest
-verification on receipt, not from the channel. Reachability is the
-only gate - there is no confidentiality or authorization mechanism -
-so treat blob bytes as visible to anything that can reach the port.
+0.0.0.0:8444 and requires a gossip-key-derived token from
+non-loopback callers (loopback exempt). Integrity comes from digest
+verification on receipt, not from the channel. The token is
+plaintext on the wire and replayable by on-path observers, so treat
+blob bytes as visible to anyone positioned on the path.
 
 Image workloads
 

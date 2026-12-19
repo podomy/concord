@@ -1266,7 +1266,7 @@ func (b *BlobSyncer) storeOneChunk(ctx context.Context, peer blobPeer, chunk str
 // fetchRawDigest converts untagged raw content into the chunked shape:
 // stream the bytes once, split into fixed pieces, store each, then
 // publish the alias manifest under the content tag plus the true root
-// tag. Pieces are at most ChunkSize and the manifest at most 1MB, so
+// tag. Pieces are at most ChunkSize and the manifest at most 16MB, so
 // PutRaw caps never trigger here; large blobs flow as chunks, not raw.
 // Later ticks and peers use the resumable chunked path. Pieces already
 // stored stay stored, so a retry only re-flows bytes, and the final

@@ -30,10 +30,11 @@ func ApplyEvents(
 	byID EventByID,
 	events []journal.Event,
 ) (applied int, err error) {
+	var fresh []journal.Event
 	for _, event := range events {
 		existing, err := byID.Get(ctx, event.ID)
 		if err != nil {
-			return applied, fmt.Errorf("lookup event %s: %w", event.ID, err)
+			return 0, fmt.Errorf("lookup event %s: %w", event.ID, err)
 		}
 		if existing != nil {
 			continue
@@ -45,10 +46,13 @@ func ApplyEvents(
 		if err := journalview.ValidatePayload(event.Type, event.Payload); err != nil {
 			continue
 		}
-		if err := journalview.RecordEventSilent(ctx, j, views, event); err != nil {
-			return applied, fmt.Errorf("record event %s: %w", event.ID, err)
-		}
-		applied++
+		fresh = append(fresh, event)
 	}
-	return applied, nil
+	if len(fresh) == 0 {
+		return 0, nil
+	}
+	if err := journalview.RecordEventsSilent(ctx, j, views, fresh); err != nil {
+		return 0, fmt.Errorf("record events: %w", err)
+	}
+	return len(fresh), nil
 }

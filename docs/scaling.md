@@ -74,7 +74,7 @@ about 1.3s at N=1000. Failure detection runs
 to 9s at N=1000, so orphan failover degrades gracefully, not
 suddenly. Push/pull full-state runs every 15s up to 32 nodes, then
 scales (45s at N=100, 90s at N=1000); at N=1000 each round is one
-transfer of ~150B x N per 90s, about 1.7 KB/s. Trivial.
+transfer of ~400B x N per 90s, about 4.4 KB/s. Trivial.
 
 Where the real wall is
 

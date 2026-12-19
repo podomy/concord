@@ -80,6 +80,35 @@ func (e *EventsByID) Apply(ctx context.Context, event journal.Event) error {
 	return nil
 }
 
+// ApplyBatch applies many events in one write transaction.
+//
+//nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
+func (e *EventsByID) ApplyBatch(ctx context.Context, events []journal.Event) error {
+	if err := checkContext(ctx, "context cancellation"); err != nil {
+		return err
+	}
+	if len(events) == 0 {
+		return nil
+	}
+
+	err := e.kvStore.DB().Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByID))
+		if err != nil {
+			return fmt.Errorf("kv bucket creation: %w", err)
+		}
+		for _, event := range events {
+			if err := e.putEvent(b, event); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("kv update: %w", err)
+	}
+	return nil
+}
+
 // resetBucket deletes the existing eventsbyid bucket if present and creates a fresh one.
 func (e *EventsByID) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
 	if err := tx.DeleteBucket([]byte(bucketNameEventsByID)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
