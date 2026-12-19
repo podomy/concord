@@ -1009,7 +1009,7 @@ func (r *Registry) storeSmallUpload(w http.ResponseWriter, ctx context.Context, 
 // storeLargeUpload installs a large temp file by rename. A digest
 // mismatch fails 400 without installing; other install errors stay 500.
 func (r *Registry) storeLargeUpload(w http.ResponseWriter, digest, tmpName string) bool {
-	err := r.installRaw(tmpName, digest)
+	err := r.installRawVerified(tmpName, digest)
 	if err != nil {
 		if errors.Is(err, errRawHashMismatch) {
 			writeError(w, http.StatusBadRequest, "DIGEST_INVALID", "digest mismatch")
@@ -1792,16 +1792,32 @@ var errRawHashMismatch = errors.New("raw hash mismatch")
 // are ever renamed, so there is no corrupt dest to clean and no window
 // where a delete could remove another upload's just-installed bytes.
 func (r *Registry) installRaw(tmpName, digest string) error {
+	return r.installRawMode(tmpName, digest, true)
+}
+
+// installRawVerified installs a temp whose digest was already
+// verified while streaming the upload in (copyUploadBody hashes in
+// transit), skipping the second full read-and-hash pass. The temp
+// never left the store dir between verification and rename.
+func (r *Registry) installRawVerified(tmpName, digest string) error {
+	return r.installRawMode(tmpName, digest, false)
+}
+
+// installRawMode moves a temp file to its raw location, optionally
+// verifying its digest first.
+func (r *Registry) installRawMode(tmpName, digest string, verify bool) error {
 	storeDir := r.storeDirFor()
 	dest, ok := rawBlobPath(storeDir, digest)
 	if !ok {
 		return fmt.Errorf("bad digest for raw install: %s", digest)
 	}
-	err := verifyRawFile(tmpName, digest)
-	if err != nil {
-		return err
+	if verify {
+		err := verifyRawFile(tmpName, digest)
+		if err != nil {
+			return err
+		}
 	}
-	err = os.MkdirAll(filepath.Dir(dest), 0o700)
+	err := os.MkdirAll(filepath.Dir(dest), 0o700)
 	if err != nil {
 		return fmt.Errorf("create raw parent: %w", err)
 	}

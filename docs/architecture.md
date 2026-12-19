@@ -358,7 +358,7 @@ Landed rules in internal/journalview/workloads.go (putEvent):
 * Tombstone dominance. A stored tombstone (Removed=true) is never replaced by a live spec copy, regardless of arrival order or epoch. A stop wins over any spec copy.
 * Live-live tiebreak. Two live specs for one ID resolve by deterministic comparison: the higher AssignmentEpoch wins. Byte comparison runs only on an epoch draw, where the byte-larger serialization wins. A reassignment therefore always supersedes the stored copy it was derived from, and concurrent reassignments from opposite partitions converge on the highest epoch, regardless of arrival order.
 
-All rules are order-independent: every node converges to the same stored copy no matter the sync arrival sequence. No wall-clock participates in these paths. The epoch is a per-workload generation counter, same family as the key-pin generation, incremented only by the scheduler on reassignment; initial assignments carry epoch zero.
+All rules are order-independent: every node converges to the same stored copy no matter the sync arrival sequence. No wall-clock participates in these paths. The epoch is a per-workload generation counter, same family as the key-pin generation, incremented only by the scheduler on reassignment; initial assignments carry epoch zero. Causality is not preserved at equal epoch: when an image update, an orphan reassignment, and a QoS eviction all derive epoch+1 from the same base copy in different partitions, byte order picks the survivor and the losing change is silently superseded. Only the tombstone rule is absolute.
 
 Assignment rides in workload.spec itself rather than a separate event
 type, deliberately. A separate assignment stream would not remove the

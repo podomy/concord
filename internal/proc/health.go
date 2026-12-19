@@ -23,6 +23,18 @@ import (
 // workload's health behind one hung one.
 const probeTimeout = 5 * time.Second
 
+// probeHTTPClient is shared across probes so keepalive connections
+// to a workload's health endpoint are reused instead of a fresh TCP
+// handshake per probe per beat.
+var probeHTTPClient = &http.Client{
+	Timeout: probeTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
 // CheckHealth runs the spec's configured probe and returns true when the
 // workload looks healthy. Empty probe means HTTP, preserving every old
 // spec's behavior. Unknown probes, TCP without a mapped host port, and
@@ -78,9 +90,7 @@ func checkHTTP(ctx context.Context, logger *logs.Logger, spec workload.Spec) boo
 		return false
 	}
 
-	client := &http.Client{
-		Timeout: probeTimeout,
-	}
+	client := probeHTTPClient
 
 	resp, err := client.Do(req)
 	if err != nil {
