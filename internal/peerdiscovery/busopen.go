@@ -37,7 +37,8 @@ func FirstAnchorHost(anchors []nodepackage.AnchorEntry) string {
 func OpenDDSBackend(ctx context.Context, participant string, anchors []nodepackage.AnchorEntry) (bus.Backend, error) {
 	cfg := bus.DefaultDDSConfig()
 	cfg.Range = bus.DiscoveryRangeLocalhost
-	if host := FirstAnchorHost(anchors); host != "" {
+	host := FirstAnchorHost(anchors)
+	if host != "" {
 		cfg.PeerAddress = host
 	}
 	info := bus.DiscoveryInfo{

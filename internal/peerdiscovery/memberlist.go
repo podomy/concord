@@ -73,7 +73,23 @@ type MemberService struct {
 type joinMiss struct {
 	failures int
 	nextOK   time.Time
+	// last is the most recent failed attempt; pruning keys on it
+	// so entries for candidates nobody has offered lately (or
+	// ever again) do not accumulate forever.
+	last time.Time
 }
+
+// maxJoinMisses caps tracked backoff entries. Past the cap the
+// least recently attempted entries are evicted (see
+// pruneJoinMissesLocked): losing an old backoff count only costs
+// one early redial, while an unbounded map leaks memory for every
+// distinct garbage candidate discovery ever offered.
+const maxJoinMisses = 1024
+
+// joinMissMaxAge bounds how long an unattempted backoff entry is
+// kept. Past it the failure count resets: the candidate has been
+// absent long enough that stale backoff state is worthless.
+const joinMissMaxAge = time.Hour
 
 // Join backoff bounds one candidate's retry rate. The discovery loop keeps
 // its 5s tick: alive candidates attempt every round, only repeatedly dead
@@ -164,32 +180,6 @@ func (w *MemberlistLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Start creates a memberlist-backed peer discovery service
-// for node.
-//
-// The node ID is used as memberlist's node name so
-// discovered members can be mapped back to stable Concord
-// identities. The node address is the local bind endpoint
-// for memberlist traffic. Port 0 asks the OS for an
-// ephemeral port;
-// use LocalAddr after Start to learn the bound endpoint.
-//
-// advertise is an optional IP hint from config overriding
-// which IP to publish (see ResolveAdvertise). A zero Addr
-// means auto-detect.
-//
-// If join is non-empty, Start attempts to join those
-// bootstrap addresses. A failed join does not abort
-// startup: the node keeps running as a solo member
-// (membership = this node only). Discovery may have
-// returned a non-Concord host; soft-fail avoids taking the
-// whole process down. Callers
-// can retry Join later.
-//
-// identity is this node's Noise identity for gossip. An empty identity (nil
-// Pub) advertises no Noise key; peers then cannot open Noise sessions to this
-// node until it restarts with an identity.
-
 // baseMemberlistConfig returns the tuned local config for node. Probe
 // intervals relax toward LAN values so jitter stops false-suspecting
 // healthy peers; TCPTimeout stays 1s so dead anchors fail fast.
@@ -267,6 +257,31 @@ func newNodeDelegate(node Node, identity NoiseIdentity, cpuMHz float64, memoryMB
 	return delegate
 }
 
+// Start creates a memberlist-backed peer discovery service
+// for node.
+//
+// The node ID is used as memberlist's node name so
+// discovered members can be mapped back to stable Concord
+// identities. The node address is the local bind endpoint
+// for memberlist traffic. Port 0 asks the OS for an
+// ephemeral port;
+// use LocalAddr after Start to learn the bound endpoint.
+//
+// advertise is an optional IP hint from config overriding
+// which IP to publish (see ResolveAdvertise). A zero Addr
+// means auto-detect.
+//
+// If join is non-empty, Start attempts to join those
+// bootstrap addresses. A failed join does not abort
+// startup: the node keeps running as a solo member
+// (membership = this node only). Discovery may have
+// returned a non-Concord host; soft-fail avoids taking the
+// whole process down. Callers
+// can retry Join later.
+//
+// identity is this node's Noise identity for gossip. An empty identity (nil
+// Pub) advertises no Noise key; peers then cannot open Noise sessions to this
+// node until it restarts with an identity.
 func Start(
 	logger *logs.Logger,
 	node Node,
@@ -292,7 +307,8 @@ func Start(
 	// Seed published with the initial snapshot so the first Publish is a
 	// no-op: memberlist already gossips this meta on join, an immediate
 	// UpdateNode would rebroadcast identical bytes.
-	if err := seedPublished(delegate); err != nil {
+	err = seedPublished(delegate)
+	if err != nil {
 		return nil, err
 	}
 
@@ -363,7 +379,8 @@ func joinInitial(m *MemberService, join []netip.AddrPort) {
 	if len(join) == 0 {
 		return
 	}
-	if _, err := m.Join(join); err != nil {
+	_, err := m.Join(join)
+	if err != nil {
 		if m.logger != nil {
 			m.logger.Warn(
 				"memberlist join failed; continuing alone",
@@ -412,7 +429,8 @@ func loadGossipKey() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat gossip key %s: %w", keyPath, err)
 	}
-	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+	perm := info.Mode().Perm()
+	if perm&0o077 != 0 {
 		return nil, fmt.Errorf(
 			"refusing gossip key %s with mode %04o: want 0600 (group and others must have no access)",
 			keyPath,
@@ -496,10 +514,11 @@ func (m *MemberService) Publish() error {
 	// Pre-flight the gossip cap: UpdateNode panics past MetaMaxSize, so
 	// oversize metadata fails here with an error instead. See
 	// nodeMetaLimit.
-	if err := checkMetaSize(current); err != nil {
+	err := checkMetaSize(current)
+	if err != nil {
 		return err
 	}
-	err := m.list.UpdateNode(publishTimeout)
+	err = m.list.UpdateNode(publishTimeout)
 	if err != nil {
 		return fmt.Errorf("update node metadata: %w", err)
 	}
@@ -747,13 +766,45 @@ func joinErr(err error, gossipFP string) error {
 	)
 }
 
+// pruneJoinMissesLocked drops backoff entries not attempted
+// within joinMissMaxAge and evicts least-recently-attempted
+// entries past maxJoinMisses. Eviction sorts the keys once by
+// last attempt and deletes the excess oldest in one pass, instead
+// of rescanning for the oldest per eviction under the lock. The
+// caller must hold joinMu.
+func (m *MemberService) pruneJoinMissesLocked(now time.Time) {
+	for key, miss := range m.joinMisses {
+		if now.Sub(miss.last) > joinMissMaxAge {
+			delete(m.joinMisses, key)
+		}
+	}
+	excess := len(m.joinMisses) - maxJoinMisses
+	if excess <= 0 {
+		return
+	}
+	keys := make([]string, 0, len(m.joinMisses))
+	for key := range m.joinMisses {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		return m.joinMisses[a].last.Compare(m.joinMisses[b].last)
+	})
+	for _, key := range keys[:excess] {
+		delete(m.joinMisses, key)
+	}
+}
+
 // joinFilter drops candidates still backing off from consecutive
 // failures. Entries whose window expired become attemptable again;
-// unknown addresses always pass.
+// unknown addresses always pass. Stale and excess backoff entries
+// are pruned first so the map stays bounded (see
+// pruneJoinMissesLocked).
 func (m *MemberService) joinFilter(addrs []netip.AddrPort) []netip.AddrPort {
 	now := time.Now()
 	m.joinMu.Lock()
 	defer m.joinMu.Unlock()
+
+	m.pruneJoinMissesLocked(now)
 
 	out := make([]netip.AddrPort, 0, len(addrs))
 	for _, a := range addrs {
@@ -776,13 +827,17 @@ func (m *MemberService) joinRecord(attempted []netip.AddrPort, err error) {
 	if m.joinMisses == nil {
 		m.joinMisses = make(map[string]*joinMiss)
 	}
+	now := time.Now()
+	// Prune here too, not only in joinFilter: a join round that
+	// records failures without a following filter pass must never
+	// leave the map past its cap or holding stale entries.
+	m.pruneJoinMissesLocked(now)
 	if err == nil {
 		for _, a := range attempted {
 			delete(m.joinMisses, a.String())
 		}
 		return
 	}
-	now := time.Now()
 	for _, a := range attempted {
 		miss := m.joinMisses[a.String()]
 		if miss == nil {
@@ -791,24 +846,11 @@ func (m *MemberService) joinRecord(attempted []netip.AddrPort, err error) {
 		}
 		miss.failures++
 		miss.nextOK = now.Add(joinDelay(miss.failures))
+		miss.last = now
 	}
+	m.pruneJoinMissesLocked(now)
 }
 
-// Members returns the current memberlist view as Concord
-// peer discovery nodes.
-//
-// Memberlist stores each member's identity in Node.Name.
-// Concord writes UUIDs into that field when starting
-// memberlist, so this method parses the name back into a
-// uuid.UUID and pairs it with the member's advertised
-// address.
-//
-// One corrupt record never fails the whole view: an unparseable name, an
-// undecodable address, and bad metadata each skip that member with a
-// warning and the remaining members are still returned. Remote gossip is
-// untrusted input, so every record is re-validated here; see
-// sanitizeNodeMeta. The local write path (SetPressure, SetPosition,
-// Publish) stays authoritative for what this node sends.
 // membersCacheTTL bounds Members snapshot reuse. One second sits
 // inside gossip (200ms) and pressure (500ms) staleness already
 // accepted by every consumer of this list.
@@ -821,6 +863,21 @@ func (m *MemberService) invalidateMembersCache() {
 	m.membersMu.Unlock()
 }
 
+// Members returns the current memberlist view as Concord
+// peer discovery nodes.
+//
+// Memberlist stores each member's identity in Node.Name.
+// Concord writes UUIDs into that field when starting
+// memberlist, so this method parses the name back into a
+// uuid.UUID and pairs it with the member's advertised
+// address.
+//
+// One corrupt record never fails the whole view: an unparseable name, an
+// undecodable or undialable address, and bad metadata each skip that
+// member with a warning and the remaining members are still returned.
+// Remote gossip is untrusted input, so every record is re-validated
+// here; see sanitizeNodeMeta. The local write path (SetPressure,
+// SetPosition, Publish) stays authoritative for what this node sends.
 func (m *MemberService) Members() ([]Node, error) {
 	now := time.Now()
 	m.membersMu.Lock()
@@ -852,6 +909,13 @@ func (m *MemberService) Members() ([]Node, error) {
 		// IPv6, and peers compare against plain IPv4 underlay addresses.
 		addr = addr.Unmap()
 
+		// Undialable advertised addresses skip like corrupt
+		// records (see memberAddrDialable).
+		if !memberAddrDialable(addr, member.Port) {
+			m.warnSkip("skip member with undialable address", nil, member.Name)
+			continue
+		}
+
 		var meta NodeMetadata
 		if len(member.Meta) > 0 {
 			err = json.Unmarshal(member.Meta, &meta)
@@ -875,6 +939,21 @@ func (m *MemberService) Members() ([]Node, error) {
 	m.membersMu.Unlock()
 
 	return out, nil
+}
+
+// memberAddrDialable reports whether a gossiped member address
+// can ever be dialed: invalid, unspecified, multicast, link-local,
+// overlay, and zero-port endpoints cannot. Loopback stays dialable:
+// same-host clusters legitimately gossip 127.0.0.1 members. Self
+// is deliberately not checked here: Members legitimately returns
+// the local member too, and consumers drop self where needed
+// (the observer drops the local node ID; sync loops skip it).
+func memberAddrDialable(addr netip.Addr, port uint16) bool {
+	if port == 0 || !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return false
+	}
+	return !OverlayPrefix.Contains(addr)
 }
 
 // warnSkip logs a skipped-member warning when a logger is configured.
@@ -927,7 +1006,8 @@ func sanitizeIdentity(meta NodeMetadata) NodeMetadata {
 		meta.NoiseGeneration = 0
 	}
 	if meta.WireGuardPublicKey != "" {
-		if _, err := wgtypes.ParseKey(meta.WireGuardPublicKey); err != nil {
+		_, err := wgtypes.ParseKey(meta.WireGuardPublicKey)
+		if err != nil {
 			meta.WireGuardPublicKey = ""
 		}
 	}

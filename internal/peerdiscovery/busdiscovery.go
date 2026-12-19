@@ -5,6 +5,9 @@ package peerdiscovery
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -60,14 +63,79 @@ const maxAnnouncementBytes = 4096
 // updates to known UUIDs never evict.
 const maxBusPeers = 1024
 
+// busTombstoneTTL bounds how long a removed peer's generation is
+// remembered so a replayed captured announcement cannot re-insert
+// the peer after expiry or eviction. Honest re-announcements carry
+// a higher generation and pass regardless; after the TTL the
+// tombstone prunes and the bound lapses.
+const busTombstoneTTL = 10 * time.Minute
+
+// maxBusTombstones caps remembered generation tombstones at the
+// same bound as the peer table, so replay memory cannot grow
+// without bound on unauthenticated bus traffic. At cap the
+// soonest-expiring tombstone drops, mirroring peer eviction.
+const maxBusTombstones = maxBusPeers
+
+// busGenerationMaxFutureSkew bounds how far ahead of this node's
+// clock a generation may lie and still be plausible. Generations
+// are sender wall-clock nanos at startup plus a small counter, so
+// an honest generation sits near the receiver's now (within clock
+// skew); anything far in the future is a poisoning attempt (for
+// example MaxUint64, which would pin the victim ID forever because
+// every honest announcement then looks stale).
+const busGenerationMaxFutureSkew = time.Hour
+
 // busAnnouncement is the wire shape of one presence announcement. Addr is
 // the node's memberlist endpoint as text; Generation orders repeat
 // announcements from one node so a delayed duplicate never moves the
-// address backward.
+// address backward. Mac is the hex HMAC-SHA256 of
+// "node|addr|generation" under the bus discovery token derived
+// from the cluster gossip key; empty on pre-HMAC senders.
 type busAnnouncement struct {
 	NodeID     string `json:"node_id"`
 	Addr       string `json:"addr"`
 	Generation uint64 `json:"generation"`
+	Mac        string `json:"mac,omitempty"`
+}
+
+// deriveBusDiscoveryToken binds bus announcements to the cluster
+// gossip key without exposing the key itself, mirroring
+// deriveRegistryToken with a distinct domain string so tokens
+// cannot cross protocols.
+func deriveBusDiscoveryToken(gossipKey []byte) []byte {
+	mac := hmac.New(sha256.New, gossipKey)
+	_, err := mac.Write([]byte("concord-bus-discovery-v1"))
+	if err != nil {
+		return nil
+	}
+	return mac.Sum(nil)
+}
+
+// busAnnouncementMAC computes the raw HMAC over one announcement's
+// identity fields under token. A write failure (unreachable for a
+// hash) yields nil, which never verifies and signs as empty.
+func busAnnouncementMAC(token []byte, id uuid.UUID, addr netip.AddrPort, generation uint64) []byte {
+	mac := hmac.New(sha256.New, token)
+	_, err := fmt.Fprintf(mac, "%s|%s|%d", id.String(), addr.String(), generation)
+	if err != nil {
+		return nil
+	}
+	return mac.Sum(nil)
+}
+
+// plausibleGeneration reports whether gen could be an honest
+// sender generation seen by a receiver whose clock is now: nonzero
+// and at most skew ahead of now. Past generations pass (ordering
+// handles staleness); absurd futures like MaxUint64 fail.
+func plausibleGeneration(gen uint64, now time.Time) bool {
+	if gen == 0 {
+		return false
+	}
+	limit := now.Add(busGenerationMaxFutureSkew).UnixNano()
+	if limit < 0 {
+		return true
+	}
+	return gen <= uint64(limit)
 }
 
 // busPeer is one remembered remote announcement with its freshness.
@@ -75,6 +143,14 @@ type busPeer struct {
 	addr       netip.AddrPort
 	generation uint64
 	lastSeen   time.Time
+}
+
+// generationTombstone remembers the last generation of a removed
+// peer until expiresAt, so a replay of a captured announcement at
+// or below that generation cannot re-insert the peer.
+type generationTombstone struct {
+	generation uint64
+	expiresAt  time.Time
 }
 
 // BusDiscovery is a peer discovery source over the dataplane bus. It
@@ -100,10 +176,18 @@ type BusDiscovery struct {
 	// default. Set before Go.
 	EntryTTL time.Duration
 
-	mu       sync.Mutex
-	selfAddr netip.AddrPort
-	peers    map[uuid.UUID]busPeer
-	cancel   context.CancelFunc
+	// authKey is the bus discovery HMAC token derived from the
+	// cluster gossip key (see deriveBusDiscoveryToken). Nil means
+	// announcements are unsigned (tests, or no gossip key file):
+	// receivers then rely on the generation plausibility cap and
+	// TTL alone. Set before Go.
+	authKey []byte
+
+	mu         sync.Mutex
+	selfAddr   netip.AddrPort
+	peers      map[uuid.UUID]busPeer
+	tombstones map[uuid.UUID]generationTombstone
+	cancel     context.CancelFunc
 
 	generation atomic.Uint64
 	closed     atomic.Bool
@@ -116,13 +200,15 @@ type BusDiscovery struct {
 // backends. Call Go to start the announce and collect loops.
 func NewBusDiscovery(backend bus.Backend, selfID uuid.UUID, selfAddr netip.AddrPort, logger *logs.Logger) *BusDiscovery {
 	bd := &BusDiscovery{
-		backend:  backend,
-		selfID:   selfID,
-		logger:   logger,
-		selfAddr: selfAddr,
-		peers:    map[uuid.UUID]busPeer{},
+		backend:    backend,
+		selfID:     selfID,
+		logger:     logger,
+		selfAddr:   selfAddr,
+		peers:      map[uuid.UUID]busPeer{},
+		tombstones: map[uuid.UUID]generationTombstone{},
 	}
 	bd.generation.Store(uint64(time.Now().UnixNano()))
+	bd.installAuthKey()
 	return bd
 }
 
@@ -138,6 +224,27 @@ func OpenDDSBusDiscovery(ctx context.Context, logger *logs.Logger, selfID uuid.U
 	bd := NewBusDiscovery(backend, selfID, selfAddr, logger)
 	bd.Go(ctx)
 	return bd, nil
+}
+
+// installAuthKey derives the bus HMAC token from the provisioned
+// cluster gossip key when the key file is readable. A missing or
+// unreadable key degrades to unsigned announcements (the
+// generation cap and TTL still bound poisoning) instead of
+// failing discovery outright: bus discovery is one source among
+// several and must not take the node down with it. The failure is
+// logged at Error, not Warn: a keyed fleet silently downgrading to
+// unsigned announcements is a security-relevant misconfiguration
+// operators must notice. Called by NewBusDiscovery so every
+// construction path (production Open* and direct callers) is keyed.
+func (bd *BusDiscovery) installAuthKey() {
+	key, err := loadGossipKey()
+	if err != nil {
+		if bd.logger != nil {
+			bd.logger.Error("bus discovery gossip key unavailable, announcements unsigned", logs.Error(err))
+		}
+		return
+	}
+	bd.authKey = deriveBusDiscoveryToken(key)
 }
 
 // OpenMQTTBusDiscovery opens an MQTT backend and starts discovery over
@@ -186,12 +293,14 @@ func (bd *BusDiscovery) UpdateSelfAddr(addr netip.AddrPort) {
 }
 
 // Resolve returns the collected remote memberlist endpoints. It serves
-// the snapshot: expired entries drop, our own announcements never
+// the snapshot: expired entries drop (leaving a generation tombstone
+// so a replay cannot re-insert them), our own announcements never
 // appear, and invalid addresses skip. Output is sorted so rounds and
 // tests observe a stable order. It never touches the backend, so a down
 // data plane resolves the last known peers instead of failing the round.
 func (bd *BusDiscovery) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return nil, fmt.Errorf("context cancellation: %w", err)
 	}
 	ttl := bd.EntryTTL
@@ -208,10 +317,12 @@ func (bd *BusDiscovery) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
 		}
 		if now.Sub(p.lastSeen) > ttl {
 			delete(bd.peers, id)
+			bd.rememberTombstoneLocked(id, p.generation, now)
 			continue
 		}
 		if !dialableAnnounced(p.addr, bd.selfAddr) {
 			delete(bd.peers, id)
+			bd.rememberTombstoneLocked(id, p.generation, now)
 			continue
 		}
 		out = append(out, p.addr)
@@ -270,11 +381,15 @@ func (bd *BusDiscovery) announce(ctx context.Context) {
 		return
 	}
 	gen := bd.generation.Add(1)
-	wire, err := json.Marshal(busAnnouncement{ //nolint:errchkjson // fixed struct shape, encoding cannot fail
+	announcement := busAnnouncement{
 		NodeID:     bd.selfID.String(),
 		Addr:       addr.String(),
 		Generation: gen,
-	})
+	}
+	if len(bd.authKey) > 0 {
+		announcement.Mac = hex.EncodeToString(busAnnouncementMAC(bd.authKey, bd.selfID, addr, gen))
+	}
+	wire, err := json.Marshal(announcement) //nolint:errchkjson // fixed struct shape, encoding cannot fail
 	if err != nil {
 		return
 	}
@@ -327,9 +442,11 @@ func (bd *BusDiscovery) runCollector(ctx context.Context) {
 	}
 }
 
-// evictOldestPeerLocked drops the least recently seen peer. The
-// caller must hold bd.mu and only calls this at capacity for a new ID.
-func (bd *BusDiscovery) evictOldestPeerLocked() {
+// evictOldestPeerLocked drops the least recently seen peer and
+// tombstones its generation, so a replay of its captured
+// announcement cannot re-insert it. The caller must hold bd.mu and
+// only calls this at capacity for a new ID.
+func (bd *BusDiscovery) evictOldestPeerLocked(now time.Time) {
 	var (
 		oldestID   uuid.UUID
 		oldestSeen time.Time
@@ -343,13 +460,85 @@ func (bd *BusDiscovery) evictOldestPeerLocked() {
 		}
 	}
 	if haveOldest {
+		evicted := bd.peers[oldestID]
 		delete(bd.peers, oldestID)
+		bd.rememberTombstoneLocked(oldestID, evicted.generation, now)
+	}
+}
+
+// rememberTombstoneLocked records generation for id until the
+// tombstone TTL lapses. Expired tombstones prune first; at cap a
+// new tombstone evicts the soonest-expiring one. The caller must
+// hold bd.mu.
+func (bd *BusDiscovery) rememberTombstoneLocked(id uuid.UUID, generation uint64, now time.Time) {
+	if bd.tombstones == nil {
+		bd.tombstones = map[uuid.UUID]generationTombstone{}
+	}
+	bd.pruneExpiredTombstonesLocked(now)
+	_, exists := bd.tombstones[id]
+	if !exists && len(bd.tombstones) >= maxBusTombstones {
+		bd.evictOldestTombstoneLocked()
+	}
+	bd.tombstones[id] = generationTombstone{generation: generation, expiresAt: now.Add(busTombstoneTTL)}
+}
+
+// rejectedByTombstoneLocked reports whether a fresh tombstone for
+// id bars generation: at or below the tombstoned generation while
+// the tombstone lives. An expired tombstone prunes and bars
+// nothing. The caller must hold bd.mu.
+func (bd *BusDiscovery) rejectedByTombstoneLocked(id uuid.UUID, generation uint64, now time.Time) bool {
+	tombstone, ok := bd.tombstones[id]
+	if !ok {
+		return false
+	}
+	if !now.Before(tombstone.expiresAt) {
+		delete(bd.tombstones, id)
+		return false
+	}
+	return generation <= tombstone.generation
+}
+
+// pruneExpiredTombstonesLocked drops every tombstone whose TTL has
+// lapsed at now. The caller must hold bd.mu.
+func (bd *BusDiscovery) pruneExpiredTombstonesLocked(now time.Time) {
+	for id, tombstone := range bd.tombstones {
+		if !now.Before(tombstone.expiresAt) {
+			delete(bd.tombstones, id)
+		}
+	}
+}
+
+// evictOldestTombstoneLocked drops the soonest-expiring tombstone.
+// The caller must hold bd.mu and only calls this at capacity for a
+// new ID.
+func (bd *BusDiscovery) evictOldestTombstoneLocked() {
+	var (
+		oldestID   uuid.UUID
+		oldestExp  time.Time
+		haveOldest bool
+	)
+	for tombID, tombstone := range bd.tombstones {
+		if !haveOldest || tombstone.expiresAt.Before(oldestExp) {
+			oldestID = tombID
+			oldestExp = tombstone.expiresAt
+			haveOldest = true
+		}
+	}
+	if haveOldest {
+		delete(bd.tombstones, oldestID)
 	}
 }
 
 // record files one announcement payload. It reports nothing: anything
-// off topic, malformed, self owned, stale, or undialable skips quietly,
-// and only a strictly newer generation moves a known peer.
+// off topic, malformed, self owned, stale, undialable, implausibly
+// future-dated, or wrongly signed skips quietly. Only a strictly
+// newer generation moves a known peer; a same-generation replay
+// (signed or not) never refreshes freshness, so a captured
+// announcement cannot extend a peer's TTL. After expiry or
+// eviction a generation tombstone bars the same replay until it
+// prunes; an honest higher generation passes. Honest announcers
+// increment the generation on every announce, so no refresh is
+// needed for liveness.
 func (bd *BusDiscovery) record(topic string, payload []byte) {
 	if topic != DiscoveryTopic {
 		return
@@ -357,39 +546,97 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 	if len(payload) > maxAnnouncementBytes {
 		return
 	}
-	var wire busAnnouncement
-	err := json.Unmarshal(payload, &wire)
-	if err != nil {
-		return
-	}
-	id, err := uuid.Parse(wire.NodeID)
-	if err != nil {
-		return
-	}
-	if id == bd.selfID {
-		return
-	}
-	addr, err := netip.ParseAddrPort(wire.Addr)
-	if err != nil {
+	wire, id, addr, ok := bd.parseAnnouncement(payload)
+	if !ok {
 		return
 	}
 	// Undialable announcements never enter the table: no link-local,
 	// unspecified, multicast, overlay, zero-port, or self endpoints, so
 	// a hostile bus cannot plant join targets. Loopback stays allowed
-	// for a remote node ID so two nodes may share one host.
+	// for a remote node ID only when this node is itself on loopback
+	// (same-host deployment); see dialableAnnounced.
 	bd.mu.Lock()
 	selfAddr := bd.selfAddr
 	bd.mu.Unlock()
 	if !dialableAnnounced(addr, selfAddr) {
 		return
 	}
-	bd.mu.Lock()
-	defer bd.mu.Unlock()
-	if cur, ok := bd.peers[id]; ok && wire.Generation <= cur.generation {
+	now := time.Now()
+	if !bd.announcementTrusted(id, addr, wire.Generation, wire.Mac, now) {
 		return
 	}
-	if _, ok := bd.peers[id]; !ok && len(bd.peers) >= maxBusPeers {
-		bd.evictOldestPeerLocked()
+	bd.mu.Lock()
+	defer bd.mu.Unlock()
+	cur, known := bd.peers[id]
+	if known && wire.Generation <= cur.generation {
+		return
 	}
-	bd.peers[id] = busPeer{addr: addr, generation: wire.Generation, lastSeen: time.Now()}
+	if !known {
+		if bd.rejectedByTombstoneLocked(id, wire.Generation, now) {
+			return
+		}
+		if len(bd.peers) >= maxBusPeers {
+			bd.evictOldestPeerLocked(now)
+		}
+		delete(bd.tombstones, id)
+	}
+	bd.peers[id] = busPeer{addr: addr, generation: wire.Generation, lastSeen: now}
+}
+
+// parseAnnouncement decodes and shape-checks one announcement
+// payload: JSON, node UUID, not self, and a parseable endpoint.
+// It reports ok false for anything failing those checks.
+func (bd *BusDiscovery) parseAnnouncement(payload []byte) (busAnnouncement, uuid.UUID, netip.AddrPort, bool) {
+	var wire busAnnouncement
+	err := json.Unmarshal(payload, &wire)
+	if err != nil {
+		return wire, uuid.Nil, netip.AddrPort{}, false
+	}
+	id, err := uuid.Parse(wire.NodeID)
+	if err != nil || id == bd.selfID {
+		return wire, uuid.Nil, netip.AddrPort{}, false
+	}
+	addr, err := netip.ParseAddrPort(wire.Addr)
+	if err != nil {
+		return wire, uuid.Nil, netip.AddrPort{}, false
+	}
+	return wire, id, addr, true
+}
+
+// announcementTrusted applies the generation-poisoning bound and
+// the MAC check. Generations are wall-clock nanos plus a small
+// counter, so an absurd future value (MaxUint64) can never be
+// honest and must not pin this ID. Within the skew bound an
+// attacker without the gossip key can still pin an ID until its
+// entry expires (TTL) after they stop; signed announcements close
+// that residual for key-holding fleets.
+func (bd *BusDiscovery) announcementTrusted(id uuid.UUID, addr netip.AddrPort, generation uint64, mac string, now time.Time) bool {
+	if !plausibleGeneration(generation, now) {
+		return false
+	}
+	return bd.verifyAnnouncementMAC(id, addr, generation, mac)
+}
+
+// verifyAnnouncementMAC checks a signed announcement when this
+// receiver holds the bus token. Security over compat: when a token
+// is configured an absent MAC drops, exactly like a bad one. Honest
+// keyed senders always sign, so an unsigned announcement against a
+// keyed receiver is either a pre-HMAC sender or an attacker
+// downgrading. Fleet-upgrade note: upgrade senders to a signing
+// build before keying receivers (or key the whole fleet in one
+// release); a keyed receiver rejects pre-HMAC senders outright,
+// with no compat window. With no token configured every
+// announcement passes (cap still applies).
+func (bd *BusDiscovery) verifyAnnouncementMAC(id uuid.UUID, addr netip.AddrPort, generation uint64, mac string) bool {
+	if len(bd.authKey) == 0 {
+		return true
+	}
+	if mac == "" {
+		return false
+	}
+	got, err := hex.DecodeString(mac)
+	if err != nil {
+		return false
+	}
+	return hmac.Equal(got, busAnnouncementMAC(bd.authKey, id, addr, generation))
 }

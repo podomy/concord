@@ -137,7 +137,8 @@ func MDNSAdvertise(
 	ctx context.Context,
 	nodeConfig *node.NodeConfig,
 ) (*mdns.Server, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return nil, fmt.Errorf(
 			"context cancellation: %w",
 			err,
