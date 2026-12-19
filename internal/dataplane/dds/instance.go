@@ -71,7 +71,8 @@ func keyedInstanceKey(typeIDL string, key []byte) string {
 // 2.2.3.19. The caller must hold st.mu.
 func (st *readerState) instanceExistsLocked(topic, typeIDL string, guid WriterGUID, payload []byte) bool {
 	if writerGUIDKeyed(guid) {
-		if rec, ok := st.keyedInstanceExistsLocked(typeIDL, payload); ok {
+		rec, ok := st.keyedInstanceExistsLocked(typeIDL, payload)
+		if ok {
 			_ = rec
 			return true
 		}
@@ -79,8 +80,10 @@ func (st *readerState) instanceExistsLocked(topic, typeIDL string, guid WriterGU
 		// instanceForLocked fallback.
 	}
 	slot := implicitInstanceKey(topic, typeIDL)
-	if handle, ok := st.keyIndex[slot]; ok {
-		if _, ok := st.instances[handle]; ok {
+	handle, ok := st.keyIndex[slot]
+	if ok {
+		_, ok := st.instances[handle]
+		if ok {
 			return true
 		}
 	}
@@ -102,7 +105,8 @@ func (st *readerState) keyedInstanceExistsLocked(typeIDL string, payload []byte)
 		return nil, false
 	}
 	handle := InstanceHandle(typeIDL, key)
-	if rec, ok := st.instances[handle]; ok {
+	rec, ok := st.instances[handle]
+	if ok {
 		return rec, true
 	}
 	return nil, false
@@ -117,7 +121,8 @@ func (st *readerState) keyedInstanceExistsLocked(typeIDL string, payload []byte)
 // instanceExistsLocked. The caller must hold st.mu.
 func (st *readerState) instanceForLocked(topic, typeIDL string, guid WriterGUID, payload []byte) *instanceRecord {
 	if writerGUIDKeyed(guid) {
-		if rec, ok := st.keyedInstanceLocked(typeIDL, payload); ok {
+		rec, ok := st.keyedInstanceLocked(typeIDL, payload)
+		if ok {
 			rec.topic = topic
 
 			return rec
@@ -144,11 +149,12 @@ func (st *readerState) keyedInstanceLocked(typeIDL string, payload []byte) (*ins
 	}
 
 	handle := InstanceHandle(typeIDL, key)
-	if rec, ok := st.instances[handle]; ok {
+	rec, ok := st.instances[handle]
+	if ok {
 		return rec, true
 	}
 
-	rec := &instanceRecord{
+	rec = &instanceRecord{
 		handle:  handle,
 		key:     append([]byte(nil), key...),
 		typeIDL: typeIDL,
@@ -166,13 +172,15 @@ func (st *readerState) keyedInstanceLocked(typeIDL string, payload []byte) (*ins
 // The caller must hold st.mu.
 func (st *readerState) implicitInstanceLocked(topic, typeIDL string) *instanceRecord {
 	slot := implicitInstanceKey(topic, typeIDL)
-	if handle, ok := st.keyIndex[slot]; ok {
-		if rec, ok := st.instances[handle]; ok {
+	handle, ok := st.keyIndex[slot]
+	if ok {
+		rec, ok := st.instances[handle]
+		if ok {
 			return rec
 		}
 	}
 
-	handle := InstanceHandle(typeIDL, nil)
+	handle = InstanceHandle(typeIDL, nil)
 	rec := &instanceRecord{
 		handle:  handle,
 		typeIDL: typeIDL,
@@ -213,8 +221,10 @@ func (r *DataReceiver) RegisterInstance(topic, typeIDL string, key []byte) ([16]
 
 	if len(key) == 0 {
 		slot := implicitInstanceKey(topic, typeIDL)
-		if _, ok := st.keyIndex[slot]; !ok {
-			if err := st.admitLife5InstanceLocked(); err != nil {
+		_, ok := st.keyIndex[slot]
+		if !ok {
+			err := st.admitLife5InstanceLocked()
+			if err != nil {
 				return empty, err
 			}
 		}
@@ -225,12 +235,15 @@ func (r *DataReceiver) RegisterInstance(topic, typeIDL string, key []byte) ([16]
 	}
 
 	handle := InstanceHandle(typeIDL, key)
-	if _, ok := st.instances[handle]; !ok {
-		if err := st.admitLife5InstanceLocked(); err != nil {
+	_, ok := st.instances[handle]
+	if !ok {
+		err := st.admitLife5InstanceLocked()
+		if err != nil {
 			return empty, err
 		}
 	}
-	if rec, ok := st.instances[handle]; ok {
+	rec, ok := st.instances[handle]
+	if ok {
 		reviveLife5InstanceLocked(rec)
 		rec.topic = topic
 
@@ -238,7 +251,7 @@ func (r *DataReceiver) RegisterInstance(topic, typeIDL string, key []byte) ([16]
 	}
 
 	cp := append([]byte(nil), key...)
-	rec := &instanceRecord{
+	rec = &instanceRecord{
 		handle:  handle,
 		key:     cp,
 		typeIDL: typeIDL,
@@ -308,7 +321,8 @@ func (r *DataReceiver) LookupInstance(typeIDL string, key []byte) ([16]byte, boo
 	}
 
 	handle := InstanceHandle(typeIDL, key)
-	if _, ok := st.instances[handle]; ok {
+	_, ok := st.instances[handle]
+	if ok {
 		return handle, true
 	}
 
@@ -625,7 +639,8 @@ func (r *DataReceiver) TakeControlSample() (SampledMessage, error) {
 	st.controls[len(st.controls)-1] = SampledMessage{}
 	st.controls = st.controls[:len(st.controls)-1]
 
-	if rec, ok := st.instances[out.Info.InstanceHandle]; ok {
+	rec, ok := st.instances[out.Info.InstanceHandle]
+	if ok {
 		out.Info.ViewState = rec.view
 		sampleSum := out.Info.DisposedGenerationCount + out.Info.NoWritersGenerationCount
 		recSum := rec.disposedCount + rec.noWritersCount

@@ -704,6 +704,37 @@ func TestAuditSMIMEStapledCRLRefused(t *testing.T) {
 	}
 }
 
+// TestAuditSMIMEForeignCRLAuthorityRefused pins that an envelope
+// certificate outside the trust pool cannot mint CRL authority: a
+// CRL signed by an attacker CA riding in the envelope refuses even
+// when it does not list the signer.
+func TestAuditSMIMEForeignCRLAuthorityRefused(t *testing.T) {
+	t.Parallel()
+
+	ca, caKey, caPEM := auditCA(t, "audit-crl-pool-ca")
+	signer, signerKey := auditLeaf(t, ca, caKey, "signer", 500, x509.KeyUsageDigitalSignature)
+
+	payload := auditPermissionsPayload()
+	pool := auditTrustPool(t, caPEM)
+
+	attackerCA, attackerKey, _ := auditCA(t, "audit-crl-attacker-ca")
+	attackerCRL := auditCRL(t, attackerCA, attackerKey, 999)
+
+	envelope := buildSMIME(t, payload, auditSMIMEConfig{
+		signerKey: signerKey,
+		sidIssuer: signer.RawIssuer,
+		sidSerial: signer.SerialNumber,
+		sigAlgo:   oidECDSASHA256,
+		chainDERs: [][]byte{signer.Raw, ca.Raw, attackerCA.Raw},
+		crlDERs:   [][]byte{attackerCRL},
+	})
+
+	_, err := VerifyPermissionsDocument(envelope, pool)
+	if !errors.Is(err, ErrSignatureUnverified) {
+		t.Fatalf("foreign CRL authority must fail, got %v", err)
+	}
+}
+
 // TestAuditRequiresOriginAuth pins origin-kind detection per channel.
 func TestAuditRequiresOriginAuth(t *testing.T) {
 	t.Parallel()

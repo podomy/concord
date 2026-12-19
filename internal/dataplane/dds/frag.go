@@ -122,6 +122,24 @@ func newFragReassembler(now func() time.Time) *fragReassembler {
 	}
 }
 
+// evictGuid drops every in-progress entry for one writer GUID.
+//
+// It backs GUID-reuse eviction: a writer GUID retired and reused by a
+// new incarnation must not inherit half-reassembled samples keyed
+// under the same GUID and sequence.
+func (f *fragReassembler) evictGuid(guid WriterGUID) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key := range f.entries {
+		if key.guid == guid {
+			delete(f.entries, key)
+		}
+	}
+}
+
 // sweep deletes expired entries and returns the dropped count.
 func (f *fragReassembler) sweep() int {
 	if f == nil {
@@ -424,17 +442,48 @@ func (f *fragReassembler) add(guid WriterGUID, frag rtps.DataFrag) ([]byte, bool
 	return out, true, nil
 }
 
+// dataFragWriterAllowed reports whether one DATA_FRAG writer passes
+// the plain DATA unknown-writer and partition gates.
+func (b *Backend) dataFragWriterAllowed(guid WriterGUID, seq uint64) bool {
+	if !b.unknownWriterAllowed(guid) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux datafrag unknown writer dropped seq=%d guid=%x", seq, guid)
+
+		return false
+	}
+	if !b.partitionAllowsDelivery(guid) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux datafrag partition mismatch dropped seq=%d guid=%x", seq, guid)
+
+		return false
+	}
+
+	return true
+}
+
 // handleDataFrag reassembles one DATA_FRAG and enqueues the complete payload.
 //
 // Tracking advances only after successful enqueue; on queue-full drop the
 // sample stays unmarked so repair can serve it, and the drop counts loudly.
 // Context cancellation also counts loudly with a distinct log so shutdown
-// drops stay visible instead of silent.
+// drops stay visible instead of silent. Sender authentication plus the
+// plain DATA writer and partition gates apply before any fragment is
+// stored, so a spoofed DATA_FRAG cannot poison reassembly or deliver a
+// sample the plain DATA path would have refused. Retention rekey and
+// ownership feeding mirror plain DATA: the route key rekeys before
+// the writer gates, and ownership feeds on completion before the
+// payload queues.
 func (b *Backend) handleDataFrag(ctx context.Context, header rtps.Header, sub rtps.RawSubmessage, dataCh chan dataItem) bool {
 	err := ctx.Err()
 	if err != nil {
 		b.bumpDemuxError()
 		log.Printf("dds: demux datafrag context canceled: %v", err)
+		return true
+	}
+	if !b.authenticateSender(header) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux datafrag unauthenticated sender dropped")
+
 		return true
 	}
 	frag, err := rtps.DecodeDataFrag(sub.Body, sub.Flags, nil)
@@ -463,6 +512,10 @@ func (b *Backend) handleDataFrag(ctx context.Context, header rtps.Header, sub rt
 	var guid WriterGUID
 	copy(guid[:12], header.Prefix[:])
 	copy(guid[12:16], frag.WriterID[:])
+	b.rekeyBackendRetention(guid)
+	if !b.dataFragWriterAllowed(guid, frag.SequenceNumber) {
+		return true
+	}
 	complete, done, err := b.fragReasm.add(guid, frag)
 	if err != nil {
 		b.bumpDemuxError()
@@ -472,6 +525,7 @@ func (b *Backend) handleDataFrag(ctx context.Context, header rtps.Header, sub rt
 	if !done {
 		return true
 	}
+	b.feedOwnershipForWriter(guid)
 	cp := append([]byte(nil), complete...)
 	queued := enqueueBestEffort(ctx, dataCh, dataItem{guid: guid, seq: frag.SequenceNumber, payload: cp})
 	if !queued {

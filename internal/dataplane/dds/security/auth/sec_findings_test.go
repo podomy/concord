@@ -193,3 +193,103 @@ func TestSecSignVerifyFinalFailClosed(t *testing.T) {
 		t.Fatalf("verify without local identity must fail closed")
 	}
 }
+
+// TestFreshEphemeralPerSession pins that each initiator session mints
+// a fresh ECDHE keypair instead of reusing the manager-lifetime key.
+func TestFreshEphemeralPerSession(t *testing.T) {
+	t.Parallel()
+
+	authU, err := NewAuthenticator(KAgreeP256)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+
+	manager, err := NewManager("U", authU)
+	if err != nil {
+		t.Fatalf("manager: %v", err)
+	}
+	manager.SetAllowUnauthenticated(true)
+
+	reqB, _, err := manager.StartInitiator("B", time.Now())
+	if err != nil {
+		t.Fatalf("start B: %v", err)
+	}
+
+	reqC, _, err := manager.StartInitiator("C", time.Now())
+	if err != nil {
+		t.Fatalf("start C: %v", err)
+	}
+
+	if string(reqB.DH1) == string(reqC.DH1) {
+		t.Fatalf("DH1 reused across sessions, want fresh ephemeral per session")
+	}
+
+	staticPub, err := authU.PublicKey()
+	if err != nil {
+		t.Fatalf("static public: %v", err)
+	}
+	if string(reqB.DH1) == string(staticPub) || string(reqC.DH1) == string(staticPub) {
+		t.Fatalf("DH1 equals manager static key, want fresh ephemeral")
+	}
+
+	// A retry against the same remote after failure also mints fresh:
+	// mark B failed through a bad reply shape is out of scope here, so
+	// assert the stored per-session authenticator differs per remote.
+	manager.mu.Lock()
+	authB := manager.sessions["B"].localAuth
+	authC := manager.sessions["C"].localAuth
+	manager.mu.Unlock()
+
+	if authB == nil || authC == nil {
+		t.Fatalf("per-session authenticator missing, want minted")
+	}
+	if authB == authC {
+		t.Fatalf("sessions share one authenticator, want distinct ephemeral")
+	}
+}
+
+// TestHandshakeSessionCap pins bounded session growth under churn.
+func TestHandshakeSessionCap(t *testing.T) {
+	t.Parallel()
+
+	authU, err := NewAuthenticator(KAgreeP256)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+
+	manager, err := NewManager("U", authU)
+	if err != nil {
+		t.Fatalf("manager: %v", err)
+	}
+
+	challenge, err := NewChallenge()
+	if err != nil {
+		t.Fatalf("challenge: %v", err)
+	}
+
+	for i := range maxHandshakeSessions + 25 {
+		manager.NoteRemoteAuthRequest(string(rune(i))+string(rune(i*7+1)), challenge)
+	}
+
+	manager.mu.Lock()
+	count := len(manager.sessions)
+	manager.mu.Unlock()
+
+	if count > maxHandshakeSessions {
+		t.Fatalf("sessions = %d, want at most %d", count, maxHandshakeSessions)
+	}
+}
+
+// TestVerifyChallengeEchoConstantTime pins mismatch rejection.
+func TestVerifyChallengeEchoConstantTime(t *testing.T) {
+	t.Parallel()
+
+	var sent, echoed [32]byte
+	sent[0] = 0x01
+	if err := VerifyChallengeEcho(sent, echoed); err == nil {
+		t.Fatalf("mismatched echo accepted, want reject")
+	}
+	if err := VerifyChallengeEcho(sent, sent); err != nil {
+		t.Fatalf("matching echo rejected: %v", err)
+	}
+}

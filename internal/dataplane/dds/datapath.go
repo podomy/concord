@@ -914,7 +914,8 @@ func (r *DataReceiver) ensureProvisional(guid WriterGUID, qos ProvisionalQoS, ha
 // ensureProvisional so fake-clock tests pin FirstSeen exactly without
 // touching wall-clock.
 func (r *DataReceiver) ensureProvisionalAt(guid WriterGUID, qos ProvisionalQoS, hasQoS bool, now time.Time) (ProvisionalEndpoint, bool) {
-	if _, ok := r.remoteForGUID(guid); ok {
+	_, ok := r.remoteForGUID(guid)
+	if ok {
 		r.mu.Lock()
 		delete(r.provisional, guid)
 		r.mu.Unlock()
@@ -929,7 +930,8 @@ func (r *DataReceiver) ensureProvisionalAt(guid WriterGUID, qos ProvisionalQoS, 
 		r.provisional = make(map[WriterGUID]ProvisionalEndpoint)
 	}
 
-	if existing, ok := r.provisional[guid]; ok {
+	existing, ok := r.provisional[guid]
+	if ok {
 		return existing, true
 	}
 
@@ -948,7 +950,8 @@ func (r *DataReceiver) ensureProvisionalAt(guid WriterGUID, qos ProvisionalQoS, 
 		ep.HashSet = qos.HasHash
 
 		if qos.TypeDDS != "" {
-			if idl, err := DemangleTypeName(qos.TypeDDS); err == nil {
+			idl, err := DemangleTypeName(qos.TypeDDS)
+			if err == nil {
 				ep.TypeIDL = idl
 			}
 		}
@@ -1351,10 +1354,12 @@ func (r *DataReceiver) takeDecoded(
 	var emptyInfo SampleInfo
 
 	r.rekeyRetentionForWriter(decoded.guid)
-	if rej := r.provisionalGateReject(decoded.guid); rej != nil {
+	rej := r.provisionalGateReject(decoded.guid)
+	if rej != nil {
 		return empty, emptyInfo, r.countTakeHookReject(rej)
 	}
-	if rej := r.partitionGateReject(decoded.guid, rosTopic); rej != nil {
+	rej = r.partitionGateReject(decoded.guid, rosTopic)
+	if rej != nil {
 		return empty, emptyInfo, r.countTakeHookReject(rej)
 	}
 
@@ -1387,7 +1392,8 @@ func (r *DataReceiver) takeDecoded(
 	}
 
 	now := r.receiverNow()().UnixNano()
-	if rej := evalTakeHooks(snap, rosTopic, decoded.typeName, payloadView[:decoded.userLen], decoded.guid, writerGUIDKeyed(decoded.guid), now); rej != nil {
+	rej = evalTakeHooks(snap, rosTopic, decoded.typeName, payloadView[:decoded.userLen], decoded.guid, writerGUIDKeyed(decoded.guid), now)
+	if rej != nil {
 		r.noteTakeReject(rosTopic, decoded.typeName, decoded.guid, payloadView[:decoded.userLen], rej)
 
 		return empty, emptyInfo, r.countTakeHookReject(rej)
@@ -1670,7 +1676,8 @@ func (st *readerState) sweepLifespanLocked(topic string, nowNanos int64, lifespa
 			retained = append(retained, entry)
 			continue
 		}
-		if _, ok := keepSet[entry]; ok {
+		_, ok := keepSet[entry]
+		if ok {
 			retained = append(retained, entry)
 			continue
 		}
@@ -1734,7 +1741,8 @@ func (r *DataReceiver) provisionalGateReject(guid WriterGUID) *takeHookReject {
 	if !r.secureGateClosed() {
 		return nil
 	}
-	if _, ok := r.remoteForGUID(guid); ok {
+	_, ok := r.remoteForGUID(guid)
+	if ok {
 		return nil
 	}
 	reason := DropReasonUnknownWriter
@@ -1768,10 +1776,12 @@ func (r *DataReceiver) feedOwnershipStatus(guid WriterGUID, snap takeHookSnapsho
 // Confirmed SEDP remotes win; otherwise the provisional record supplies the
 // DDS topic with no partitions. Unknown writers report false.
 func (r *DataReceiver) writerRouteInfo(guid WriterGUID) (string, []string, bool) {
-	if ep, ok := r.remoteForGUID(guid); ok {
+	ep, ok := r.remoteForGUID(guid)
+	if ok {
 		return ep.DDSTopic, ep.Partitions, true
 	}
-	if prov, ok := r.ProvisionalForGUID(guid); ok {
+	prov, ok := r.ProvisionalForGUID(guid)
+	if ok {
 		return prov.DDSTopic, nil, true
 	}
 	return "", nil, false
@@ -1797,7 +1807,8 @@ func (r *DataReceiver) rekeyRetentionForWriter(guid WriterGUID) {
 	if r.writerRouteKeys == nil {
 		r.writerRouteKeys = make(map[WriterGUID]string)
 	}
-	if prev, seen := r.writerRouteKeys[guid]; seen && prev == key {
+	prev, seen := r.writerRouteKeys[guid]
+	if seen && prev == key {
 		return
 	}
 	delete(r.last, guid)
@@ -1951,21 +1962,25 @@ func (r *DataReceiver) tryPlainFallbacks(ctx context.Context, guid WriterGUID, s
 		return empty, emptyInfo, nil, false
 	}
 
-	if rej := r.trackPlainFallbackSeq(ctx, guid, seq); rej != nil {
+	rej := r.trackPlainFallbackSeq(ctx, guid, seq)
+	if rej != nil {
 		return empty, emptyInfo, rej, false
 	}
 	r.rekeyRetentionForWriter(guid)
-	if rej := r.provisionalGateReject(guid); rej != nil {
+	rej = r.provisionalGateReject(guid)
+	if rej != nil {
 		return empty, emptyInfo, rej, false
 	}
-	if rej := r.partitionGateReject(guid, msg.TopicName); rej != nil {
+	rej = r.partitionGateReject(guid, msg.TopicName)
+	if rej != nil {
 		return empty, emptyInfo, rej, false
 	}
 	r.sweepLifespanForTopic(msg.TopicName, r.receiverNow()().UnixNano())
 	snap := r.snapshotTakeHooks(msg.TopicName, guid)
 	now := r.receiverNow()().UnixNano()
 	r.feedOwnershipStatus(guid, snap, now)
-	if rej := evalTakeHooks(snap, msg.TopicName, msg.TypeName, payload, guid, writerGUIDKeyed(guid), now); rej != nil {
+	rej = evalTakeHooks(snap, msg.TopicName, msg.TypeName, payload, guid, writerGUIDKeyed(guid), now)
+	if rej != nil {
 		r.noteTakeReject(msg.TopicName, msg.TypeName, guid, payload, rej)
 
 		return empty, emptyInfo, rej, false
@@ -1975,7 +1990,8 @@ func (r *DataReceiver) tryPlainFallbacks(ctx context.Context, guid WriterGUID, s
 	if !ok {
 		return empty, emptyInfo, rej, false
 	}
-	if rej := r.checkPlainFallbackDeliverable(msg, info); rej != nil {
+	rej = r.checkPlainFallbackDeliverable(msg, info)
+	if rej != nil {
 		return empty, emptyInfo, rej, false
 	}
 	r.finishPlainFallbackDelivery(msg, info, guid)
@@ -2147,7 +2163,8 @@ func (r *DataReceiver) takeFromWithInfo(ctx context.Context, s FrameSource) (dat
 
 	frame, err := ParseRTPSPayload(payload)
 	if err != nil {
-		if msg, info, rej, ok := r.tryPlainFallbacks(ctx, guid, seq, payload, qos, hasQoS); ok {
+		msg, info, rej, ok := r.tryPlainFallbacks(ctx, guid, seq, payload, qos, hasQoS)
+		if ok {
 			return msg, info, nil
 		} else if rej != nil {
 			return empty, emptyInfo, r.countTakeHookReject(rej)
@@ -2162,7 +2179,8 @@ func (r *DataReceiver) takeFromWithInfo(ctx context.Context, s FrameSource) (dat
 	}
 
 	if decoded.guid != guid {
-		if msg, info, rej, ok := r.tryPlainFallbacks(ctx, guid, seq, payload, qos, hasQoS); ok {
+		msg, info, rej, ok := r.tryPlainFallbacks(ctx, guid, seq, payload, qos, hasQoS)
+		if ok {
 			return msg, info, nil
 		} else if rej != nil {
 			return empty, emptyInfo, r.countTakeHookReject(rej)
@@ -2181,7 +2199,8 @@ func (r *DataReceiver) takeFromWithInfo(ctx context.Context, s FrameSource) (dat
 func readFrameWithQoS(ctx context.Context, s FrameSource) (WriterGUID, uint64, []byte, ProvisionalQoS, bool, error) {
 	var empty WriterGUID
 
-	if qs, ok := s.(qoSFrameSource); ok {
+	qs, ok := s.(qoSFrameSource)
+	if ok {
 		guid, seq, payload, qos, hasQoS, err := qs.ReadFrameWithQoS(ctx)
 		if err != nil {
 			return empty, 0, nil, ProvisionalQoS{}, false, fmt.Errorf("dds: read frame with qos: %w", err)
@@ -2207,7 +2226,8 @@ func readFrameWithQoS(ctx context.Context, s FrameSource) (WriterGUID, uint64, [
 // ErrTruncated or ErrInvalidFrame from the cause for backward compat while
 // dashboards tell the two reasons apart. It never panics.
 func (r *DataReceiver) countPlainDrop(guid WriterGUID, cause error, op string) error {
-	if _, ok := r.ProvisionalForGUID(guid); ok {
+	_, ok := r.ProvisionalForGUID(guid)
+	if ok {
 		r.countDropReason(DropReasonProvisionalDecodeFail)
 
 		return fmt.Errorf("dds: take from %s provisional: %w", op, errors.Join(ErrProvisionalDecodeFail, cause))
@@ -2247,7 +2267,8 @@ func (r *DataReceiver) markDeliveredLocked(guid WriterGUID, seq uint64) bool {
 		delivered = make(map[uint64]struct{})
 		r.delivered[guid] = delivered
 	}
-	if _, dup := delivered[seq]; dup {
+	_, dup := delivered[seq]
+	if dup {
 		return true
 	}
 	delivered[seq] = struct{}{}
@@ -2298,6 +2319,14 @@ func (r *DataReceiver) trackOldSequenceLocked(guid WriterGUID, seq, last uint64)
 	return none, false, nil
 }
 
+// trackSequenceLocked advances per-writer sequence tracking for one
+// sample. The caller must hold mu for write.
+//
+// First sight installs the sequence with no lost count. Older or
+// already-delivered sequences refuse as stale and count a drop. A
+// forward jump past last plus one adds the gap to the lost counter.
+// The returned victim reports a table eviction for the caller to log
+// after unlock.
 func (r *DataReceiver) trackSequenceLocked(guid WriterGUID, seq uint64) (WriterGUID, bool, error) {
 	var none WriterGUID
 	if r.last == nil {
@@ -2345,6 +2374,8 @@ func (r *DataReceiver) installFirstSequenceLocked(guid WriterGUID, seq uint64) (
 			delete(r.lively, victim)
 			delete(r.provisional, victim)
 			delete(r.delivered, victim)
+			delete(r.writerLively, victim)
+			delete(r.writerRouteKeys, victim)
 			r.drops++
 			r.last[guid] = seq
 			r.delivered[guid] = map[uint64]struct{}{seq: {}}

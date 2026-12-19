@@ -51,7 +51,8 @@ func TestRekeyRetentionEvictsOnPartitionChange(t *testing.T) {
 	var guid WriterGUID
 	guid[0] = 0x6B
 	idx := mustSEDPIndexWithPrefix(t, 0x6C)
-	writer := mustSEDPWriter(t, idx, "/rk", "RIHS01_rk")
+	producer := mustSEDPIndexWithPrefix(t, 0x6D)
+	writer := mustSEDPWriter(t, producer, "/rk", "RIHS01_rk")
 	writer.Partitions = []string{"A"}
 	if err := idx.UpsertRemote(writer); err != nil {
 		t.Fatalf("upsert: %v", err)

@@ -18,7 +18,8 @@ import (
 // ParseECPrivateKey decodes one PEM or DER EC private key.
 func ParseECPrivateKey(data []byte) (*ecdsa.PrivateKey, error) {
 	raw := data
-	if block, _ := pem.Decode(data); block != nil {
+	block, _ := pem.Decode(data)
+	if block != nil {
 		raw = block.Bytes
 	}
 

@@ -298,11 +298,13 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 	// same bytes cannot both pass the check. A failed decryption
 	// releases the claim because no plaintext was delivered.
 	t.mu.Lock()
-	if floor, ok := t.minSession[streamKey{sender: sender, keyID: keyID, revision: revision}]; ok && header.SessionID < floor {
+	floor, ok := t.minSession[streamKey{sender: sender, keyID: keyID, revision: revision}]
+	if ok && header.SessionID < floor {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("crypto: replay from superseded session %d: %w", header.SessionID, ErrReplay)
 	}
-	if _, seen := t.seen[key]; seen {
+	_, seen := t.seen[key]
+	if seen {
 		t.mu.Unlock()
 
 		return nil, fmt.Errorf("crypto: replay session %d suffix %d: %w", header.SessionID, suffix, ErrReplay)
@@ -347,7 +349,8 @@ func (t *Transform) advanceFloor(stream streamKey, session uint32) {
 	if t.minSession == nil {
 		t.minSession = make(map[streamKey]uint32)
 	}
-	if cur, ok := t.minSession[stream]; !ok || session > cur {
+	cur, ok := t.minSession[stream]
+	if !ok || session > cur {
 		t.minSession[stream] = session
 	}
 }
@@ -402,7 +405,8 @@ func matchesStream(key string, sender [16]byte, keyID, revision uint32) bool {
 func (t *Transform) compactOrderLocked() {
 	kept := t.order[:0]
 	for _, k := range t.order {
-		if _, ok := t.seen[k]; ok {
+		_, ok := t.seen[k]
+		if ok {
 			kept = append(kept, k)
 		}
 	}
@@ -455,7 +459,8 @@ func (t *Transform) releaseClaim(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if _, ok := t.seen[key]; !ok {
+	_, ok := t.seen[key]
+	if !ok {
 		return
 	}
 

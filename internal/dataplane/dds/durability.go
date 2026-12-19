@@ -432,6 +432,16 @@ func multiInstanceBound(published, writerDepth, instanceCount uint64, caps Durab
 	return bound
 }
 
+// ReplayBoundWithInstances bounds how many published samples a
+// durable writer may replay for a keyed topic with instanceCount
+// instances.
+//
+// Zero instances read as one; a single instance takes the keyless
+// bound. Volatile durability, malformed caps, and unknown kinds
+// bound to zero. Transient-local scales the resolved writer depth
+// by the instance count, capped at what was published, and
+// transient/persistent kinds take the capped multi-instance bound.
+// The result never promises more than published.
 func ReplayBoundWithInstances(published, writerDepth uint64, durabilityKind uint32, caps DurabilityServiceQoS, instanceCount uint64) uint64 {
 	if instanceCount == 0 {
 		instanceCount = 1
@@ -623,8 +633,11 @@ func checkDurabilityServiceDepth(offered, requested DurabilityServiceQoS) (Durab
 	return DurabilityServiceResult{}, true
 }
 
+// checkDurabilityServiceHistory checks history kind then depth
+// compatibility, returning the first mismatch with false.
 func checkDurabilityServiceHistory(offered, requested DurabilityServiceQoS) (DurabilityServiceResult, bool) {
-	if result, ok := checkDurabilityServiceKind(offered, requested); !ok {
+	result, ok := checkDurabilityServiceKind(offered, requested)
+	if !ok {
 		return result, false
 	}
 
@@ -633,32 +646,44 @@ func checkDurabilityServiceHistory(offered, requested DurabilityServiceQoS) (Dur
 
 // checkDurabilityServiceLimits checks resource limit compat for one pair.
 func checkDurabilityServiceLimits(offered, requested DurabilityServiceQoS) (DurabilityServiceResult, bool) {
-	if reason := checkResourceLimit("max_samples", offered.MaxSamples, requested.MaxSamples); reason != "" {
+	reason := checkResourceLimit("max_samples", offered.MaxSamples, requested.MaxSamples)
+	if reason != "" {
 		return DurabilityServiceResult{Reason: reason}, false
 	}
 
-	if reason := checkResourceLimit("max_instances", offered.MaxInstances, requested.MaxInstances); reason != "" {
+	reason = checkResourceLimit("max_instances", offered.MaxInstances, requested.MaxInstances)
+	if reason != "" {
 		return DurabilityServiceResult{Reason: reason}, false
 	}
 
-	if reason := checkResourceLimit("max_samples_per_instance", offered.MaxSamplesPerInstance, requested.MaxSamplesPerInstance); reason != "" {
+	reason = checkResourceLimit("max_samples_per_instance", offered.MaxSamplesPerInstance, requested.MaxSamplesPerInstance)
+	if reason != "" {
 		return DurabilityServiceResult{Reason: reason}, false
 	}
 
 	return DurabilityServiceResult{}, true
 }
 
+// CheckDurabilityServiceCompat reports whether the offered
+// DurabilityService QoS satisfies the requested one.
+//
+// Cleanup delay checks first, then history kind and depth, then the
+// resource limits (max samples, instances, and samples per
+// instance). The first mismatch returns its reason; full coverage
+// returns a compatible result.
 func CheckDurabilityServiceCompat(offered, requested DurabilityServiceQoS) DurabilityServiceResult {
 	if !cleanupDelaySatisfies(offered, requested) {
 		return mismatch("durability_service: requested service_cleanup_delay %s exceeds offered %s",
 			formatCleanupDelay(requested), formatCleanupDelay(offered))
 	}
 
-	if result, ok := checkDurabilityServiceHistory(offered, requested); !ok {
+	result, ok := checkDurabilityServiceHistory(offered, requested)
+	if !ok {
 		return result
 	}
 
-	if result, ok := checkDurabilityServiceLimits(offered, requested); !ok {
+	result, ok = checkDurabilityServiceLimits(offered, requested)
+	if !ok {
 		return result
 	}
 

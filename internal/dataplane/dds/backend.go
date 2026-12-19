@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -350,6 +351,18 @@ type Backend struct {
 	// peerHosts holds extra unicast hosts learned from incoming datagrams
 	// plus the configured initial peer. Empty means loopback only.
 	peerHosts map[string]struct{}
+	// legacyPeerHost is the single operator-configured peer host seeded
+	// at construction. Per-prefix fanout includes only this legacy host
+	// beside the prefix-bound hosts; learned-global hosts never fan out
+	// to a specific participant, so one sender cannot pollute another
+	// participant's send set through the global table.
+	legacyPeerHost string
+	// peerHostsByPrefix binds learned unicast hosts to the participant
+	// prefix that announced or sourced them. Guided sends fan out only
+	// to the target participant's hosts (plus loopback and the
+	// operator-configured legacy peer), so one participant cannot
+	// redirect another participant's traffic by advertising its host.
+	peerHostsByPrefix map[GUIDPrefix]map[string]struct{}
 	// spdpCh carries demultiplexed SPDP bytes.
 	spdpCh chan []byte
 	// sedpCh carries demultiplexed SEDP bytes.
@@ -410,7 +423,52 @@ type Backend struct {
 	cryptoTransform *crypto.Transform
 	// secureIdentity holds local identity material for secure announce.
 	secureIdentity *secureIdentityMaterial
+	// secureGUIDPrefix is the certificate-derived participant prefix
+	// installed by InstallSecureIdentity, applied when Join creates
+	// the local participant so the wire GUID binds to the identity
+	// certificate. Zero with secureGUIDSet false means random.
+	secureGUIDPrefix [12]byte
+	// secureGUIDSet reports secureGUIDPrefix was installed.
+	secureGUIDSet bool
+	// secReplayMu guards the live-open replay window below.
+	secReplayMu sync.Mutex
+	// secReplaySeen records claimed nonces (origin, key, session, suffix).
+	secReplaySeen map[secReplayKey]struct{}
+	// secReplayOrder FIFO-tracks claims for bounded eviction.
+	secReplayOrder []secReplayKey
+	// secReplayFloor records the highest opened session per stream;
+	// older sessions replay a rolled-over epoch and refuse.
+	secReplayFloor map[secReplayStream]uint32
 }
+
+// secReplayKey names one claimed SEC nonce.
+//
+// Revision joins the key because a rekey resets the session counter
+// (see security/crypto factory Revise/Activate): a post-rekey packet
+// under revision two legitimately reuses session and suffix values
+// that revision one already claimed. Keying by revision mirrors
+// security/crypto Transform seenKey, so the two epochs never collide.
+type secReplayKey struct {
+	origin      [16]byte
+	transformID uint32
+	revision    uint32
+	session     uint32
+	suffix      uint64
+}
+
+// secReplayStream names one sender key stream for the session floor.
+//
+// The floor is per revision for the same reset reason as
+// secReplayKey: a revision-two session one must not refuse against a
+// revision-one floor, mirroring Transform streamKey.
+type secReplayStream struct {
+	origin      [16]byte
+	transformID uint32
+	revision    uint32
+}
+
+// secReplayWindow bounds remembered nonces per backend.
+const secReplayWindow = 4096
 
 // publishSnapshot carries publisher state for one publish without holding mu.
 //
@@ -453,8 +511,9 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 	}
 
 	hosts := make(map[string]struct{})
-	if host := normalizePeerHost(normed.PeerAddress); host != "" {
-		hosts[host] = struct{}{}
+	legacyHost := normalizePeerHost(normed.PeerAddress)
+	if legacyHost != "" {
+		hosts[legacyHost] = struct{}{}
 	}
 
 	return &Backend{
@@ -469,6 +528,7 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 		sedpInterval:    defaultSEDPInterval,
 		routes:          make(map[GUIDPrefix][]int),
 		peerHosts:       hosts,
+		legacyPeerHost:  legacyHost,
 		rtpsSeq:         FirstSequenceNumber,
 		rtpsSeqByWriter: make(map[WriterGUID]uint64),
 	}, nil
@@ -1106,9 +1166,19 @@ func (b *Backend) installLiveLocked(
 ) (context.Context, liveJoinSummary, error) {
 	domain := b.domainID
 
-	local, err := NewLocalParticipant(domain, DefaultLeaseDuration)
-	if err != nil {
-		return nil, liveJoinSummary{}, fmt.Errorf("dds: join local participant: %w", err)
+	var local *LocalParticipant
+
+	var localErr error
+
+	if b.secureGUIDSet {
+		var fixed GUIDPrefix
+		copy(fixed[:], b.secureGUIDPrefix[:])
+		local, localErr = NewLocalParticipantWithPrefix(domain, DefaultLeaseDuration, fixed)
+	} else {
+		local, localErr = NewLocalParticipant(domain, DefaultLeaseDuration)
+	}
+	if localErr != nil {
+		return nil, liveJoinSummary{}, fmt.Errorf("dds: join local participant: %w", localErr)
 	}
 
 	// Announce the actually bound unicast ports, not participant-zero
@@ -1116,6 +1186,10 @@ func (b *Backend) installLiveLocked(
 	// advertising slot zero would divert its metatraffic and user DATA
 	// to the first participant's socket while this one starves.
 	local.SetAnnouncePorts(live.uni.LocalPort(), live.uni.LocalPort())
+
+	// Arm secure announces from identity installed before Join; the
+	// caller holds b.mu, matching applySecureIdentityToLocalLocked.
+	b.applySecureIdentityToLocalLocked(local)
 
 	var sedpPrefix SEDPGUIDPrefix
 
@@ -1235,7 +1309,8 @@ func (b *Backend) installLiveLocked(
 func (b *Backend) counterLoop(ctx context.Context, clock Clock, interval time.Duration, onTick func() bool) {
 	defer b.runWG.Done()
 
-	if _, ok := clock.(systemClock); !ok {
+	_, ok := clock.(systemClock)
+	if !ok {
 		b.counterLoopWithClock(ctx, clock, interval, onTick)
 		return
 	}
@@ -1347,7 +1422,8 @@ func (s *spdpSender) Send(ctx context.Context, data []byte) error {
 	s.backend.mu.RLock()
 	domain := s.backend.domainID
 	s.backend.mu.RUnlock()
-	if err := s.backend.checkDiscoveryEgressAllowed(domain); err != nil {
+	err = s.backend.checkDiscoveryEgressAllowed(domain)
+	if err != nil {
 		return err
 	}
 
@@ -1632,8 +1708,9 @@ func (b *Backend) snoopAnnouncement(
 
 	ports, truncated := filterAnnouncementPorts(ann)
 
-	b.storeAnnouncementWithTableAdvancewir10(ann, ports, b.backendNow())
-	b.noteAnnouncementHosts(ann)
+	if b.storeAnnouncementWithTableAdvancewir10(ann, ports, b.backendNow()) {
+		b.noteAnnouncementHosts(ann)
+	}
 
 	if truncated {
 		b.bumpDemuxError()
@@ -1677,30 +1754,37 @@ func (b *Backend) authorizeRemoteParticipant(ann Announcement) error {
 	if suite == nil || !suite.Enabled() {
 		return nil
 	}
-	if err := ddssecurity.ValidateDiscoveryTokens(ann.Security.IdentityTokenPresent, ann.Security.PermissionsTokenPresent); err != nil {
+	err := ddssecurity.ValidateDiscoveryTokens(ann.Security.IdentityTokenPresent, ann.Security.PermissionsTokenPresent)
+	if err != nil {
 		return fmt.Errorf("dds: spdp admission token presence for %x: %w", ann.GUID.Prefix, err)
 	}
-	// TODO(sec-contents): call ddssecurity.ValidateDiscoveryTokenContents
-	// once security.go ExtractSecurityInfo retains parsed DataHolders for
-	// PID 0x1001/0x1002. Current SecurityInfo carries only presence bools,
-	// so malformed token bytes fail closed here via CheckRemoteParticipant
-	// governance denial; identity-only content without permissions already
-	// denies above. Foreign site: security.go ExtractSecurityInfo plus
-	// spdp.go announcementSecurityFields to thread holders through.
-	if !ann.Security.IdentityTokenPresent {
-		return fmt.Errorf("dds: spdp admission without identity token for %x: %w", ann.GUID.Prefix, ErrSecuredTransformUnavailable)
+	if !ann.Security.IdentityTokenParsed || !ann.Security.PermissionsTokenParsed {
+		return fmt.Errorf("dds: spdp admission token undecodable for %x: %w", ann.GUID.Prefix, ErrSecuredTransformUnavailable)
 	}
-	if !ann.Security.PermissionsTokenPresent {
-		return fmt.Errorf("dds: spdp admission without permissions token for %x: %w", ann.GUID.Prefix, ErrSecuredTransformUnavailable)
+	err = ddssecurity.ValidateDiscoveryTokenContents(ann.Security.IdentityTokenHolder, ann.Security.PermissionsTokenHolder)
+	if err != nil {
+		return fmt.Errorf("dds: spdp admission token contents for %x: %w", ann.GUID.Prefix, err)
 	}
 	identity := canonicalBackendIdentity(hex.EncodeToString(ann.GUID.Prefix[:]))
-	peer := ddssecurity.PeerDescriptor{
-		Identity: identity,
-		Class:    ddssecurity.PeerRequiresCrypto,
-		DomainID: ann.DomainID,
-		Tag:      ann.DomainTag,
+
+	properties := make(map[string]string, len(ann.Security.Properties)+1)
+	maps.Copy(properties, ann.Security.Properties)
+	if ann.Security.IdentityCAAlgo != "" {
+		_, seen := properties[ddssecurity.PropKeyExchangeAlgorithm]
+		if !seen {
+			properties[ddssecurity.PropKeyExchangeAlgorithm] = ann.Security.IdentityCAAlgo
+		}
 	}
-	if err := suite.CheckRemoteParticipant(peer); err != nil {
+
+	peer := ddssecurity.PeerDescriptor{
+		Identity:   identity,
+		Class:      ddssecurity.PeerRequiresCrypto,
+		Properties: properties,
+		DomainID:   ann.DomainID,
+		Tag:        ann.DomainTag,
+	}
+	err = suite.CheckRemoteParticipant(peer)
+	if err != nil {
 		return fmt.Errorf("dds: spdp admission refused for %x: %w", ann.GUID.Prefix, err)
 	}
 	return nil
@@ -1717,7 +1801,8 @@ func (b *Backend) authorizeRemoteParticipant(ann Announcement) error {
 // ">" is present. Both authorizeRemoteParticipant and
 // authenticateSender use it so lookups stay consistent.
 func canonicalBackendIdentity(identity string) string {
-	if idx := strings.LastIndex(identity, ">"); idx >= 0 {
+	idx := strings.LastIndex(identity, ">")
+	if idx >= 0 {
 		return identity[idx+1:]
 	}
 
@@ -1748,7 +1833,8 @@ func (b *Backend) isAnnouncementStale(ann Announcement) bool {
 			return true
 		}
 	}
-	if tombSeq, tombed := remotes.TombstoneSeq(ann.GUID.Prefix); tombed && ann.Sequence <= tombSeq {
+	tombSeq, tombed := remotes.TombstoneSeq(ann.GUID.Prefix)
+	if tombed && ann.Sequence <= tombSeq {
 		return true
 	}
 	return false
@@ -1822,7 +1908,8 @@ func (s *sedpSender) SendSEDP(ctx context.Context, data []byte) error {
 	s.backend.mu.RLock()
 	domain := s.backend.domainID
 	s.backend.mu.RUnlock()
-	if err := s.backend.checkDiscoveryEgressAllowed(domain); err != nil {
+	err = s.backend.checkDiscoveryEgressAllowed(domain)
+	if err != nil {
 		return err
 	}
 
@@ -2077,7 +2164,8 @@ func flattenRoutes(routes map[GUIDPrefix][]int) []int {
 
 	for _, list := range routes {
 		for _, port := range list {
-			if _, ok := seen[port]; ok {
+			_, ok := seen[port]
+			if ok {
 				continue
 			}
 
@@ -2162,7 +2250,8 @@ func (b *Backend) notePeerHost(host string) {
 	if b.peerHosts == nil {
 		b.peerHosts = make(map[string]struct{})
 	}
-	if _, ok := b.peerHosts[trimmed]; ok {
+	_, ok := b.peerHosts[trimmed]
+	if ok {
 		return
 	}
 	if len(b.peerHosts) >= maxPeerHosts {
@@ -2188,14 +2277,65 @@ func (b *Backend) snapshotPeerHosts() []string {
 	return out
 }
 
-// noteAnnouncementHosts records hosts advertised in one SPDP announcement.
+// notePeerHostForPrefix records one host bound to a participant prefix.
+//
+// It self-locks and is safe for concurrent use. Loopback and invalid
+// hosts stay untracked, matching notePeerHost. Per-prefix entries cap
+// at maxPeerHosts so one participant cannot grow the table alone.
+func (b *Backend) notePeerHostForPrefix(prefix GUIDPrefix, host string) {
+	trimmed := normalizePeerHost(host)
+	if trimmed == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.peerHostsByPrefix == nil {
+		b.peerHostsByPrefix = make(map[GUIDPrefix]map[string]struct{})
+	}
+	bound := b.peerHostsByPrefix[prefix]
+	if bound == nil {
+		bound = make(map[string]struct{})
+		b.peerHostsByPrefix[prefix] = bound
+	}
+	_, ok := bound[trimmed]
+	if ok {
+		return
+	}
+	if len(bound) >= maxPeerHosts {
+		return
+	}
+	bound[trimmed] = struct{}{}
+}
+
+// snapshotPeerHostsForPrefix returns hosts bound to one participant prefix.
+func (b *Backend) snapshotPeerHostsForPrefix(prefix GUIDPrefix) []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	bound := b.peerHostsByPrefix[prefix]
+	if len(bound) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(bound))
+	for host := range bound {
+		out = append(out, host)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// noteAnnouncementHosts records hosts advertised in one accepted SPDP announcement.
 //
 // It lets multicast discovery teach unicast fanout: the announcement
 // carries the peer LAN address, so later sends reach that host in
-// addition to loopback.
+// addition to loopback. Hosts bind to the announcing participant
+// prefix, and callers invoke this only for accepted alive
+// announcements, so a denied announcement cannot poison fanout.
 func (b *Backend) noteAnnouncementHosts(ann Announcement) {
+	if !ann.Alive {
+		return
+	}
 	for _, host := range ann.Hosts {
-		b.notePeerHost(host)
+		b.notePeerHostForPrefix(ann.GUID.Prefix, host)
 	}
 }
 
@@ -2210,13 +2350,67 @@ func (b *Backend) unicastSendHosts() []string {
 	return out
 }
 
+// unicastSendHostsForPrefix returns loopback plus the
+// operator-configured legacy host plus prefix-bound hosts for one
+// participant.
+//
+// Guided sends use this so traffic for one participant fans out only
+// to hosts that participant announced or sourced, plus loopback and
+// the configured legacy peer. Learned-global hosts are deliberately
+// excluded: they stay available to the unscoped fanout in
+// unicastSendHosts, but one sender polluting the global table must
+// never redirect another participant's guided traffic.
+func (b *Backend) unicastSendHostsForPrefix(prefix GUIDPrefix) []string {
+	b.mu.RLock()
+	legacyHost := b.legacyPeerHost
+	b.mu.RUnlock()
+
+	bound := b.snapshotPeerHostsForPrefix(prefix)
+	out := make([]string, 0, len(bound)+2)
+	out = append(out, loopbackHost)
+	if legacyHost != "" {
+		out = append(out, legacyHost)
+	}
+	for _, host := range bound {
+		if host != legacyHost {
+			out = append(out, host)
+		}
+	}
+	return out
+}
+
 // sendToPorts unicasts bytes to each port on loopback plus peers.
 //
 // It is the single shared helper for SEDP and DATA unicast fanout.
 // Context cancellation aborts with an error; other send failures are
 // recorded as last and skipped so remaining targets still receive.
 func (b *Backend) sendToPorts(ctx context.Context, uni *rtps.UnicastConn, ports []int, data []byte) (int, error) {
-	hosts := b.unicastSendHosts()
+	return b.sendToPortsHosts(ctx, uni, b.unicastSendHosts(), ports, data)
+}
+
+// sendToPortsForPrefix unicasts bytes to one participant's bound hosts.
+//
+// Ports still come from the caller's route snapshot; hosts are the
+// prefix-bound set so one participant's advertised host never receives
+// another participant's traffic.
+func (b *Backend) sendToPortsForPrefix(
+	ctx context.Context,
+	uni *rtps.UnicastConn,
+	prefix GUIDPrefix,
+	ports []int,
+	data []byte,
+) (int, error) {
+	return b.sendToPortsHosts(ctx, uni, b.unicastSendHostsForPrefix(prefix), ports, data)
+}
+
+// sendToPortsHosts unicasts bytes to each port on the given hosts.
+func (b *Backend) sendToPortsHosts(
+	ctx context.Context,
+	uni *rtps.UnicastConn,
+	hosts []string,
+	ports []int,
+	data []byte,
+) (int, error) {
 	sent := 0
 	var last error
 	for _, port := range ports {
@@ -2323,7 +2517,8 @@ func (b *Backend) buildHeartbeatMessage(guid WriterGUID, seq uint64) ([]byte, er
 	domain := b.domainID
 	b.mu.RUnlock()
 
-	if err := b.checkHeartbeatEgressAllowed(domain); err != nil {
+	err := b.checkHeartbeatEgressAllowed(domain)
+	if err != nil {
 		return nil, err
 	}
 
@@ -2507,7 +2702,7 @@ func (b *Backend) sendData(
 		return err
 	}
 
-	sent, last := b.sendToPorts(ctx, uni, ports, msg)
+	sent, last := b.sendToPortsForPrefix(ctx, uni, writerPrefixOf(guid), ports, msg)
 	if sent > 0 {
 		b.mu.RLock()
 		history := b.repairHistory
@@ -2555,7 +2750,7 @@ func (b *Backend) WriteFrag(ctx context.Context, guid WriterGUID, seq uint64, fr
 		return err
 	}
 
-	err = reportFragSend(ctx, b, uni, ports, msg)
+	err = reportFragSend(ctx, b, uni, writerPrefixOf(guid), ports, msg)
 	if err != nil {
 		if fragNum == 1 {
 			b.rollbackFragSeqUse(guid, seq)
@@ -2584,12 +2779,14 @@ func (b *Backend) prepareFragMessage(ctx context.Context, guid WriterGUID, seq u
 		return nil, nil, nil, fmt.Errorf("dds: frag sink context: %w", err)
 	}
 
-	if err = b.validateWriteFrag(guid, seq, fragNum, total, fragmentSize, sampleSize, data); err != nil {
+	err = b.validateWriteFrag(guid, seq, fragNum, total, fragmentSize, sampleSize, data)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 
 	if fragNum == 1 {
-		if err = b.recordFragSeqUse(guid, seq); err != nil {
+		err = b.recordFragSeqUse(guid, seq)
+		if err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -2680,7 +2877,7 @@ func (b *Backend) sendFragTerminalHeartbeat(ctx context.Context, uni *rtps.Unica
 	if herr != nil {
 		return herr
 	}
-	sent, last := b.sendToPorts(ctx, uni, ports, hb)
+	sent, last := b.sendToPortsForPrefix(ctx, uni, writerPrefixOf(guid), ports, hb)
 	if sent > 0 {
 		return nil
 	}
@@ -2923,8 +3120,8 @@ func (b *Backend) validateWriteFrag(guid WriterGUID, seq uint64, fragNum, total 
 }
 
 // reportFragSend sends one fragment message and maps send failures.
-func reportFragSend(ctx context.Context, b *Backend, uni *rtps.UnicastConn, ports []int, msg []byte) error {
-	sent, last := b.sendToPorts(ctx, uni, ports, msg)
+func reportFragSend(ctx context.Context, b *Backend, uni *rtps.UnicastConn, prefix GUIDPrefix, ports []int, msg []byte) error {
+	sent, last := b.sendToPortsForPrefix(ctx, uni, prefix, ports, msg)
 	if sent > 0 {
 		return nil
 	}
@@ -3042,7 +3239,7 @@ func (b *Backend) sendPlainFragRun(ctx context.Context, uni *rtps.UnicastConn, p
 		if err != nil {
 			return err
 		}
-		err = reportFragSend(ctx, b, uni, ports, msg)
+		err = reportFragSend(ctx, b, uni, writerPrefixOf(guid), ports, msg)
 		if err != nil {
 			return err
 		}
@@ -3059,7 +3256,7 @@ func (b *Backend) sendPlainFragHeartbeat(ctx context.Context, uni *rtps.UnicastC
 	if err != nil {
 		return err
 	}
-	sent, last := b.sendToPorts(ctx, uni, ports, hb)
+	sent, last := b.sendToPortsForPrefix(ctx, uni, writerPrefixOf(guid), ports, hb)
 	if sent > 0 {
 		return nil
 	}
@@ -3185,7 +3382,8 @@ func (b *Backend) spdpSingleParseLoop(ctx context.Context, remotes *RemoteTable,
 	lastSweep := b.backendNow()
 
 	for {
-		if err := ctx.Err(); err != nil {
+		err := ctx.Err()
+		if err != nil {
 			b.logLoopError(ctx, err, "spdp listen")
 			return
 		}
@@ -3255,8 +3453,9 @@ func (b *Backend) handleSpdpBytesOnce(data []byte, domain uint32, local *LocalPa
 
 	ports, truncated := filterAnnouncementPorts(ann)
 
-	b.storeAnnouncementWithTableAdvancewir10(ann, ports, now)
-	b.noteAnnouncementHosts(ann)
+	if b.storeAnnouncementWithTableAdvancewir10(ann, ports, now) {
+		b.noteAnnouncementHosts(ann)
+	}
 
 	if truncated {
 		b.bumpDemuxError()
@@ -3308,20 +3507,22 @@ func (b *Backend) storeAdvanceDisposeLocked(remotes *RemoteTable, ann Announceme
 // cap-dropped new install also reports unchanged but holds no entry, so it
 // must not masquerade as a same-sequence refresh: no route or route expiry
 // is written for it.
-func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement, ports []int, expiry time.Time) {
+func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement, ports []int, expiry time.Time) bool {
 	changed, gen, hook, herr := remotes.handleAliveLocked(ann, expiry)
 	if herr != nil {
 		remotes.mu.Unlock()
 		b.mu.Unlock()
-		return
+
+		return false
 	}
 	if !changed {
-		if _, present := remotes.entries[ann.GUID.Prefix]; !present {
+		_, present := remotes.entries[ann.GUID.Prefix]
+		if !present {
 			remotes.mu.Unlock()
 			b.mu.Unlock()
 			notifyChange(changed, gen, hook)
 
-			return
+			return false
 		}
 	}
 	sameSeq := !changed
@@ -3329,7 +3530,8 @@ func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement
 		remotes.mu.Unlock()
 		b.mu.Unlock()
 		notifyChange(changed, gen, hook)
-		return
+
+		return true
 	}
 	if sameSeq {
 		b.routeExpiry[ann.GUID.Prefix] = expiry
@@ -3340,6 +3542,8 @@ func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement
 	remotes.mu.Unlock()
 	b.mu.Unlock()
 	notifyChange(changed, gen, hook)
+
+	return true
 }
 
 // storeAnnouncementWithTableAdvancewir10 installs routes and advances the table together.
@@ -3349,24 +3553,29 @@ func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement
 // Same-sequence alive refreshes only the route lease. Disposals delete
 // routes and evict outside the locks. Table notifications run after unlock.
 // Lease uses the passed now with DefaultLeaseDuration fallback so route
-// and table expiries align on one instant.
-func (b *Backend) storeAnnouncementWithTableAdvancewir10(ann Announcement, ports []int, now time.Time) {
+// and table expiries align on one instant. It reports whether an alive
+// announcement was accepted (authorized and installed or refreshed) so
+// callers record advertised hosts only for accepted announcements.
+func (b *Backend) storeAnnouncementWithTableAdvancewir10(ann Announcement, ports []int, now time.Time) bool {
 	lease := ann.Lease
 	if lease <= 0 {
 		lease = DefaultLeaseDuration
 	}
 	expiry := now.Add(lease)
 
-	if err := b.authorizeRemoteParticipant(ann); err != nil {
+	err := b.authorizeRemoteParticipant(ann)
+	if err != nil {
 		b.bumpDemuxError()
 		log.Printf("dds: spdp admission refused: %v", err)
-		return
+
+		return false
 	}
 
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return
+
+		return false
 	}
 	b.ensureRouteMapsLocked()
 	remotes := b.remotes
@@ -3376,20 +3585,25 @@ func (b *Backend) storeAnnouncementWithTableAdvancewir10(ann Announcement, ports
 		if evict {
 			b.evictParticipantRoutes(prefix)
 			b.scheduleSedpEvict(prefix)
+
+			return false
 		}
-		return
+
+		return ann.Alive
 	}
 	remotes.mu.Lock()
 	if !ann.Alive {
 		prefix, advanced := b.storeAdvanceDisposeLocked(remotes, ann, now)
 		if !advanced {
-			return
+			return false
 		}
 		b.evictParticipantRoutes(prefix)
 		b.scheduleSedpEvict(prefix)
-		return
+
+		return false
 	}
-	b.storeAdvanceAliveLocked(remotes, ann, ports, expiry)
+
+	return b.storeAdvanceAliveLocked(remotes, ann, ports, expiry)
 }
 
 // sedpAnnounceLoop publishes local endpoints until the run context ends.
@@ -3486,7 +3700,8 @@ func (b *Backend) announceInitial(ctx context.Context, sender SEDPSender, idx *S
 		return sedpMapLoopError(ctx, fmt.Errorf("dds: sedp announce snapshot: %w", err))
 	}
 	if idx != nil && len(topics) != 0 {
-		if terr := sedpAnnounceTopicsSnapshot(ctx, sender, idx.snapshotPrefix(), topics); terr != nil && !errors.Is(terr, ErrNoRoute) {
+		terr := sedpAnnounceTopicsSnapshot(ctx, sender, idx.snapshotPrefix(), topics)
+		if terr != nil && !errors.Is(terr, ErrNoRoute) {
 			return sedpMapLoopError(ctx, fmt.Errorf("dds: sedp announce topics snapshot: %w", terr))
 		}
 	}
@@ -3518,7 +3733,8 @@ func (b *Backend) announceTick(ctx context.Context, sender SEDPSender, idx *SEDP
 		return lastLocals, lastTopics, lastRoutes, lastSend, sedpMapLoopError(ctx, fmt.Errorf("dds: sedp announce snapshot: %w", err))
 	}
 	if len(currentTopics) != 0 {
-		if terr := sedpAnnounceTopicsSnapshot(ctx, sender, idx.snapshotPrefix(), currentTopics); terr != nil {
+		terr := sedpAnnounceTopicsSnapshot(ctx, sender, idx.snapshotPrefix(), currentTopics)
+		if terr != nil {
 			if errors.Is(terr, ErrNoRoute) {
 				return currentLocals, currentTopics, currentRoutes, lastSend, nil
 			}
@@ -3565,7 +3781,7 @@ func (b *Backend) demuxLoop(ctx context.Context) {
 			return
 		}
 
-		data, ok := b.receiveDemux(ctx, uni)
+		sourceHost, data, ok := b.receiveDemux(ctx, uni)
 		if !ok {
 			return
 		}
@@ -3574,7 +3790,7 @@ func (b *Backend) demuxLoop(ctx context.Context) {
 			continue
 		}
 
-		b.handleDemuxDatagram(ctx, data, spdpCh, sedpCh, dataCh)
+		b.handleDemuxDatagram(ctx, data, sourceHost, spdpCh, sedpCh, dataCh)
 	}
 }
 
@@ -3583,22 +3799,34 @@ func (b *Backend) demuxLoop(ctx context.Context) {
 // INFO_DST mismatches drop loudly on the unicast path only: when the
 // datagram addresses another participant prefix it is not for this node,
 // so it counts a demux error instead of entering dispatch. Multicast
-// ingress leaves INFO_DST untouched and always dispatches.
+// ingress leaves INFO_DST untouched and always dispatches. The source
+// host binds only on acceptance: legacy datagrams bind the global
+// table only when they parse under the downstream receiver parser and
+// enqueue succeeds, RTPS datagrams bind per prefix inside dispatch
+// only on a bearing-passed or sender-authenticated datagram (see
+// peerHostBindable), and dropped garbage binds nothing.
 func (b *Backend) handleDemuxDatagram(
 	ctx context.Context,
 	data []byte,
+	sourceHost string,
 	spdpCh chan []byte,
 	sedpCh chan []byte,
 	dataCh chan dataItem,
 ) {
 	if bytes.HasPrefix(data, []byte(legacySEDPrefix)) {
-		b.enqueueSEDP(ctx, sedpCh, data)
+		queued := b.enqueueSEDP(ctx, sedpCh, data)
+		if queued && legacySEDPDatagramAccepted(data) {
+			b.notePeerHost(sourceHost)
+		}
 
 		return
 	}
 
 	if bytes.HasPrefix(data, []byte(legacySPDPrefix)) {
-		b.enqueueSPDP(ctx, spdpCh, data)
+		queued := b.enqueueSPDP(ctx, spdpCh, data)
+		if queued && legacySPDPDatagramAccepted(data) {
+			b.notePeerHost(sourceHost)
+		}
 
 		return
 	}
@@ -3617,7 +3845,7 @@ func (b *Backend) handleDemuxDatagram(
 		return
 	}
 
-	b.dispatchRTPS(ctx, data, spdpCh, sedpCh, dataCh)
+	b.dispatchRTPSWithHost(ctx, data, spdpCh, sedpCh, dataCh, sourceHost)
 }
 
 // shouldDropUnicastForInfoDst reports whether one unicast datagram names
@@ -3664,31 +3892,31 @@ func (b *Backend) snapshotDemux() (*rtps.UnicastConn, chan []byte, chan []byte, 
 
 // receiveDemux reads one unicast datagram. False means exit the loop.
 //
-// It records the sender host for cross host fanout so a peer that
-// reaches us over unicast becomes a send target for replies.
-func (b *Backend) receiveDemux(ctx context.Context, uni *rtps.UnicastConn) ([]byte, bool) {
+// It returns the source host alongside the bytes without binding
+// anything: binding a claimed header prefix to the source host before
+// the datagram decodes would let a tampered or undecodable packet
+// poison fanout for a victim participant. Callers bind only after
+// acceptance (see handleDemuxDatagram and dispatchRTPSWithHost).
+func (b *Backend) receiveDemux(ctx context.Context, uni *rtps.UnicastConn) (string, []byte, bool) {
 	host, _, data, err := uni.Receive(ctx)
 	if err != nil {
 		cerr := ctx.Err()
 		if cerr != nil {
-			return nil, false
+			return "", nil, false
 		}
 		if b.isClosed() {
-			return nil, false
+			return "", nil, false
 		}
 		b.bumpDemuxError()
-		log.Printf("dds: demux receive failed: %v", err)
-		return nil, true
-	}
-	if host != "" {
-		b.notePeerHost(host)
+		sampleDropLog("dds: demux receive failed: %v", err)
+		return "", nil, true
 	}
 	if len(data) < 4 {
 		b.bumpDemuxError()
 		sampleDropLog("dds: demux dropped short %d byte datagram", len(data))
-		return nil, true
+		return "", nil, true
 	}
-	return data, true
+	return host, data, true
 }
 
 // enqueueBestEffort queues one value without blocking the demux.
@@ -3710,23 +3938,65 @@ func enqueueBestEffort[T any](ctx context.Context, ch chan T, v T) bool {
 // enqueueSEDP queues SEDP bytes best effort.
 //
 // A full queue counts a demux error loudly instead of dropping silently.
-func (b *Backend) enqueueSEDP(ctx context.Context, sedpCh chan []byte, data []byte) {
+// It reports whether the datagram queued so legacy host binding can
+// require enqueue acceptance alongside parse acceptance.
+func (b *Backend) enqueueSEDP(ctx context.Context, sedpCh chan []byte, data []byte) bool {
 	cp := append([]byte(nil), data...)
 	if !enqueueBestEffort(ctx, sedpCh, cp) {
 		b.bumpDemuxError()
 		sampleDropLog("dds: demux sedp queue full dropped %d bytes", len(cp))
+
+		return false
 	}
+
+	return true
 }
 
 // enqueueSPDP queues SPDP bytes best effort.
 //
 // A full queue counts a demux error loudly instead of dropping silently.
-func (b *Backend) enqueueSPDP(ctx context.Context, spdpCh chan []byte, data []byte) {
+// It reports whether the datagram queued so legacy host binding can
+// require enqueue acceptance alongside parse acceptance.
+func (b *Backend) enqueueSPDP(ctx context.Context, spdpCh chan []byte, data []byte) bool {
 	cp := append([]byte(nil), data...)
 	if !enqueueBestEffort(ctx, spdpCh, cp) {
 		b.bumpDemuxError()
 		sampleDropLog("dds: demux spdp queue full dropped %d bytes", len(cp))
+
+		return false
 	}
+
+	return true
+}
+
+// legacySPDPDatagramAccepted reports whether one legacy SPDP datagram
+// passes the parse acceptance its downstream SPDP receiver applies.
+//
+// The SPDP listen path accepts only ParseAnnouncement successes (see
+// handleSpdpBytesOnce and snoopAnnouncement), so binding the global
+// host table to anything else would let magic-prefixed garbage plant
+// a fanout host. SPDP-prefixed junk that is not a decodable RTPS SPDP
+// message therefore binds nothing; legit RTPS SPDP binds per prefix
+// through dispatch bearing checks and noteAnnouncementHosts instead.
+func legacySPDPDatagramAccepted(data []byte) bool {
+	_, err := ParseAnnouncement(data)
+
+	return err == nil
+}
+
+// legacySEDPDatagramAccepted reports whether one legacy SEDP datagram
+// passes the parse acceptance its downstream SEDP receiver applies.
+//
+// The SEDP receiver accepts only ParseSEDPDATAs successes with at
+// least one decodable endpoint DATA (see sedpReceiver.ReceiveSEDP),
+// so binding the global host table to anything else would let
+// magic-prefixed garbage plant a fanout host. SEDP-prefixed junk that
+// is not a decodable RTPS SEDP message therefore binds nothing; legit
+// RTPS SEDP binds per prefix through dispatch bearing checks instead.
+func legacySEDPDatagramAccepted(data []byte) bool {
+	_, err := ParseSEDPDATAs(data)
+
+	return err == nil
 }
 
 // sedpBuiltinWriter reports whether id is a SEDP builtin writer entity.
@@ -3745,12 +4015,49 @@ func sedpBuiltinWriter(id rtps.EntityID) bool {
 // listen loops, which scan for their own writer, while user DATA payloads
 // still enqueue to the data path. Cancellation aborts before queueing
 // users.
+//
+// Protected framing is resolved BEFORE any routing: SEC triples are
+// authenticated and opened via resolveProtectedSubs, and any failure
+// drops the whole datagram. The plaintext body of a GMAC-signed triple
+// is never delivered with its SEC_PREFIX/SEC_POSTFIX framing stripped,
+// and SRTPS-wrapped datagrams (no SRTPS opener exists here) drop whole
+// instead of leaking their inner submessages unverified. When a triple
+// opened, discovery receives the reconstructed datagram carrying only
+// the verified inner submessage, so SPDP/SEDP loops never re-scan the
+// unverified wire bytes.
+//
+// Plain (wire-unprotected) submessages then pass plainIngressAllowed
+// before routing when the suite is enabled: an authenticated sender
+// (or a claimed authenticated prefix) cannot downgrade protected
+// builtin or topic traffic to plain. Submessages opened from SEC
+// triples are exempt because resolveProtectedSubs already
+// authenticated and opened them. Tolerance mode is unchanged.
 func (b *Backend) dispatchRTPS(
 	ctx context.Context,
 	data []byte,
 	spdpCh chan []byte,
 	sedpCh chan []byte,
 	dataCh chan dataItem,
+) {
+	b.dispatchRTPSWithHost(ctx, data, spdpCh, sedpCh, dataCh, "")
+}
+
+// dispatchRTPSWithHost is dispatchRTPS with a unicast source host to
+// bind on acceptance.
+//
+// The host binds to the header prefix only after the datagram decodes,
+// every SEC triple opens, and plain-ingress governance passes, and
+// only when the datagram is peer-host bindable (peerHostBindable): a
+// tampered, undecodable, empty, or non-bearing datagram claiming a
+// victim prefix never binds the attacker host to that victim. An
+// empty host (multicast ingress and direct test calls) binds nothing.
+func (b *Backend) dispatchRTPSWithHost(
+	ctx context.Context,
+	data []byte,
+	spdpCh chan []byte,
+	sedpCh chan []byte,
+	dataCh chan dataItem,
+	sourceHost string,
 ) {
 	header, subs, err := rtps.DecodeMessage(data, nil)
 	if err != nil {
@@ -3760,29 +4067,321 @@ func (b *Backend) dispatchRTPS(
 		return
 	}
 
-	b.mu.RLock()
-	recv := b.receiver
-	b.mu.RUnlock()
+	resolved, verified, changed, ok := b.resolveProtectedSubs(header, subs)
+	if !ok {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux protected submessages unresolved, datagram dropped")
 
-	kept := subs[:0]
-	for _, sub := range subs {
-		handled, herr := HandleProtectedSubmessage(recv, sub)
-		if herr != nil {
-			b.bumpDemuxError()
-			log.Printf("dds: demux secured submessage dropped: %v", herr)
-		}
-		if handled {
-			continue
-		}
-		kept = append(kept, sub)
+		return
 	}
-	subs = kept
+	subs = resolved
 
-	if b.routeBuiltinDiscovery(ctx, header, data, subs, spdpCh, sedpCh) {
+	if !b.plainIngressAllowed(header, subs, verified) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux plain ingress refused, datagram dropped")
+
+		return
+	}
+
+	b.noteAcceptedPeerHost(header, sourceHost, subs)
+
+	effective := data
+	if changed {
+		encoded, encErr := rtps.EncodeMessage(header, subs)
+		if encErr != nil {
+			b.bumpDemuxError()
+			sampleDropLog("dds: demux protected rebuild failed: %v", encErr)
+
+			return
+		}
+		effective = encoded
+	}
+
+	if b.routeBuiltinDiscovery(ctx, header, effective, subs, spdpCh, sedpCh) {
 		return
 	}
 
 	b.enqueueUserSubs(ctx, header, subs, dataCh)
+}
+
+// secureEnabled reports whether a security suite is installed and on.
+//
+// It is the ingress predicate behind authenticateSender and the
+// plain-ingress gate: nil or disabled suites keep tolerance mode
+// byte-identical, while an enabled suite fails closed on plain
+// protected traffic.
+func (b *Backend) secureEnabled() bool {
+	b.mu.RLock()
+	suite := b.secSuite
+	b.mu.RUnlock()
+
+	return suite != nil && suite.Enabled()
+}
+
+// noteAcceptedPeerHost binds a unicast source host to the header
+// prefix after acceptance.
+//
+// Dispatch calls this only after decode, SEC resolution, and
+// plain-ingress governance pass, so undecodable or refused datagrams
+// never bind the source host to a claimed victim prefix. It binds
+// only when peerHostBindable reports proof beyond the header claim.
+// An empty host binds nothing.
+func (b *Backend) noteAcceptedPeerHost(header rtps.Header, host string, subs []rtps.RawSubmessage) {
+	if host == "" {
+		return
+	}
+	if !b.peerHostBindable(header, subs) {
+		return
+	}
+	b.notePeerHostForPrefix(attributionPrefixForDispatch(header), host)
+}
+
+// peerHostBindable reports whether one accepted datagram may bind its
+// source host to the header prefix it claims.
+//
+// The caller must have passed plain-ingress governance first: dispatch
+// calls this only after plainIngressAllowed passes the whole datagram,
+// so a plain bearing sub reaching here has passed that gate, and a
+// verified SEC-opened bearing sub (already resolved into subs by
+// resolveProtectedSubs, exempt from the plain gate because SEC
+// authentication plus open authenticated it) counts as bearing-passed
+// on its inner submessage. With at least one decodable bearing sub
+// (DATA, DATA_FRAG, HEARTBEAT, or GAP per plainSubWriter) the datagram
+// binds. A secure-enabled sender-authenticated datagram also binds on
+// authentication alone, because the suite identity proof pins the
+// header prefix independent of payload. Empty datagrams,
+// non-bearing-only datagrams (INFO_TS, PAD, HEARTBEAT_FRAG, and
+// similar), and undecodable-bearing-only datagrams bind nothing in
+// tolerance or unauthenticated mode, where plainIngressAllowed lets
+// them through with no identity proof.
+func (b *Backend) peerHostBindable(header rtps.Header, subs []rtps.RawSubmessage) bool {
+	if b.secureEnabled() && b.authenticateSender(header) {
+		return true
+	}
+	for _, sub := range subs {
+		_, bearing := plainSubWriter(sub)
+		if bearing {
+			return true
+		}
+	}
+
+	return false
+}
+
+// plainIngressAllowed reports whether wire-plain subs may route.
+//
+// Tolerance mode allows everything. When the suite is enabled each
+// sub that arrived wire-plain (not opened from a SEC triple) must
+// pass authentication plus the ingress mirror of the egress checks:
+// discovery protections for builtin and ParticipantMessage traffic,
+// topic plus participant protections for user traffic. A sender
+// claiming an authenticated prefix still fails here when it sends
+// plain, which is the downgrade this gate exists to stop.
+func (b *Backend) plainIngressAllowed(header rtps.Header, subs []rtps.RawSubmessage, verified []bool) bool {
+	if !b.secureEnabled() {
+		return true
+	}
+
+	for i, sub := range subs {
+		isVerified := i < len(verified) && verified[i]
+		if isVerified {
+			continue
+		}
+		if !b.plainSubIngressAllowed(header, sub) {
+			sampleDropLog("dds: demux plain submessage %#02x refused by ingress governance", sub.ID)
+
+			return false
+		}
+	}
+
+	return true
+}
+
+// plainSubIngressAllowed reports whether one wire-plain submessage
+// may route under the enabled suite.
+//
+// Undecodable subs pass through so the existing decode-failure paths
+// keep their drop-rest accounting. ACKNACK and NACKFRAG carry no
+// payload: they take the discovery (whole-message) protection check
+// here and keep their downstream authentication plus known-reader
+// gates in the reliability handlers.
+func (b *Backend) plainSubIngressAllowed(header rtps.Header, sub rtps.RawSubmessage) bool {
+	writer, bearing := plainSubWriter(sub)
+	if !bearing {
+		if sub.ID == rtps.SubmessageAckNack || sub.ID == rtps.SubmessageNackFrag {
+			return b.plainDiscoveryIngressAllowed(header)
+		}
+
+		return true
+	}
+
+	if plainBuiltinWriter(writer) {
+		return b.plainDiscoveryIngressAllowed(header)
+	}
+
+	return b.plainTopicIngressAllowed(header, writerGUIDFromPrefix(attributionPrefixForDispatch(header), writer))
+}
+
+// plainBuiltinWriter reports whether writer is a discovery-plane
+// writer (SPDP, SEDP builtin, or ParticipantMessage).
+func plainBuiltinWriter(writer rtps.EntityID) bool {
+	return writer == rtps.EntitySPDPWriter || sedpBuiltinWriter(writer) || isParticipantMessageWriter(writer)
+}
+
+// plainSubWriter extracts the writer entity from one data-bearing
+// plain submessage.
+//
+// It reports false for non-bearing kinds and for undecodable bodies,
+// so callers keep the existing decode-failure accounting downstream.
+func plainSubWriter(sub rtps.RawSubmessage) (rtps.EntityID, bool) {
+	switch sub.ID {
+	case rtps.SubmessageData:
+		decoded, ok := decodeDataOnce(sub)
+		if !ok {
+			return rtps.EntityID{}, false
+		}
+
+		return decoded.WriterID, true
+	case rtps.SubmessageDataFrag:
+		frag, err := rtps.DecodeDataFrag(sub.Body, sub.Flags, nil)
+		if err != nil {
+			return rtps.EntityID{}, false
+		}
+
+		return frag.WriterID, true
+	case rtps.SubmessageHeartbeat:
+		var drops rtps.Counter
+		beat, err := rtps.DecodeHeartbeat(sub.Body, sub.Flags, &drops)
+		if err != nil {
+			return rtps.EntityID{}, false
+		}
+
+		return beat.WriterID, true
+	case rtps.SubmessageGap:
+		var drops rtps.Counter
+		gap, err := rtps.DecodeGap(sub.Body, sub.Flags, &drops)
+		if err != nil {
+			return rtps.EntityID{}, false
+		}
+
+		return gap.WriterID, true
+	default:
+		return rtps.EntityID{}, false
+	}
+}
+
+// plainDiscoveryIngressAllowed mirrors checkDiscoveryEgressAllowed on
+// ingress for one plain builtin datagram sender.
+func (b *Backend) plainDiscoveryIngressAllowed(header rtps.Header) bool {
+	if !b.authenticateSender(header) {
+		return false
+	}
+	err := b.checkDiscoveryEgressAllowed(b.domainID)
+
+	return err == nil
+}
+
+// plainTopicIngressAllowed mirrors checkPlainEgressAllowed on ingress
+// for one plain user writer.
+//
+// The topic resolves from the confirmed SEDP remote writer; an
+// unknown writer has no verified topic governance and refuses plain
+// in secure mode (the unknown-writer gate would drop it downstream
+// regardless).
+func (b *Backend) plainTopicIngressAllowed(header rtps.Header, guid WriterGUID) bool {
+	if !b.authenticateSender(header) {
+		return false
+	}
+	topic, ok := b.topicForWriterGUID(guid)
+	if !ok {
+		return false
+	}
+	err := b.checkPlainEgressAllowed(topic, b.domainID)
+
+	return err == nil
+}
+
+// topicForWriterGUID returns the DDS topic of one confirmed remote
+// writer, or false when the writer is unknown.
+func (b *Backend) topicForWriterGUID(guid WriterGUID) (string, bool) {
+	b.mu.RLock()
+	sedpIdx := b.sedp
+	b.mu.RUnlock()
+	if sedpIdx == nil {
+		return "", false
+	}
+
+	var want SEDPGUID
+	copy(want.Prefix[:], guid[:12])
+	copy(want.Entity[:], guid[12:16])
+	for _, ep := range sedpIdx.RemoteEndpoints() {
+		if ep.IsReader {
+			continue
+		}
+		if ep.ID == want {
+			return ep.DDSTopic, true
+		}
+	}
+
+	return "", false
+}
+
+// resolveProtectedSubs opens every SEC triple in one datagram before routing.
+//
+// It walks subs once: a complete SEC_PREFIX plus body plus SEC_POSTFIX
+// triple authenticates the sender (authenticateSender, fail-closed in
+// secured mode) and opens via tryOpenSecTriple with origin-bound AAD;
+// the verified inner submessage replaces the triple. Any other
+// protected framing (lone SEC_PREFIX/SEC_BODY/SEC_POSTFIX, or
+// SRTPS_PREFIX/SRTPS_POSTFIX which have no opener here) reports not-ok
+// so the caller drops the whole datagram: delivering the body with
+// framing stripped would hand an unauthenticated plaintext DATA sample
+// to the user and discovery paths. It reports whether any triple
+// opened so the caller rebuilds the datagram for the discovery loops,
+// plus a parallel verified slice marking which output submessages came
+// from an opened triple: plain-ingress governance in dispatchRTPS
+// exempts only those, never wire-plain subs that merely claim an
+// authenticated prefix.
+func (b *Backend) resolveProtectedSubs(
+	header rtps.Header,
+	subs []rtps.RawSubmessage,
+) ([]rtps.RawSubmessage, []bool, bool, bool) {
+	changed := false
+
+	out := make([]rtps.RawSubmessage, 0, len(subs))
+	verified := make([]bool, 0, len(subs))
+
+	for i := 0; i < len(subs); i++ {
+		sub := subs[i]
+		if b.isSecTripleAt(subs, i) {
+			if !b.authenticateSender(header) {
+				sampleDropLog("dds: demux unauthenticated sender drops secure triple datagram")
+
+				return nil, nil, changed, false
+			}
+			inner, tripleOK := b.tryOpenSecTriple(header, subs[i], subs[i+1], subs[i+2])
+			if !tripleOK {
+				sampleDropLog("dds: demux secure triple open failed, datagram dropped")
+
+				return nil, nil, changed, false
+			}
+			out = append(out, inner)
+			verified = append(verified, true)
+			changed = true
+			i += 2
+
+			continue
+		}
+		if IsProtectedSubmessageID(sub.ID) {
+			sampleDropLog("dds: demux lone protected submessage %#02x, datagram dropped", sub.ID)
+
+			return nil, nil, changed, false
+		}
+		out = append(out, sub)
+		verified = append(verified, false)
+	}
+
+	return out, verified, changed, true
 }
 
 // knownInvalidSubmessage reports whether sub is a known invalid submessage.
@@ -3812,7 +4411,7 @@ func handleInfoSrc(sub rtps.RawSubmessage) (handled, invalid bool) {
 	if err != nil {
 		return false, true
 	}
-	log.Printf("dds: demux info_src version %d.%d vendor %#02x", src.Major, src.Minor, src.Vendor)
+	sampleDropLog("dds: demux info_src version %d.%d vendor %#02x", src.Major, src.Minor, src.Vendor)
 	return true, false
 }
 
@@ -3871,7 +4470,8 @@ func (b *Backend) routeBuiltinDiscovery(
 			sampleDropLog("dds: demux builtin invalid submessage %#02x drops rest", sub.ID)
 			break
 		}
-		if handled, invalid := handleInfoSrc(sub); invalid {
+		handled, invalid := handleInfoSrc(sub)
+		if invalid {
 			b.bumpDemuxError()
 			sampleDropLog("dds: demux builtin info_src invalid drops rest")
 			break
@@ -3912,9 +4512,19 @@ func (b *Backend) sendPlainNack(ctx context.Context, guid WriterGUID, base uint6
 // routeBuiltinSub routes one discovery control submessage.
 //
 // It reports true when the submessage was fully handled and the caller
-// must continue to the next submessage.
+// must continue to the next submessage. When the security suite is
+// enabled the sender must authenticate before a HEARTBEAT can move
+// SEDP bounds or a GAP can advance tracking; unauthenticated senders
+// are dropped here even on direct calls that bypass the dispatchRTPS
+// plain-ingress gate. Tolerance mode keeps the legacy path.
 func (b *Backend) routeBuiltinSub(ctx context.Context, header rtps.Header, sub rtps.RawSubmessage) bool {
 	if sub.ID == rtps.SubmessageHeartbeat {
+		if !b.authenticateSender(header) {
+			b.bumpDemuxError()
+			sampleDropLog("dds: demux unauthenticated builtin heartbeat dropped")
+
+			return true
+		}
 		b.ackSedpHeartbeat(ctx, header, sub)
 		return true
 	}
@@ -3922,6 +4532,12 @@ func (b *Backend) routeBuiltinSub(ctx context.Context, header rtps.Header, sub r
 		return true
 	}
 	if sub.ID == rtps.SubmessageGap {
+		if !b.authenticateSender(header) {
+			b.bumpDemuxError()
+			sampleDropLog("dds: demux unauthenticated builtin gap dropped")
+
+			return true
+		}
 		b.handleDiscoveryGap(header, sub)
 		return true
 	}
@@ -3949,7 +4565,7 @@ func (b *Backend) decodeDiscoveryGap(sub rtps.RawSubmessage) (rtps.Gap, bool) {
 	gap, err := rtps.DecodeGap(sub.Body, sub.Flags, &drops)
 	if err != nil {
 		b.bumpDemuxError()
-		log.Printf("dds: demux sedp gap: %v", err)
+		sampleDropLog("dds: demux sedp gap: %v", err)
 		return rtps.Gap{}, false
 	}
 	return gap, true
@@ -4016,13 +4632,13 @@ func (b *Backend) sendSedpAck(ctx context.Context, sender GUIDPrefix, ack rtps.R
 	msg, err := rtps.EncodeMessage(header, []rtps.RawSubmessage{dst, ack})
 	if err != nil {
 		b.bumpDemuxError()
-		log.Printf("dds: demux sedp ack encode: %v", err)
+		sampleDropLog("dds: demux sedp ack encode: %v", err)
 		return
 	}
-	sent, last := b.sendToPorts(ctx, uni, ports, msg)
+	sent, last := b.sendToPortsForPrefix(ctx, uni, sender, ports, msg)
 	if sent == 0 && last != nil {
 		b.bumpDemuxError()
-		log.Printf("dds: demux sedp ack send: %v", last)
+		sampleDropLog("dds: demux sedp ack send: %v", last)
 	}
 }
 
@@ -4042,7 +4658,7 @@ func (b *Backend) ackSedpHeartbeat(ctx context.Context, header rtps.Header, sub 
 	beat, err := rtps.DecodeHeartbeat(sub.Body, sub.Flags, &drops)
 	if err != nil {
 		b.bumpDemuxError()
-		log.Printf("dds: demux sedp heartbeat: %v", err)
+		sampleDropLog("dds: demux sedp heartbeat: %v", err)
 		return
 	}
 	reader, ok := sedpBuiltinReaderForWriter(beat.WriterID)
@@ -4076,18 +4692,34 @@ func (b *Backend) ackSedpHeartbeat(ctx context.Context, header rtps.Header, sub 
 	ack, err := b.buildAckSubmessage(remote, reader, base, numBits, bitmap, numBits == 0)
 	if err != nil {
 		b.bumpDemuxError()
-		log.Printf("dds: demux sedp ack build: %v", err)
+		sampleDropLog("dds: demux sedp ack build: %v", err)
 		return
 	}
 	b.sendSedpAck(ctx, sender, ack)
 }
+
+// sedpHeartbeatJumpWindow bounds how far one heartbeat may move the
+// stored Last bound past the known writer high.
+//
+// The known high is the greater of the stored heartbeat Last and the
+// highest SEDP DATA sequence noted for the writer. A spoofed heartbeat
+// claiming a Last far past that high clamps to high plus this window
+// instead of teleporting the bound, so the next legitimate heartbeat
+// still passes the replay gate once its Count passes the stored
+// count. Participant eviction deletes the bounds (see evictWriter),
+// so a returning participant restarts from its own first heartbeat.
+const sedpHeartbeatJumpWindow uint64 = 1024
 
 // noteSedpHeartbeatBound records one SEDP heartbeat bound under lock.
 //
 // It reports false for replays (nonzero count at or below the last count
 // with no new last sequence) so replayed heartbeats draw no ACK. Last and
 // Count only move forward, so delayed heartbeats never reopen old ranges.
-// Table eviction logs after unlock so logging never holds the backend lock.
+// Stored values clamp against the known writer high: Last advances at
+// most sedpHeartbeatJumpWindow past it, and Count advances at most one
+// past the stored count, so a crafted heartbeat cannot poison the
+// bounds far enough to stall legitimate heartbeats. Table eviction logs
+// after unlock so logging never holds the backend lock.
 func (b *Backend) noteSedpHeartbeatBound(remote WriterGUID, beat rtps.Heartbeat) bool {
 	b.mu.Lock()
 	evicted, haveEvicted := b.prepareSedpHeartbeatTableLocked(remote)
@@ -4100,17 +4732,70 @@ func (b *Backend) noteSedpHeartbeatBound(remote WriterGUID, beat rtps.Heartbeat)
 		return false
 	}
 
-	if beat.LastSequence > lastLast {
-		b.sedpHeartbeatLast[remote] = beat.LastSequence
+	clampedLast := clampSedpHeartbeatLastLocked(b, remote, beat, lastLast)
+	if clampedLast > lastLast {
+		b.sedpHeartbeatLast[remote] = clampedLast
 	}
 	if beat.Count != 0 && beat.Count > lastCount {
-		b.sedpHeartbeatCount[remote] = beat.Count
+		b.sedpHeartbeatCount[remote] = clampSedpHeartbeatCount(beat.Count, lastCount)
 	}
 
 	b.mu.Unlock()
 	logSedpHeartbeatEvict(evicted, haveEvicted)
 
 	return true
+}
+
+// clampSedpHeartbeatLastLocked bounds one heartbeat LastSequence.
+//
+// The caller must hold b.mu. With a known writer high (stored
+// heartbeat Last or noted DATA high) the result caps at that high plus
+// sedpHeartbeatJumpWindow. On first sight it caps at the announced
+// FirstSequence plus the same window, mirroring the GAP no-bound cap
+// in sedpClampGapSeq.
+func clampSedpHeartbeatLastLocked(b *Backend, remote WriterGUID, beat rtps.Heartbeat, lastLast uint64) uint64 {
+	known := lastLast
+	high, seen := b.sedpHighSeq[remote]
+	if seen && high > known {
+		known = high
+	}
+
+	base := known
+	if base == 0 {
+		base = beat.FirstSequence
+	}
+
+	limit := base + sedpHeartbeatJumpWindow
+	if limit < base {
+		limit = ^uint64(0)
+	}
+
+	if beat.LastSequence > limit {
+		return limit
+	}
+
+	return beat.LastSequence
+}
+
+// clampSedpHeartbeatCount bounds one heartbeat Count advance.
+//
+// Counts increment by one per heartbeat, so the stored count advances
+// at most one step per accepted heartbeat: a crafted huge count stores
+// last plus one (or one on first sight), leaving the next legitimate
+// counts ahead of the stored value instead of replay-suppressed.
+func clampSedpHeartbeatCount(count, lastCount int32) int32 {
+	if lastCount > 0 {
+		if count > lastCount+1 {
+			return lastCount + 1
+		}
+		return count
+	}
+
+	if count > 1 {
+		return 1
+	}
+
+	return count
 }
 
 // prepareSedpHeartbeatTableLocked ensures heartbeat tables exist and caps them.
@@ -4125,8 +4810,10 @@ func (b *Backend) prepareSedpHeartbeatTableLocked(remote WriterGUID) (WriterGUID
 		b.sedpHeartbeatCount = make(map[WriterGUID]int32)
 	}
 
-	if _, seen := b.sedpHeartbeatLast[remote]; !seen {
-		if _, seenCount := b.sedpHeartbeatCount[remote]; !seenCount {
+	_, seen := b.sedpHeartbeatLast[remote]
+	if !seen {
+		_, seenCount := b.sedpHeartbeatCount[remote]
+		if !seenCount {
 			evicted, haveEvicted := b.capSedpHeartbeatLocked(remote)
 
 			return evicted, haveEvicted
@@ -4225,7 +4912,8 @@ func sedpNackBitmap(n uint64) ([]uint32, uint32) {
 	for i := range out {
 		out[i] = 0xFFFFFFFF
 	}
-	if rem := bits % 32; rem != 0 {
+	rem := bits % 32
+	if rem != 0 {
 		out[len(out)-1] = ^uint32(0) << (32 - rem)
 	}
 	return out, bits
@@ -4343,8 +5031,10 @@ func preHandleUserSub(sub rtps.RawSubmessage) (handled, invalid bool) {
 }
 
 // enqueueUserDataSub queues one user DATA sub and reports drop-rest.
-// It decodes once and skips builtin writers. Decode failures drop the
-// rest per 8.3.4.1 rule 6.
+// It decodes once and skips builtin writers. ParticipantMessage DATA
+// authenticates the sender before asserting liveliness, so a spoofed
+// prefix cannot keep a victim participant alive in secure mode.
+// Decode failures drop the rest per 8.3.4.1 rule 6.
 func (b *Backend) enqueueUserDataSub(ctx context.Context, header rtps.Header, sub rtps.RawSubmessage, dataCh chan dataItem) bool {
 	dataDecoded, ok := decodeDataOnce(sub)
 	if !ok {
@@ -4354,6 +5044,12 @@ func (b *Backend) enqueueUserDataSub(ctx context.Context, header rtps.Header, su
 	}
 	writer := dataDecoded.WriterID
 	if isParticipantMessageWriter(writer) {
+		if !b.authenticateSender(header) {
+			b.bumpDemuxError()
+			sampleDropLog("dds: demux unauthenticated participant message dropped")
+
+			return false
+		}
 		b.noteParticipantMessageData(header, dataDecoded)
 		return false
 	}
@@ -4522,7 +5218,8 @@ func (b *Backend) tryOpenSecTriple(header rtps.Header, prefixSub, bodySub, postf
 	bodyFramed := secFrameSubmessage(bodySub)
 	postfixFramed := secFrameSubmessage(postfixSub)
 	if bodySub.ID != secBodyID {
-		if inner, ok := b.openSignedTriple(header, bodySub, prefixFramed, bodyFramed, postfixFramed); ok {
+		inner, ok := b.openSignedTriple(header, bodySub, prefixFramed, bodyFramed, postfixFramed)
+		if ok {
 			return inner, true
 		}
 		return b.openWithCandidates(header, prefixFramed, bodyFramed, postfixFramed)
@@ -4683,6 +5380,85 @@ func (b *Backend) unknownWriterAllowed(guid WriterGUID) bool {
 	return false
 }
 
+// knownRemoteReaderAllowed reports whether ACKNACK/NACKFRAG from one
+// remote reader may trigger repair.
+//
+// Tolerance mode (nil or disabled suite) allows every reader, keeping
+// the plain flow byte-identical. When the suite is enabled the reader
+// endpoint must be a confirmed SEDP remote: ACKNACK and NACKFRAG name
+// the local writer plus this remote reader, so the writer-side
+// unknownWriterAllowed gate (which matches writer endpoints) cannot
+// approve them; the confirmed-reader check is their counterpart, on
+// top of the sender authentication gate in handleUserControl.
+func (b *Backend) knownRemoteReaderAllowed(guid WriterGUID) bool {
+	b.mu.RLock()
+	suite := b.secSuite
+	sedpIdx := b.sedp
+	b.mu.RUnlock()
+	if suite == nil || !suite.Enabled() {
+		return true
+	}
+	if sedpIdx == nil {
+		return false
+	}
+	var want SEDPGUID
+	copy(want.Prefix[:], guid[:12])
+	copy(want.Entity[:], guid[12:16])
+	for _, ep := range sedpIdx.RemoteEndpoints() {
+		if !ep.IsReader {
+			continue
+		}
+		if ep.ID == want {
+			return true
+		}
+	}
+	return false
+}
+
+// feedOwnershipForWriter records wire ownership for one confirmed writer.
+//
+// SEDP match populates the endpoint ownership kind (PID 0x0011 via
+// RxOWire) and strength (PID 0x0012); this forwards both to the
+// receiver so OfferOwnership arbitration at take time uses wire
+// values instead of defaults. Unknown writers and reader endpoints
+// record nothing, keeping tolerance flow unchanged.
+func (b *Backend) feedOwnershipForWriter(guid WriterGUID) {
+	b.mu.RLock()
+	receiver := b.receiver
+	sedpIdx := b.sedp
+	b.mu.RUnlock()
+
+	if receiver == nil || sedpIdx == nil {
+		return
+	}
+
+	var want SEDPGUID
+	copy(want.Prefix[:], guid[:12])
+	copy(want.Entity[:], guid[12:16])
+
+	for _, ep := range sedpIdx.RemoteEndpoints() {
+		if ep.IsReader || ep.ID != want {
+			continue
+		}
+
+		if ep.HasOwnershipStrength {
+			receiver.SetOwnershipStrength(guid, ep.OwnershipStrength)
+		}
+
+		kind := OwnershipShared
+		if ep.RxOWire != nil && ep.RxOWire.OwnershipKind == writerQoSOwnershipExclusive {
+			kind = OwnershipExclusive
+		}
+
+		err := receiver.SetOwnershipWriterKind(guid, kind)
+		if err != nil {
+			sampleDropLog("dds: ownership writer kind record failed guid=%x: %v", guid, err)
+		}
+
+		return
+	}
+}
+
 // partitionAllowsDelivery reports whether one writer may deliver by partition.
 //
 // It resolves the writer endpoint and allows delivery when a local reader
@@ -4767,6 +5543,13 @@ func (b *Backend) backendRouteKeyForWriter(guid WriterGUID) (string, bool) {
 	return "", false
 }
 
+// maxPartitionRouteKeys bounds remembered per-writer partition keys.
+//
+// Writers churn GUIDs; without a bound the map grows for the backend
+// lifetime. At the cap one older entry evicts loudly (its writer
+// simply re-derives the key on its next DATA).
+const maxPartitionRouteKeys = 4096
+
 // rekeyBackendRetention evicts backend retention when the partition route changes.
 //
 // Retention (repair history, remote contiguity, frag send, SEDP high seq)
@@ -4782,12 +5565,15 @@ func (b *Backend) rekeyBackendRetention(guid WriterGUID) {
 	if b.partitionRouteKeys == nil {
 		b.partitionRouteKeys = make(map[WriterGUID]string)
 	}
-	if prev, seen := b.partitionRouteKeys[guid]; seen && prev == key {
+	prev, seen := b.partitionRouteKeys[guid]
+	if seen && prev == key {
 		b.mu.Unlock()
 		return
 	}
+	evictedVictim, haveVictim := b.evictPartitionRouteVictimLocked(seen)
 	b.partitionRouteKeys[guid] = key
 	history := b.repairHistory
+	fragReasm := b.fragReasm
 	delete(b.remoteTrack, guid)
 	delete(b.sedpHighSeq, guid)
 	delete(b.sedpHeartbeatLast, guid)
@@ -4798,9 +5584,36 @@ func (b *Backend) rekeyBackendRetention(guid WriterGUID) {
 		}
 	}
 	b.mu.Unlock()
+	if haveVictim {
+		sampleDropLog("dds: partition route key table full evict guid=%x", evictedVictim)
+	}
 	if history != nil {
 		history.evict(guid)
 	}
+	if fragReasm != nil {
+		fragReasm.evictGuid(guid)
+	}
+}
+
+// evictPartitionRouteVictimLocked drops one arbitrary route-key entry
+// at the cap so a new writer can record its key.
+//
+// The caller must hold b.mu and calls this only for unseen writers.
+// It reports false when the writer was seen or the table is below
+// maxPartitionRouteKeys. The evicted writer simply re-derives its
+// key on its next DATA.
+func (b *Backend) evictPartitionRouteVictimLocked(seen bool) (WriterGUID, bool) {
+	if seen || len(b.partitionRouteKeys) < maxPartitionRouteKeys {
+		return WriterGUID{}, false
+	}
+
+	for victim := range b.partitionRouteKeys {
+		delete(b.partitionRouteKeys, victim)
+
+		return victim, true
+	}
+
+	return WriterGUID{}, false
 }
 
 // enqueueDataWithDecoded queues one pre-decoded DATA payload.
@@ -4872,6 +5685,8 @@ func (b *Backend) enqueueDataWithDecoded(
 
 		return
 	}
+
+	b.feedOwnershipForWriter(guid)
 
 	if b.isRemoteDataDuplicate(guid, dataDecoded.SequenceNumber) {
 		sampleDropLog("dds: demux data duplicate guid=%x seq=%d", guid, dataDecoded.SequenceNumber)
@@ -5119,7 +5934,8 @@ func sedpTypeHashForIDL(idlName, given string) string {
 	if idlName == "std_msgs__msg__String" {
 		return StringTypeHash
 	}
-	if hash, ok := sedpTypeHashStatic[idlName]; ok {
+	hash, ok := sedpTypeHashStatic[idlName]
+	if ok {
 		return hash
 	}
 	return ""
@@ -5147,7 +5963,8 @@ func (b *Backend) declarePublishWriter(sedpIdx *SEDPIndex, msg dataplane.Outgoin
 		log.Printf("dds: publish type %q topic %q has no known type hash, announcing with empty hash", msg.TypeName, msg.TopicName)
 	}
 
-	if ep, ok := sedpIdx.FindLocalWriter(msg.TopicName, msg.TypeName, hash); ok {
+	ep, ok := sedpIdx.FindLocalWriter(msg.TopicName, msg.TypeName, hash)
+	if ok {
 		return ep, nil
 	}
 
@@ -5698,7 +6515,8 @@ func (b *Backend) subscribeReader(ctx context.Context, topic, typeName, typeHash
 // inconsistent deadline fails loudly instead of storing silently.
 func installSubscribeTrackers(sedpIdx *SEDPIndex, local SEDPEndpoint, receiver *DataReceiver, topic string, resolved core.QoSProfile) error {
 	var writers []WriterGUID
-	if matched, merr := sedpIdx.MatchingWriters(local.ID); merr == nil {
+	matched, merr := sedpIdx.MatchingWriters(local.ID)
+	if merr == nil {
 		for _, writer := range matched {
 			writers = append(writers, writerGUIDFromEndpoint(writer.ID))
 		}
@@ -5711,7 +6529,8 @@ func installSubscribeTrackers(sedpIdx *SEDPIndex, local SEDPEndpoint, receiver *
 		return fmt.Errorf("dds: subscribe deadline tracker: %w", err)
 	}
 	receiver.SetOfferedDeadlineTrackerForTopic(topic, resolved.Deadline)
-	if lifespan := resolved.Lifespan; !lifespan.IsUnspecified() && !lifespan.IsInfinite() {
+	lifespan := resolved.Lifespan
+	if !lifespan.IsUnspecified() && !lifespan.IsInfinite() {
 		receiver.SetLifespanForTopic(topic, lifespan)
 	}
 
@@ -5751,7 +6570,8 @@ func (b *Backend) publishPlainWithPorts(
 		)
 	}
 
-	if err := b.checkPlainEgressAllowed(msg.TopicName, snap.domain); err != nil {
+	err := b.checkPlainEgressAllowed(msg.TopicName, snap.domain)
+	if err != nil {
 		return err
 	}
 
@@ -5965,7 +6785,8 @@ func secWrapSubmessageWithOrigin(kind, transformID, session uint32, suffix uint6
 // session keys on this path denial is the honest posture (see
 // trySecureEgressWrap for the keyed path when keys exist).
 func (b *Backend) authorizeEgress(topic string, domain uint32) error {
-	if err := b.checkPlainEgressAllowed(topic, domain); err != nil {
+	err := b.checkPlainEgressAllowed(topic, domain)
+	if err != nil {
 		return err
 	}
 	return nil
@@ -5988,7 +6809,8 @@ func (b *Backend) trySecureEgressWrap(topic string, domain uint32, origin [16]by
 	if suite == nil || !suite.Enabled() {
 		return nil
 	}
-	if err := b.checkPlainEgressAllowed(topic, domain); err == nil {
+	err := b.checkPlainEgressAllowed(topic, domain)
+	if err == nil {
 		return nil
 	}
 	if store == nil {
@@ -5997,7 +6819,7 @@ func (b *Backend) trySecureEgressWrap(topic string, domain uint32, origin [16]by
 	if len(inner) == 0 {
 		return fmt.Errorf("dds: secure egress needs transform for %q: %w", topic, ErrSecuredTransformUnavailable)
 	}
-	_, err := b.sealSecureEgress(topic, domain, origin, inner)
+	_, err = b.sealSecureEgress(topic, domain, origin, inner)
 	if err != nil {
 		return err
 	}
@@ -6147,7 +6969,8 @@ func (b *Backend) sealSecureEgress(topic string, domain uint32, origin [16]byte,
 	if err != nil {
 		return nil, err
 	}
-	if err := noteRolloverHold(store, origin, keyID, rev); err != nil {
+	err = noteRolloverHold(store, origin, keyID, rev)
+	if err != nil {
 		return nil, err
 	}
 	kind, err := secureKindForDataProtection(cfg.DataProtection, len(rec.SenderKey))
@@ -6192,6 +7015,18 @@ func sealFramedWithOrigin(kind, transformID, session uint32, suffix uint64, sess
 // failures deny fail-closed. Prefix-only triples open only in
 // secUnwrapTriple, so cross-verify fails closed. Missing keys deny
 // fail-closed.
+//
+// Replay protection claims the nonce (revision plus session plus
+// suffix) before any decryption for the candidate revision, mirroring
+// security/crypto Transform: a second delivery of the same triple
+// refuses, sessions below the highest opened session for the revision
+// stream refuse, and a failed open releases the claim so no
+// plaintext-free attempt burns the nonce. Claiming per candidate
+// revision lets a post-rekey revision-two packet reuse session and
+// suffix values revision one already claimed, because a rekey resets
+// the session counter. The seen window hands out-of-order delivery
+// within secReplayWindow nonces, matching that transform's reorder
+// allowance.
 func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []byte, origin [16]byte) ([]byte, error) {
 	b.mu.RLock()
 	store := b.cryptoStore
@@ -6207,6 +7042,14 @@ func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []by
 	if err != nil {
 		return nil, err
 	}
+
+	baseKey := secReplayKey{
+		origin:      origin,
+		transformID: prefix.transformID,
+		session:     prefix.session,
+		suffix:      binary.BigEndian.Uint64(prefix.iv[4:12]),
+	}
+
 	latest, ok := store.LatestRevision(origin, prefix.transformID)
 	if !ok {
 		return nil, fmt.Errorf("dds: secure ingress unknown key %d: %w", prefix.transformID, ErrSecuredTransformUnavailable)
@@ -6217,6 +7060,14 @@ func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []by
 		if err != nil {
 			continue
 		}
+		replayKey := baseKey
+		replayKey.revision = rev
+		claimErr := b.claimSecNonce(replayKey)
+		if claimErr != nil {
+			lastErr = claimErr
+
+			continue
+		}
 		lookup := func(transformID, session uint32) ([]byte, []byte, error) {
 			if transformID != prefix.transformID {
 				return nil, nil, fmt.Errorf("dds: secure ingress key mismatch: %w", ErrSecuredTransformUnavailable)
@@ -6225,14 +7076,104 @@ func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []by
 		}
 		opened, err := secUnwrapTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw, origin, lookup)
 		if err == nil {
+			b.advanceSecSessionFloor(replayKey)
+
 			return opened, nil
 		}
+		b.releaseSecNonce(replayKey)
 		lastErr = err
 	}
+
 	if lastErr == nil {
 		lastErr = fmt.Errorf("dds: secure ingress unknown key %d: %w", prefix.transformID, ErrSecuredTransformUnavailable)
 	}
 	return nil, lastErr
+}
+
+// claimSecNonce records one nonce before decryption and reports replay.
+//
+// It self-locks and is safe for concurrent use. Sessions below the
+// stream floor refuse as rolled-over replays, mirroring the Transform
+// floor in security/crypto.
+func (b *Backend) claimSecNonce(key secReplayKey) error {
+	b.secReplayMu.Lock()
+	defer b.secReplayMu.Unlock()
+
+	stream := secReplayStream{origin: key.origin, transformID: key.transformID, revision: key.revision}
+	floor, hasFloor := b.secReplayFloor[stream]
+	if hasFloor && key.session < floor {
+		return fmt.Errorf("dds: secure replay session %d below floor %d: %w", key.session, floor, ErrSecuredTransformUnavailable)
+	}
+	if b.secReplaySeen == nil {
+		b.secReplaySeen = make(map[secReplayKey]struct{})
+	}
+	_, seen := b.secReplaySeen[key]
+	if seen {
+		return fmt.Errorf("dds: secure replay session %d suffix %d: %w", key.session, key.suffix, ErrSecuredTransformUnavailable)
+	}
+	b.secReplaySeen[key] = struct{}{}
+	b.secReplayOrder = append(b.secReplayOrder, key)
+
+	// Evict on order length, not only seen size: released claims blank
+	// their order entries, so seen alone would let a failed-open flood
+	// grow the order slice without bound. Compaction drops the blanks
+	// first, then the oldest live claims trim to the window.
+	b.compactSecReplayOrderLocked()
+	for len(b.secReplayOrder) > secReplayWindow {
+		oldest := b.secReplayOrder[0]
+		copy(b.secReplayOrder, b.secReplayOrder[1:])
+		b.secReplayOrder[len(b.secReplayOrder)-1] = secReplayKey{}
+		b.secReplayOrder = b.secReplayOrder[:len(b.secReplayOrder)-1]
+		delete(b.secReplaySeen, oldest)
+	}
+
+	return nil
+}
+
+// releaseSecNonce drops one failed-open claim so a retry can succeed.
+//
+// It blanks the claim's order entry and compacts the order slice,
+// mirroring Transform releaseClaim plus compactOrderLocked in
+// security/crypto, so failed opens leave no stale entries behind.
+func (b *Backend) releaseSecNonce(key secReplayKey) {
+	b.secReplayMu.Lock()
+	defer b.secReplayMu.Unlock()
+	delete(b.secReplaySeen, key)
+	for i := range b.secReplayOrder {
+		if b.secReplayOrder[i] == key {
+			b.secReplayOrder[i] = secReplayKey{}
+		}
+	}
+	b.compactSecReplayOrderLocked()
+}
+
+// compactSecReplayOrderLocked drops order entries that are no longer
+// seen, blanking the tail first. The caller must hold secReplayMu.
+func (b *Backend) compactSecReplayOrderLocked() {
+	kept := b.secReplayOrder[:0]
+	for _, k := range b.secReplayOrder {
+		_, ok := b.secReplaySeen[k]
+		if ok {
+			kept = append(kept, k)
+		}
+	}
+	for i := len(kept); i < len(b.secReplayOrder); i++ {
+		b.secReplayOrder[i] = secReplayKey{}
+	}
+	b.secReplayOrder = kept
+}
+
+// advanceSecSessionFloor records one opened session as the stream floor.
+func (b *Backend) advanceSecSessionFloor(key secReplayKey) {
+	b.secReplayMu.Lock()
+	defer b.secReplayMu.Unlock()
+	if b.secReplayFloor == nil {
+		b.secReplayFloor = make(map[secReplayStream]uint32)
+	}
+	stream := secReplayStream{origin: key.origin, transformID: key.transformID, revision: key.revision}
+	if key.session > b.secReplayFloor[stream] {
+		b.secReplayFloor[stream] = key.session
+	}
 }
 
 // dispatchPublish declares the writer and sends through the selected path.
@@ -6265,7 +7206,8 @@ func (b *Backend) dispatchPublish(
 		return err
 	}
 
-	if err := b.authorizeEgress(msg.TopicName, snap.domain); err != nil {
+	err = b.authorizeEgress(msg.TopicName, snap.domain)
+	if err != nil {
 		if !isPlain {
 			var origin [16]byte
 			copy(origin[:], writer[:])
@@ -6387,7 +7329,7 @@ func (b *Backend) sendSecureTriple(ctx context.Context, msg dataplane.OutgoingMe
 		b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
 		return err
 	}
-	sent, last := b.sendToPorts(ctx, uni, ports, encoded)
+	sent, last := b.sendToPortsForPrefix(ctx, uni, writerPrefixOf(writer), ports, encoded)
 	if sent == 0 {
 		b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
 		if last != nil {
@@ -6580,7 +7522,8 @@ func (b *Backend) preparePublishLocked(ctx context.Context, msg dataplane.Outgoi
 func (b *Backend) publishPlainAfterWait(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, writer WriterGUID) error {
 	b.waitForMatchingReader(ctx, ep)
 
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("dds: publish: %w", err)
 	}
 	if !b.hasMatchingRemoteReader(ep) {
@@ -6608,7 +7551,7 @@ func (b *Backend) publishPlainAfterWait(ctx context.Context, msg dataplane.Outgo
 		b.alignPublisherGUID(snap.publisher, writer)
 	}
 
-	err := b.publishPlainWithPorts(ctx, msg, snap, writer, ports)
+	err = b.publishPlainWithPorts(ctx, msg, snap, writer, ports)
 	b.publishMu.Unlock()
 	if err != nil {
 		return err
@@ -6809,7 +7752,8 @@ func closeTeardown(peer UDPPeer, mcastRx, mcastUserRx *rtps.MulticastConn) error
 // evictWriter drops per-writer reliability state for one removed writer.
 //
 // It deletes remote contiguity tracking, SEDP high sequences and heartbeat
-// bounds, repair history, outbound fragment state, and receiver take state
+// bounds, repair history, outbound fragment state, inbound fragment
+// reassembly entries, partition route keys, and receiver take state
 // so a later writer reusing the GUID restarts clean. It also drops the
 // prompt NACK count so the global table never retains the Backend pointer.
 // It self-locks and is safe for concurrent use.
@@ -6819,6 +7763,7 @@ func (b *Backend) evictWriter(guid WriterGUID) {
 	delete(b.sedpHighSeq, guid)
 	delete(b.sedpHeartbeatLast, guid)
 	delete(b.sedpHeartbeatCount, guid)
+	delete(b.partitionRouteKeys, guid)
 	for key := range b.fragSend {
 		if key.guid == guid {
 			delete(b.fragSend, key)
@@ -6826,7 +7771,12 @@ func (b *Backend) evictWriter(guid WriterGUID) {
 	}
 	history := b.repairHistory
 	receiver := b.receiver
+	fragReasm := b.fragReasm
 	b.mu.Unlock()
+
+	if fragReasm != nil {
+		fragReasm.evictGuid(guid)
+	}
 
 	promptNackMu.Lock()
 	delete(promptNackCounts, promptNackKey{backend: b, guid: guid})
@@ -6841,15 +7791,6 @@ func (b *Backend) evictWriter(guid WriterGUID) {
 	}
 }
 
-// evictParticipant drops per-writer state for all writers on one prefix.
-//
-// It snapshots matching GUIDs under lock, then evicts each without holding
-// the backend lock across receiver locks. It also removes matching SEDP
-// remotes so discovery state never outlives the participant route; the
-// remove hook re-evicts reliability state idempotently. It is used when
-// a route lease expires after ten seconds of silence, where no in-flight
-// user DATA can still take. SPDP dispose uses evictParticipantRoutes plus
-// scheduleSedpEvict instead so single-shot DATA still takes.
 // writerPrefixOf returns the participant prefix of one writer GUID.
 func writerPrefixOf(guid WriterGUID) GUIDPrefix {
 	var p GUIDPrefix
@@ -6858,7 +7799,22 @@ func writerPrefixOf(guid WriterGUID) GUIDPrefix {
 	return p
 }
 
+// evictParticipant drops per-writer state for all writers on one prefix.
+//
+// It snapshots matching GUIDs under lock, then evicts each without holding
+// the backend lock across receiver locks. It also removes matching SEDP
+// remotes so discovery state never outlives the participant route; the
+// remove hook re-evicts reliability state idempotently. It is used when
+// a route lease expires after ten seconds of silence, where no in-flight
+// user DATA can still take. SPDP dispose uses evictParticipantRoutes plus
+// scheduleSedpEvict instead so single-shot DATA still takes. Eviction
+// deletes SEDP heartbeat bounds and DATA highs (via evictWriter), so a
+// returning participant restarts from its own first heartbeat.
 func (b *Backend) evictParticipant(prefix GUIDPrefix) {
+	b.mu.Lock()
+	delete(b.peerHostsByPrefix, prefix)
+	b.mu.Unlock()
+
 	guids, history, sedpIdx := b.collectBackendEvictGuids(prefix)
 	guids = appendHistoryEvictGuids(guids, history, prefix)
 	guids = b.appendPromptEvictGuids(guids, prefix)
@@ -6876,6 +7832,10 @@ func (b *Backend) evictParticipant(prefix GUIDPrefix) {
 // survive their grace period for in-flight takes. Pair it with
 // scheduleSedpEvict.
 func (b *Backend) evictParticipantRoutes(prefix GUIDPrefix) {
+	b.mu.Lock()
+	delete(b.peerHostsByPrefix, prefix)
+	b.mu.Unlock()
+
 	guids, history, _ := b.collectBackendEvictGuids(prefix)
 	guids = appendHistoryEvictGuids(guids, history, prefix)
 	guids = b.appendPromptEvictGuids(guids, prefix)
@@ -7037,6 +7997,10 @@ func evictSedpRemotesForPrefix(sedpIdx *SEDPIndex, prefix GUIDPrefix) {
 }
 
 // evictBackendCaches drops per-backend entries for prompt NACK and SEDP seq.
+//
+// The process-wide ACKNACK and NACKFRAG replay tables key by backend
+// pointer, so Close must purge them too or every closed backend leaks
+// a pointer (and its entries) for the process lifetime.
 func (b *Backend) evictBackendCaches(local *LocalParticipant) {
 	promptNackMu.Lock()
 	for key := range promptNackCounts {
@@ -7045,6 +8009,22 @@ func (b *Backend) evictBackendCaches(local *LocalParticipant) {
 		}
 	}
 	promptNackMu.Unlock()
+
+	ackRtps1Mu.Lock()
+	for key := range ackRtps1Last {
+		if key.backend == b {
+			delete(ackRtps1Last, key)
+		}
+	}
+	ackRtps1Mu.Unlock()
+
+	nackFragRtps1Mu.Lock()
+	for key := range nackFragRtps1Last {
+		if key.backend == b {
+			delete(nackFragRtps1Last, key)
+		}
+	}
+	nackFragRtps1Mu.Unlock()
 
 	if local == nil {
 		return

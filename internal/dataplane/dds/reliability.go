@@ -81,7 +81,8 @@ func selectiveNackBitmap(n, base uint64, tracker *remoteTracker) ([]uint32, uint
 				continue
 			}
 
-			if _, ok := tracker.seen[seq]; ok {
+			_, ok := tracker.seen[seq]
+			if ok {
 				continue
 			}
 
@@ -91,7 +92,8 @@ func selectiveNackBitmap(n, base uint64, tracker *remoteTracker) ([]uint32, uint
 		}
 	}
 
-	if rem := bits % 32; rem != 0 {
+	rem := bits % 32
+	if rem != 0 {
 		mask := ^uint32(0) << (32 - rem)
 		out[len(out)-1] &= mask
 	}
@@ -286,7 +288,8 @@ func (h *userHistory) store(
 	var evictedWriter WriterGUID
 	haveEvictedWriter := false
 
-	if _, seen := h.payloads[guid]; !seen {
+	_, seen := h.payloads[guid]
+	if !seen {
 		if len(h.payloads) >= maxTrackedWriters {
 			evictedWriter, haveEvictedWriter = h.evictOldestWriterLocked(guid)
 		}
@@ -525,7 +528,8 @@ func (h *userHistory) evictOldestHistorySeqLocked() (historyEvict, bool) {
 
 	old := h.order[victim][0]
 	h.order[victim] = append([]uint64(nil), h.order[victim][1:]...)
-	if bySeq, ok := h.payloads[victim]; ok {
+	bySeq, ok := h.payloads[victim]
+	if ok {
 		delete(bySeq, old)
 		if len(bySeq) == 0 {
 			delete(h.payloads, victim)
@@ -984,7 +988,8 @@ func (t *remoteTracker) observe(seq uint64) bool {
 		return false
 	}
 
-	if _, ok := t.seen[seq]; ok {
+	_, ok := t.seen[seq]
+	if ok {
 		return false
 	}
 
@@ -997,7 +1002,8 @@ func (t *remoteTracker) observe(seq uint64) bool {
 		if seq <= t.contig {
 			return false
 		}
-		if _, ok := t.seen[seq]; ok {
+		_, ok := t.seen[seq]
+		if ok {
 			return false
 		}
 	}
@@ -1009,7 +1015,8 @@ func (t *remoteTracker) observe(seq uint64) bool {
 		if next == 0 {
 			break
 		}
-		if _, ok := t.seen[next]; !ok {
+		_, ok := t.seen[next]
+		if !ok {
 			break
 		}
 
@@ -1269,7 +1276,8 @@ func (b *Backend) noteSedpSeq(guid WriterGUID, seq uint64) {
 	var evicted WriterGUID
 	haveEvicted := false
 
-	if _, seen := b.sedpHighSeq[guid]; !seen {
+	_, seen := b.sedpHighSeq[guid]
+	if !seen {
 		evicted, haveEvicted = b.capSedpHighSeqLocked(guid)
 	}
 
@@ -1353,7 +1361,11 @@ func filterNonZeroSeqs(seqs []uint64) []uint64 {
 // repeats forever. Updates are monotonic and zero is ignored, which keeps
 // re-NACKs idempotent and bounded when GAPs repeat. Sequences apply in
 // increasing order so every contiguous run from the decoded list advances.
-// Table eviction logs after unlock so logging never holds the backend lock.
+// Each step clamps through sedpClampGapSeq, mirroring the SEDP index:
+// with a heartbeat bound known a GAP cannot jump past announced history,
+// and with no bound it caps at the current high plus sedpGapNoBoundCap,
+// so a crafted GAP cannot teleport tracking. Table eviction logs after
+// unlock so logging never holds the backend lock.
 func (b *Backend) applySedpGaps(guid WriterGUID, seqs []uint64) {
 	filtered := filterNonZeroSeqs(seqs)
 	if len(filtered) == 0 {
@@ -1362,7 +1374,7 @@ func (b *Backend) applySedpGaps(guid WriterGUID, seqs []uint64) {
 
 	b.mu.Lock()
 
-	maxAllowed, hasBound := b.sedpGapBoundLocked(guid)
+	bound, hasBound := b.sedpGapBoundLocked(guid)
 
 	if b.sedpHighSeq == nil {
 		b.sedpHighSeq = make(map[WriterGUID]uint64)
@@ -1371,14 +1383,13 @@ func (b *Backend) applySedpGaps(guid WriterGUID, seqs []uint64) {
 	var evicted WriterGUID
 	haveEvicted := false
 
-	if _, seen := b.sedpHighSeq[guid]; !seen {
+	_, seen := b.sedpHighSeq[guid]
+	if !seen {
 		evicted, haveEvicted = b.capSedpHighSeqLocked(guid)
 	}
 
 	for _, gapStart := range filtered {
-		if hasBound && gapStart > maxAllowed {
-			gapStart = maxAllowed
-		}
+		gapStart = sedpClampGapSeq(gapStart, bound, hasBound, b.sedpHighSeq[guid])
 		if gapStart > b.sedpHighSeq[guid] {
 			b.sedpHighSeq[guid] = gapStart
 		}
@@ -1391,23 +1402,18 @@ func (b *Backend) applySedpGaps(guid WriterGUID, seqs []uint64) {
 	}
 }
 
-// sedpGapBoundLocked returns the heartbeat clamp for one writer.
+// sedpGapBoundLocked returns the heartbeat bound for one writer.
 //
-// The caller must hold b.mu. It caps GAP advances at last heartbeat Last
-// plus one so delayed GAPs never reopen ranges the heartbeat already
-// closed.
+// The caller must hold b.mu. It reports the last heartbeat Last so
+// sedpClampGapSeq can cap GAP advances at that bound plus one, keeping
+// delayed GAPs from reopening ranges the heartbeat already closed.
 func (b *Backend) sedpGapBoundLocked(guid WriterGUID) (uint64, bool) {
 	last, ok := b.sedpHeartbeatLast[guid]
 	if !ok || last == 0 {
 		return 0, false
 	}
 
-	maxAllowed := last + 1
-	if maxAllowed == 0 {
-		maxAllowed = ^uint64(0)
-	}
-
-	return maxAllowed, true
+	return last, true
 }
 
 // planSedpNack computes a bounded NACK bitmap for base through last.
@@ -1859,7 +1865,7 @@ func (b *Backend) sendUserAckNack(ctx context.Context, remote WriterGUID, reader
 		return err
 	}
 
-	sent, last := b.sendToPorts(ctx, uni, ports, msg)
+	sent, last := b.sendToPortsForPrefix(ctx, uni, prefix, ports, msg)
 	if sent > 0 {
 		return nil
 	}
@@ -2282,7 +2288,8 @@ func (b *Backend) serveFragRepair(task repairTask) {
 		b.sendFragMissGap(ctx, guid, task.seq, first, last)
 		return
 	}
-	if n := fragRepairServed.Add(1); n%64 == 1 {
+	n := fragRepairServed.Add(1)
+	if n%64 == 1 {
 		log.Printf("dds: demux frag repair serve seq=%d frags=%d (sample %d)", task.seq, len(task.fragNums), n)
 	}
 
@@ -2294,7 +2301,8 @@ func (b *Backend) serveFragRepair(task repairTask) {
 			log.Printf("dds: demux frag repair data: %v", err)
 			return
 		}
-		if err := b.sendUserControl(ctx, msg); err != nil {
+		err = b.sendUserControl(ctx, msg)
+		if err != nil {
 			b.bumpDemuxError()
 			log.Printf("dds: demux frag repair send: %v", err)
 		}
@@ -2325,7 +2333,8 @@ func (b *Backend) sendFragMissGap(ctx context.Context, guid WriterGUID, seq, fir
 		log.Printf("dds: demux frag repair gap build: %v", err)
 		return
 	}
-	if err := b.sendUserControl(ctx, msg); err != nil {
+	err = b.sendUserControl(ctx, msg)
+	if err != nil {
 		b.bumpDemuxError()
 		log.Printf("dds: demux frag repair gap send: %v", err)
 	}
@@ -2356,7 +2365,8 @@ func (b *Backend) sendFragList(ctx context.Context, guid WriterGUID, seq uint64,
 			log.Printf("dds: demux frag repair build: %v", err)
 			continue
 		}
-		if err := b.sendUserControl(ctx, msg); err != nil {
+		err = b.sendUserControl(ctx, msg)
+		if err != nil {
 			b.bumpDemuxError()
 			log.Printf("dds: demux frag repair send: %v", err)
 			continue
@@ -2404,7 +2414,8 @@ func (b *Backend) boundZeroWindow(guid WriterGUID, base uint64) (uint64, uint64,
 // sendGapRange emits one GAP per seq from base through end.
 func (b *Backend) sendGapRange(ctx context.Context, guid WriterGUID, first, last, base, end uint64) {
 	for seq := base; ; seq++ {
-		if err := ctx.Err(); err != nil {
+		err := ctx.Err()
+		if err != nil {
 			return
 		}
 		if !b.sendOneBoundZeroGap(ctx, guid, seq, first, last) {
@@ -2427,7 +2438,8 @@ func (b *Backend) sendOneBoundZeroGap(ctx context.Context, guid WriterGUID, seq,
 		log.Printf("dds: demux repair bound-zero gap build: %v", err)
 		return false
 	}
-	if err = b.sendUserControl(ctx, msg); err != nil {
+	err = b.sendUserControl(ctx, msg)
+	if err != nil {
 		b.bumpDemuxError()
 		log.Printf("dds: demux repair bound-zero gap send: %v", err)
 		return false
@@ -2454,7 +2466,8 @@ func serveRepairWindow(b *Backend, ctx context.Context, guid WriterGUID, start, 
 			return
 		}
 
-		if err := b.repairOneSeq(ctx, guid, seq, first, last); err != nil {
+		err := b.repairOneSeq(ctx, guid, seq, first, last)
+		if err != nil {
 			b.bumpDemuxError()
 			log.Printf("dds: demux repair: %v", err)
 		}
@@ -3011,6 +3024,12 @@ func (b *Backend) handleUserNackFragRaw(header rtps.Header, sub rtps.RawSubmessa
 	var reader WriterGUID
 	copy(reader[:12], header.Prefix[:])
 	copy(reader[12:16], rawReq.reader[:])
+	if !b.knownRemoteReaderAllowed(reader) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux nackfrag unknown reader dropped guid=%x", reader)
+
+		return true
+	}
 	if shouldRtps1SkipNackFrag(b, reader, rawReq.writer, rawReq.count) {
 		return true
 	}
@@ -3037,7 +3056,8 @@ func (b *Backend) handleUserNackFrag(
 	if len(req.fragNums) == 0 {
 		return
 	}
-	if n := fragNackArrivals.Add(1); n%64 == 1 {
+	n := fragNackArrivals.Add(1)
+	if n%64 == 1 {
 		log.Printf("dds: demux nackfrag seq=%d frags=%d (sample %d)", req.seq, len(req.fragNums), n)
 	}
 	err := b.queueFragRepair(req.writer, req.seq, req.fragNums)
@@ -3089,6 +3109,22 @@ func (b *Backend) handleUserGapRaw(header rtps.Header, sub rtps.RawSubmessage) b
 		return false
 	}
 
+	var gapGUID WriterGUID
+	copy(gapGUID[:12], header.Prefix[:])
+	copy(gapGUID[12:16], gap.WriterID[:])
+	if !b.unknownWriterAllowed(gapGUID) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux gap unknown writer dropped guid=%x", gapGUID)
+
+		return true
+	}
+	if !b.partitionAllowsDelivery(gapGUID) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux gap partition mismatch dropped guid=%x", gapGUID)
+
+		return true
+	}
+
 	b.handleUserGap(header, gap)
 
 	return true
@@ -3131,6 +3167,92 @@ func (b *Backend) dropSelfUserControl(header rtps.Header) bool {
 	return true
 }
 
+// isUserControlID reports whether id names a user reliability control.
+//
+// DATA and unknown ids return false so the sender gate in
+// handleUserControl never swallows the DATA path it precedes.
+func isUserControlID(id byte) bool {
+	switch id {
+	case rtps.SubmessageAckNack, rtps.SubmessageNackFrag, rtps.SubmessageHeartbeat, rtps.SubmessageGap, rtps.SubmessageDataFrag:
+		return true
+	default:
+		return false
+	}
+}
+
+// handleUserAckSub decodes and gates one ACKNACK submessage.
+//
+// The confirmed-remote-reader gate applies because ACKNACK names a
+// remote reader plus the local writer; sender authentication already
+// ran in handleUserControl.
+func (b *Backend) handleUserAckSub(ctx context.Context, header rtps.Header, sub rtps.RawSubmessage) bool {
+	rawReq, err := decodeUserAckNack(sub.Body, sub.Flags)
+	if err != nil {
+		b.bumpDemuxError()
+		log.Printf("dds: demux ack decode: %v", err)
+
+		return true
+	}
+
+	if !isUserWriterEntity(rawReq.writer) {
+		return false
+	}
+
+	var readerGUID WriterGUID
+	copy(readerGUID[:12], header.Prefix[:])
+	copy(readerGUID[12:16], rawReq.reader[:])
+	if !b.knownRemoteReaderAllowed(readerGUID) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux ack unknown reader dropped guid=%x", readerGUID)
+
+		return true
+	}
+
+	b.handleUserAck(ctx, header, rawReq)
+
+	return true
+}
+
+// handleUserHeartbeatSub decodes and gates one HEARTBEAT submessage.
+//
+// The unknown-writer and partition gates apply to the remote writer
+// named by the heartbeat, mirroring plain DATA.
+func (b *Backend) handleUserHeartbeatSub(header rtps.Header, sub rtps.RawSubmessage) bool {
+	var drops rtps.Counter
+
+	beat, err := rtps.DecodeHeartbeat(sub.Body, sub.Flags, &drops)
+	if err != nil {
+		b.bumpDemuxError()
+		log.Printf("dds: demux user heartbeat decode: %v", err)
+
+		return true
+	}
+
+	if !isUserWriterEntity(beat.WriterID) {
+		return false
+	}
+
+	var beatGUID WriterGUID
+	copy(beatGUID[:12], header.Prefix[:])
+	copy(beatGUID[12:16], beat.WriterID[:])
+	if !b.unknownWriterAllowed(beatGUID) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux heartbeat unknown writer dropped guid=%x", beatGUID)
+
+		return true
+	}
+	if !b.partitionAllowsDelivery(beatGUID) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux heartbeat partition mismatch dropped guid=%x", beatGUID)
+
+		return true
+	}
+
+	b.handleUserHeartbeat(header, beat, sub.Flags)
+
+	return true
+}
+
 // handleUserControl processes user control subs before DATA queueing. It handles ACKNACK with repair,
 // NACKFRAG with fragment repair, HEARTBEAT with ACK, GAP with skip, and
 // DATA_FRAG with reassembly to dataCh. It returns true when sub
@@ -3138,6 +3260,14 @@ func (b *Backend) dropSelfUserControl(header rtps.Header) bool {
 // control submessages count a demux error loudly instead of skipping silently.
 // Each sub decodes once and the result is shared with the handler so the
 // same bytes are not decoded twice.
+//
+// Sender authentication gates every recognized control kind before any
+// repair or tracking side effect, mirroring the plain DATA gate: in
+// secured mode an unauthenticated participant cannot trigger repairs,
+// ACKs, or gap advances. HEARTBEAT and GAP additionally pass the
+// unknown-writer and partition gates for their remote writer, and
+// ACKNACK/NACKFRAG pass the confirmed-remote-reader gate, because
+// those subs name a remote reader plus the local writer instead.
 func (b *Backend) handleUserControl(
 	ctx context.Context,
 	header rtps.Header,
@@ -3147,53 +3277,19 @@ func (b *Backend) handleUserControl(
 	if b.dropSelfUserControl(header) {
 		return true
 	}
-	switch sub.ID {
-	case rtps.SubmessageAckNack:
-		rawReq, err := decodeUserAckNack(
-			sub.Body,
-			sub.Flags,
-		)
-		if err != nil {
-			b.bumpDemuxError()
-			log.Printf(
-				"dds: demux ack decode: %v",
-				err,
-			)
-
-			return true
-		}
-
-		if !isUserWriterEntity(rawReq.writer) {
-			return false
-		}
-
-		b.handleUserAck(ctx, header, rawReq)
+	if isUserControlID(sub.ID) && !b.authenticateSender(header) {
+		b.bumpDemuxError()
+		sampleDropLog("dds: demux unauthenticated user control dropped %#02x", sub.ID)
 
 		return true
+	}
+	switch sub.ID {
+	case rtps.SubmessageAckNack:
+		return b.handleUserAckSub(ctx, header, sub)
 	case rtps.SubmessageNackFrag:
 		return b.handleUserNackFragRaw(header, sub)
 	case rtps.SubmessageHeartbeat:
-		var drops rtps.Counter
-
-		beat, err := rtps.DecodeHeartbeat(
-			sub.Body,
-			sub.Flags,
-			&drops,
-		)
-		if err != nil {
-			b.bumpDemuxError()
-			log.Printf("dds: demux user heartbeat decode: %v", err)
-
-			return true
-		}
-
-		if !isUserWriterEntity(beat.WriterID) {
-			return false
-		}
-
-		b.handleUserHeartbeat(header, beat, sub.Flags)
-
-		return true
+		return b.handleUserHeartbeatSub(header, sub)
 	case rtps.SubmessageGap:
 		return b.handleUserGapRaw(header, sub)
 	case rtps.SubmessageDataFrag:

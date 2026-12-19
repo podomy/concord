@@ -306,7 +306,8 @@ func ValidateHeaderExtensionPlacement(buf []byte, subs []RawSubmessage, drops *C
 			off += SubmessageHeaderSize + len(subs[i].Body)
 			continue
 		}
-		if err := validateHeaderExtensionAt(buf, subs[i], i, off, drops); err != nil {
+		err := validateHeaderExtensionAt(buf, subs[i], i, off, drops)
+		if err != nil {
 			return err
 		}
 		if i != 0 {

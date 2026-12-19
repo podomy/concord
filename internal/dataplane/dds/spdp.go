@@ -232,6 +232,25 @@ type LocalParticipant struct {
 // CONCORD_DOMAIN_ID overrides the caller value, generates a random GUID
 // prefix, and pins the participant entity id. Lease must be positive.
 func NewLocalParticipant(callerDomain uint32, lease time.Duration) (*LocalParticipant, error) {
+	return newLocalParticipant(callerDomain, lease, GUIDPrefix{}, false)
+}
+
+// NewLocalParticipantWithPrefix creates a local participant with a fixed GUID prefix.
+//
+// Secure identity installs derive the prefix from the identity
+// certificate (AdjustedGUIDPrefix) so the participant GUID binds to
+// the certificate the handshake presents. A zero prefix refuses
+// loudly instead of silently falling back to random.
+func NewLocalParticipantWithPrefix(callerDomain uint32, lease time.Duration, prefix GUIDPrefix) (*LocalParticipant, error) {
+	if isZeroPrefix(prefix) {
+		return nil, fmt.Errorf("dds: fixed prefix is zero: %w", ErrInvalidSPDP)
+	}
+
+	return newLocalParticipant(callerDomain, lease, prefix, true)
+}
+
+// newLocalParticipant builds a participant with a random or fixed prefix.
+func newLocalParticipant(callerDomain uint32, lease time.Duration, fixed GUIDPrefix, hasFixed bool) (*LocalParticipant, error) {
 	if lease <= 0 {
 		return nil, fmt.Errorf("dds: lease %v must be positive: %w", lease, ErrInvalidLease)
 	}
@@ -241,15 +260,16 @@ func NewLocalParticipant(callerDomain uint32, lease time.Duration) (*LocalPartic
 		return nil, fmt.Errorf("dds: resolve domain: %w", err)
 	}
 
-	var prefix GUIDPrefix
+	prefix := fixed
+	if !hasFixed {
+		n, readErr := rand.Read(prefix[:])
+		if readErr != nil {
+			return nil, fmt.Errorf("dds: random prefix: %w", readErr)
+		}
 
-	n, err := rand.Read(prefix[:])
-	if err != nil {
-		return nil, fmt.Errorf("dds: random prefix: %w", err)
-	}
-
-	if n != len(prefix) {
-		return nil, fmt.Errorf("dds: short random read %d: %w", n, ErrInvalidSPDP)
+		if n != len(prefix) {
+			return nil, fmt.Errorf("dds: short random read %d: %w", n, ErrInvalidSPDP)
+		}
 	}
 
 	if isZeroPrefix(prefix) {
@@ -1206,6 +1226,12 @@ func considerSPDPData(header rtps.Header, data *rtps.Data, best *Announcement) *
 	return best
 }
 
+// ParseAnnouncement parses one SPDP datagram into an Announcement.
+//
+// It decodes the RTPS message, scans submessages for SPDP-writer
+// DATA, and keeps the highest-sequence candidate. A known-invalid
+// submessage drops the rest of the walk. No SPDP DATA, or an
+// undecodable message, returns ErrInvalidSPDP joined with the cause.
 func ParseAnnouncement(data []byte) (Announcement, error) {
 	var out Announcement
 	var drops rtps.Counter
@@ -2205,6 +2231,26 @@ func Spdp2NegotiatedSecureAlgos(allowed []string, cert *x509.Certificate) (strin
 	return dsignToken, kagreeToken, nil
 }
 
+// spdp2GovernanceNamesForCert returns the governance algorithm names
+// one certificate curve can negotiate.
+//
+// Only P-256 maps today, mirroring Spdp2NegotiatedSecureAlgos; other
+// keys return nil so negotiation fails closed. Callers use this only
+// to derive the local capability list when no governance suite
+// supplies an allow-list.
+func spdp2GovernanceNamesForCert(cert *x509.Certificate) []string {
+	if cert == nil {
+		return nil
+	}
+
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return nil
+	}
+
+	return []string{"ECDSA+P256+SHA256", "ECDHE-CEUM+P256"}
+}
+
 // Generation returns the current generation counter.
 func (t *RemoteTable) Generation() uint64 {
 	t.mu.Lock()
@@ -2284,7 +2330,8 @@ func (t *RemoteTable) TombstoneSeq(prefix GUIDPrefix) (uint64, bool) {
 // complete the entry removal that produced the tombstone, so a dispose,
 // remove, or sweep at cap deletes the entry without growing the map.
 func (t *RemoteTable) installTombstoneLocked(prefix GUIDPrefix, tomb spdpTombstone) {
-	if _, seen := t.tombstones[prefix]; !seen && len(t.tombstones) >= spdpRemoteCap {
+	_, seen := t.tombstones[prefix]
+	if !seen && len(t.tombstones) >= spdpRemoteCap {
 		n := spdpParseDrops.Add(1)
 		log.Printf("dds: spdp tombstone table full drop prefix=%x dropping %d", prefix, n)
 
@@ -2298,20 +2345,34 @@ func (t *RemoteTable) installTombstoneLocked(prefix GUIDPrefix, tomb spdpTombsto
 	t.tombstones[prefix] = tomb
 }
 
+// spdpDisposeSeqWindow bounds how far past the known participant
+// sequence high a dispose may jump.
+//
+// Participant sequences advance by one per announce on one stream, so
+// a legitimate dispose stays within one batch of missed announces. A
+// dispose claiming a sequence far past the stored high would plant a
+// tombstone that stale-rejects every later legitimate alive from that
+// participant until the tombstone lease expires, so oversized jumps
+// refuse before deleting or updating any tombstone. This mirrors
+// sedpDisposeSeqWindow for SEDP endpoints.
+const spdpDisposeSeqWindow uint64 = 1024
+
 // handleDisposeLocked removes one prefix. Caller holds the lock.
 //
 // A dispose at the stored sequence is a routine multicast duplicate and
 // returns silently without touching generation: senders repeat packets
 // on lossy groups. Only a strictly older sequence fails loudly with
 // ErrStaleSPDP, since rollbacks never occur legitimately. Only a newer
-// sequence deletes the entry and its routes. The delete retains a
-// tombstone with the dispose sequence until now plus maxSPDPLease so the
-// window stays predictable and a stale alive cannot reinstall; Sweep
-// drops the tombstone after expiry so the map stays bounded. The caller
-// supplies now, matching Sweep and the alive path, so fake clocks stay
-// deterministic. A missing entry consults the tombstone with the same
-// duplicate versus stale discipline and never creates a new tombstone,
-// so spoofed disposes cannot grow the map.
+// sequence inside spdpDisposeSeqWindow of the stored high deletes the
+// entry and its routes; a jump past the window refuses the same way,
+// leaving the entry (or prior tombstone) untouched. The delete retains
+// a tombstone with the dispose sequence until now plus maxSPDPLease so
+// the window stays predictable and a stale alive cannot reinstall;
+// Sweep drops the tombstone after expiry so the map stays bounded. The
+// caller supplies now, matching Sweep and the alive path, so fake
+// clocks stay deterministic. A missing entry consults the tombstone
+// with the same duplicate versus stale discipline and never creates a
+// new tombstone, so spoofed disposes cannot grow the map.
 func (t *RemoteTable) handleDisposeLocked(ann Announcement, now time.Time) (bool, uint64, func(uint64), error) {
 	err := t.spdp2CheckDomainLocked(ann)
 	if err != nil {
@@ -2324,20 +2385,8 @@ func (t *RemoteTable) handleDisposeLocked(ann Announcement, now time.Time) (bool
 		if !seen {
 			return false, 0, nil, nil
 		}
-		if ann.Sequence == tomb.seq {
-			return false, 0, nil, nil
-		}
-		if ann.Sequence < tomb.seq {
-			n := spdpParseDrops.Add(1)
-			log.Printf("dds: spdp stale dispose seq=%d last=%d dropping %d", ann.Sequence, tomb.seq, n)
 
-			return false, 0, nil, fmt.Errorf("dds: spdp stale dispose seq=%d last=%d: %w", ann.Sequence, tomb.seq, ErrStaleSPDP)
-		}
-		tomb.seq = ann.Sequence
-		tomb.expiresAt = now.Add(maxSPDPLease)
-		t.installTombstoneLocked(ann.GUID.Prefix, tomb)
-
-		return false, 0, nil, nil
+		return t.handleTombstoneDisposeLocked(ann, now, tomb)
 	}
 
 	if ann.Sequence == existing.LastSeq {
@@ -2351,6 +2400,13 @@ func (t *RemoteTable) handleDisposeLocked(ann Announcement, now time.Time) (bool
 		return false, 0, nil, fmt.Errorf("dds: spdp stale dispose seq=%d last=%d: %w", ann.Sequence, existing.LastSeq, ErrStaleSPDP)
 	}
 
+	if ann.Sequence-existing.LastSeq > spdpDisposeSeqWindow {
+		n := spdpParseDrops.Add(1)
+		log.Printf("dds: spdp far dispose seq=%d last=%d dropping %d", ann.Sequence, existing.LastSeq, n)
+
+		return false, 0, nil, fmt.Errorf("dds: spdp far dispose seq=%d last=%d: %w", ann.Sequence, existing.LastSeq, ErrStaleSPDP)
+	}
+
 	delete(t.entries, ann.GUID.Prefix)
 	t.installTombstoneLocked(ann.GUID.Prefix, spdpTombstone{seq: ann.Sequence, expiresAt: now.Add(maxSPDPLease)})
 	t.generation++
@@ -2358,17 +2414,34 @@ func (t *RemoteTable) handleDisposeLocked(ann Announcement, now time.Time) (bool
 	return true, t.generation, t.onChange, nil
 }
 
-// handleAliveLocked adds or refreshes one entry. Caller holds the lock.
-//
-// An alive at the stored sequence is a routine periodic re-announcement
-// (same sample resent on lossy groups or on the announce tick) and refreshes
-// the lease without touching generation or the entry: liveness is renewed,
-// content is unchanged. Only a strictly older sequence fails loudly with
-// ErrStaleSPDP. Only a newer sequence installs or refreshes the entry plus
-// generation. A missing entry consults the tombstone: an alive at the
-// tombstone sequence is a duplicate and returns silently, a strictly older
-// alive fails loudly, and only a newer alive deletes the tombstone and
-// installs.
+// handleTombstoneDisposeLocked applies one dispose against an
+// existing tombstone. The caller holds the lock and found no live
+// entry. Duplicate and stale sequences keep the tombstone, a jump
+// past spdpDisposeSeqWindow refuses without updating it, and an
+// in-window newer sequence refreshes the tombstone lease.
+func (t *RemoteTable) handleTombstoneDisposeLocked(ann Announcement, now time.Time, tomb spdpTombstone) (bool, uint64, func(uint64), error) {
+	if ann.Sequence == tomb.seq {
+		return false, 0, nil, nil
+	}
+	if ann.Sequence < tomb.seq {
+		n := spdpParseDrops.Add(1)
+		log.Printf("dds: spdp stale dispose seq=%d last=%d dropping %d", ann.Sequence, tomb.seq, n)
+
+		return false, 0, nil, fmt.Errorf("dds: spdp stale dispose seq=%d last=%d: %w", ann.Sequence, tomb.seq, ErrStaleSPDP)
+	}
+	if ann.Sequence-tomb.seq > spdpDisposeSeqWindow {
+		n := spdpParseDrops.Add(1)
+		log.Printf("dds: spdp far dispose seq=%d last=%d dropping %d", ann.Sequence, tomb.seq, n)
+
+		return false, 0, nil, fmt.Errorf("dds: spdp far dispose seq=%d last=%d: %w", ann.Sequence, tomb.seq, ErrStaleSPDP)
+	}
+	tomb.seq = ann.Sequence
+	tomb.expiresAt = now.Add(maxSPDPLease)
+	t.installTombstoneLocked(ann.GUID.Prefix, tomb)
+
+	return false, 0, nil, nil
+}
+
 // spdpManualExpiry returns the manual lease deadline for one announcement.
 //
 // A zero manual count means the peer never asserted manual liveliness,
@@ -2416,7 +2489,8 @@ func (t *RemoteTable) installAliveLocked(ann Announcement, expiry time.Time) (bo
 		}
 	}
 
-	if _, present := t.entries[ann.GUID.Prefix]; !present && len(t.entries) >= spdpRemoteCap {
+	_, present := t.entries[ann.GUID.Prefix]
+	if !present && len(t.entries) >= spdpRemoteCap {
 		n := spdpParseDrops.Add(1)
 		log.Printf("dds: spdp remote table full drop prefix=%x dropping %d", ann.GUID.Prefix, n)
 
@@ -2515,6 +2589,18 @@ func (t *RemoteTable) evictHostileLocked(ann Announcement, expiry time.Time, sec
 	return true, t.generation, t.onChange, fmt.Errorf("dds: spdp refuse hostile refresh: %w", secErr)
 }
 
+// handleAliveLocked adds or refreshes one entry. Caller holds the lock.
+//
+// An alive at the stored sequence is a routine periodic re-announcement
+// (same sample resent on lossy groups or on the announce tick) and refreshes
+// the lease without touching generation or the entry: liveness is renewed,
+// content is unchanged. Only a strictly older sequence fails loudly with
+// ErrStaleSPDP. Only a newer sequence installs or refreshes the entry plus
+// generation. A missing entry consults the tombstone: an alive at the
+// tombstone sequence is a duplicate and returns silently, a strictly older
+// alive fails loudly, and only a newer alive deletes the tombstone and
+// installs. Refreshes at any sequence re-check security; a hostile
+// posture evicts the entry with a tombstone instead of renewing it.
 func (t *RemoteTable) handleAliveLocked(ann Announcement, expiry time.Time) (bool, uint64, func(uint64), error) {
 	err := t.spdp2CheckDomainLocked(ann)
 	if err != nil {
@@ -2531,7 +2617,8 @@ func (t *RemoteTable) handleAliveLocked(ann Announcement, expiry time.Time) (boo
 		// admitted before the suite enabled must not renew its lease
 		// once its posture refuses. A hostile refresh evicts at once
 		// instead of renewing.
-		if err := t.spdpCheckSecurityLocked(ann); err != nil {
+		err := t.spdpCheckSecurityLocked(ann)
+		if err != nil {
 			return t.evictHostileLocked(ann, expiry, err)
 		}
 
@@ -2557,7 +2644,8 @@ func (t *RemoteTable) handleAliveLocked(ann Announcement, expiry time.Time) (boo
 	// Newer-sequence updates re-check security for the same reason: the
 	// announced posture may have turned hostile since install. A hostile
 	// update evicts instead of installing.
-	if err := t.spdpCheckSecurityLocked(ann); err != nil {
+	err = t.spdpCheckSecurityLocked(ann)
+	if err != nil {
 		return t.evictHostileLocked(ann, expiry, err)
 	}
 
@@ -2884,7 +2972,8 @@ func (t *RemoteTable) ListenLoop(ctx context.Context, receiver Receiver, sweep t
 
 // compareInfo orders participant info by GUID prefix then entity.
 func compareInfo(a, b ParticipantInfo) int {
-	if c := bytes.Compare(a.GUID.Prefix[:], b.GUID.Prefix[:]); c != 0 {
+	c := bytes.Compare(a.GUID.Prefix[:], b.GUID.Prefix[:])
+	if c != 0 {
 		return c
 	}
 

@@ -283,11 +283,13 @@ func parsePrefixedTopicName(trimmed, raw string) (string, TopicKind, bool, error
 // map to /Request and /Reply as normal topics.
 func ParseTopicName(ddsTopic string) (string, TopicKind, error) {
 	trimmed := strings.TrimSpace(ddsTopic)
-	if err := validateDDSTopicName(trimmed, ddsTopic); err != nil {
+	err := validateDDSTopicName(trimmed, ddsTopic)
+	if err != nil {
 		return "", "", err
 	}
 
-	if ros, kind, handled, err := parsePrefixedTopicName(trimmed, ddsTopic); err != nil || handled {
+	ros, kind, handled, err := parsePrefixedTopicName(trimmed, ddsTopic)
+	if err != nil || handled {
 		return ros, kind, err
 	}
 

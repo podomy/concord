@@ -347,3 +347,35 @@ func TestSweepAgedInstancesTimeBased(t *testing.T) {
 		t.Fatalf("disposed instance retained past delay by sweep")
 	}
 }
+
+// TestReaderHistoryByteCapBoundsRetained pins the byte budget: many
+// large samples retain at most readerHistoryMaxBytes of payload.
+func TestReaderHistoryByteCapBoundsRetained(t *testing.T) {
+	t.Parallel()
+
+	recv := NewDataReceiver()
+	at := time.Unix(9100, 0).UTC()
+	payload := make([]byte, 1<<20)
+
+	for seq := uint64(1); seq <= 40; seq++ {
+		_, err := recv.observeData("/large", "std_msgs__msg__String", testWriterGUID(), seq, payload, at)
+		if err != nil {
+			t.Fatalf("observe %d: %v", seq, err)
+		}
+	}
+
+	var total int64
+	for _, entry := range recv.SampleHistory() {
+		total += int64(len(entry.Msg.Payload))
+	}
+
+	if total > readerHistoryMaxBytes {
+		t.Fatalf("retained bytes = %d, want at most %d", total, readerHistoryMaxBytes)
+	}
+	if len(recv.SampleHistory()) >= 40 {
+		t.Fatalf("retained count = %d, want eviction below 40 arrivals", len(recv.SampleHistory()))
+	}
+	if recv.ResourceViolations() == 0 {
+		t.Fatalf("byte evictions not counted as violations")
+	}
+}

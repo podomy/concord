@@ -307,12 +307,14 @@ func parseServiceIDROS(s string) error {
 // validateServiceID checks one trimmed service ID in either wire form.
 func validateServiceID(trimmed string) error {
 	if strings.Contains(trimmed, ".") {
-		if err := parseServiceIDROS(trimmed); err != nil {
+		err := parseServiceIDROS(trimmed)
+		if err != nil {
 			return fmt.Errorf("dds: service userdata id: %w", err)
 		}
 		return nil
 	}
-	if _, err := ParseServiceIDHex(trimmed); err != nil {
+	_, err := ParseServiceIDHex(trimmed)
+	if err != nil {
 		return fmt.Errorf("dds: service userdata id: %w", err)
 	}
 	return nil
@@ -327,7 +329,8 @@ func normalizeServiceID(serviceIDHex string) (string, error) {
 	if strings.ContainsAny(trimmed, ";=\n\r") {
 		return "", fmt.Errorf("dds: service userdata id %q has separator: %w", serviceIDHex, ErrServiceInvalidName)
 	}
-	if err := validateServiceID(trimmed); err != nil {
+	err := validateServiceID(trimmed)
+	if err != nil {
 		return "", err
 	}
 	return trimmed, nil
@@ -394,7 +397,8 @@ func ParseServiceUserdata(raw string) (ServiceUserdata, error) {
 	var out ServiceUserdata
 
 	for chunk := range strings.SplitSeq(raw, ";") {
-		if err := applyServiceUserdataPair(&out, chunk); err != nil {
+		err := applyServiceUserdataPair(&out, chunk)
+		if err != nil {
 			return out, err
 		}
 	}
@@ -434,7 +438,8 @@ func setServiceUserdataID(out *ServiceUserdata, value string) error {
 	if trimmed == "" {
 		return fmt.Errorf("dds: service userdata id is empty: %w", ErrServiceInvalidName)
 	}
-	if err := validateServiceID(trimmed); err != nil {
+	err := validateServiceID(trimmed)
+	if err != nil {
 		return err
 	}
 	out.ServiceID = trimmed
@@ -616,7 +621,8 @@ func (idx *SEDPIndex) DeclareServiceEndpoint(isReader bool, serviceName, idlName
 	}
 	entity := sedpEntityFor(idx.next, isReader)
 	id := SEDPGUID{Prefix: idx.prefix, Entity: entity}
-	if _, exists := idx.locals[id]; exists {
+	_, exists := idx.locals[id]
+	if exists {
 		return SEDPEndpoint{}, fmt.Errorf("dds: service declare duplicate entity: %w", ErrSEDPInvalidEndpoint)
 	}
 	idx.next++
@@ -634,7 +640,8 @@ func (idx *SEDPIndex) DeclareServiceEndpoint(isReader bool, serviceName, idlName
 		VolatileDurability: true,
 		DomainID:           idx.domain,
 	}
-	if err := sedpCheckWireValues(ep.DDSTopic, ep.TypeHash); err != nil {
+	err = sedpCheckWireValues(ep.DDSTopic, ep.TypeHash)
+	if err != nil {
 		return SEDPEndpoint{}, fmt.Errorf("dds: service declare wire values: %w", err)
 	}
 	idx.locals[id] = sedpCloneEndpoint(ep)
@@ -694,7 +701,8 @@ func outgoingForService(service, idlName string, payload []byte) dataplane.Outgo
 // see the writer without waiting for the next periodic tick; a missing
 // route is not an error because the periodic loop still delivers later.
 func (b *Backend) DeclareServiceWriter(ctx context.Context, service, idlBase string, role ServiceRole, typeHash string) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("dds: declare service writer: %w", err)
 	}
 	b.mu.RLock()
@@ -731,7 +739,8 @@ func (b *Backend) DeclareServiceWriter(ctx context.Context, service, idlBase str
 		return fmt.Errorf("dds: declare service writer demangle: %w", err)
 	}
 	hash := sedpTypeHashForIDL(idlName, typeHash)
-	if _, ok := sedpIdx.findLocalServiceWriter(ddsTopic, ddsType, idlName, hash); ok {
+	_, ok := sedpIdx.findLocalServiceWriter(ddsTopic, ddsType, idlName, hash)
+	if ok {
 		return nil
 	}
 	ep, err := sedpIdx.DeclareServiceEndpoint(false, service, idlName, isRequest, hash, nil)
@@ -769,7 +778,8 @@ func (b *Backend) announceEndpointOnce(ctx context.Context, ep SEDPEndpoint) err
 // a missing route is not an error because the periodic loop still
 // delivers later.
 func (b *Backend) SubscribeService(ctx context.Context, service, idlBase string, role ServiceRole, typeHash string) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("dds: subscribe service: %w", err)
 	}
 	b.mu.RLock()

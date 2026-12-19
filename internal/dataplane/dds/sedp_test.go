@@ -4437,7 +4437,8 @@ func TestSEDPTopicsSkippedByEndpointIngest(t *testing.T) {
 	t.Parallel()
 
 	idx := mustSEDPIndexWithPrefix(t, 0xF9)
-	ep := mustSEDPWriter(t, idx, "/chatter", "RIHS01_topics")
+	producer := mustSEDPIndexWithPrefix(t, 0xF8)
+	ep := mustSEDPWriter(t, producer, "/chatter", "RIHS01_topics")
 
 	topicsRaw, err := SerializeSEDPTopicsDATA(ep.ID.Prefix, SEDPTopic{DDSTopic: "rt/chatter", TypeDDS: "std_msgs::msg::dds_::String_"})
 	if err != nil {

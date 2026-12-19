@@ -168,6 +168,14 @@ var ErrSampleInfoMissing = errors.New("dds: take sampled without recorded info")
 // sampleHistoryCap bounds retained samples per receiver.
 const sampleHistoryCap = 1024
 
+// readerHistoryMaxBytes bounds retained payload bytes per receiver.
+//
+// The count cap alone lets 1024 full 32MiB samples retain unbounded
+// memory (mirrors userHistoryMaxBytes for repair history and the
+// fragMaxBytes discipline). Oldest samples evict loudly when a new
+// sample would push retained bytes past the budget.
+const readerHistoryMaxBytes = 32 << 20
+
 // storedSample is one retained history entry with its read flag.
 type storedSample struct {
 	// sample is the message plus info as taken.
@@ -286,7 +294,8 @@ func (st *readerState) observeData(topic, typeIDL string, guid WriterGUID, seq u
 
 	existed := st.instanceExistsLocked(topic, typeIDL, guid, payload)
 	if !existed {
-		if err := st.admitLife5InstanceLocked(); err != nil {
+		err := st.admitLife5InstanceLocked()
+		if err != nil {
 			st.violations++
 			return empty, err
 		}
@@ -408,7 +417,8 @@ func (st *readerState) assignRanksLocked(out []SampledMessage) {
 		out[i].Info.GenerationRank = mrsicSum - entrySum
 
 		mrsSum := mrsicSum
-		if rec, ok := st.instances[handle]; ok {
+		rec, ok := st.instances[handle]
+		if ok {
 			mrsSum = rec.disposedCount + rec.noWritersCount
 		}
 
@@ -570,13 +580,20 @@ func lookupKeyedHandleLocked(st *readerState, typeIDL string, payload []byte) ([
 	}
 
 	handle := InstanceHandle(typeIDL, key)
-	if _, ok := st.instances[handle]; !ok {
+	_, ok := st.instances[handle]
+	if !ok {
 		return [16]byte{}, false
 	}
 
 	return handle, true
 }
 
+// instanceHandleForDrop resolves the instance handle a dropped
+// sample belongs to.
+//
+// Keyed writers resolve from the payload key bytes; keyless writers
+// resolve through the implicit topic slot, then any tracked instance
+// on the topic. No match returns the zero handle.
 func (r *DataReceiver) instanceHandleForDrop(topic, typeIDL string, guid WriterGUID, payload []byte) [16]byte {
 	st := r.readerStateFor()
 	st.mu.Lock()
@@ -592,7 +609,8 @@ func (r *DataReceiver) instanceHandleForDrop(topic, typeIDL string, guid WriterG
 	}
 
 	slot := implicitInstanceKey(topic, typeIDL)
-	if handle, ok := st.keyIndex[slot]; ok {
+	handle, ok := st.keyIndex[slot]
+	if ok {
 		return handle
 	}
 
@@ -605,10 +623,29 @@ func (r *DataReceiver) instanceHandleForDrop(topic, typeIDL string, guid WriterG
 	return [16]byte{}
 }
 
+// historyBytesLocked returns total retained payload bytes.
+//
+// The caller must hold st.mu. It recomputes from the live slice
+// because take and filter paths rewrite history in place, so a stored
+// counter would drift from the retained set.
+func (st *readerState) historyBytesLocked() int64 {
+	var total int64
+
+	for _, entry := range st.history {
+		if entry != nil {
+			total += int64(len(entry.sample.Msg.Payload))
+		}
+	}
+
+	return total
+}
+
 // appendHistoryLocked retains one sample, evicting the oldest past cap.
 //
 // The caller must hold st.mu. The read flag marks legacy take deliveries
-// as read; cache fills for the read-next path pass false.
+// as read; cache fills for the read-next path pass false. Eviction
+// enforces both the count cap and the readerHistoryMaxBytes byte
+// budget, counting each byte-budget eviction as a violation.
 func (st *readerState) appendHistoryLocked(sample SampledMessage, read bool) {
 	st.history = append(st.history, &storedSample{sample: sample, read: read})
 
@@ -616,6 +653,13 @@ func (st *readerState) appendHistoryLocked(sample SampledMessage, read bool) {
 		copy(st.history, st.history[1:])
 		st.history[len(st.history)-1] = nil
 		st.history = st.history[:len(st.history)-1]
+	}
+
+	for len(st.history) > 0 && st.historyBytesLocked() > readerHistoryMaxBytes {
+		copy(st.history, st.history[1:])
+		st.history[len(st.history)-1] = nil
+		st.history = st.history[:len(st.history)-1]
+		st.violations++
 	}
 }
 
@@ -745,6 +789,9 @@ func (st *readerState) purgeLife5DeleteLocked(handle [16]byte) {
 	st.controls = kept
 }
 
+// purgeLife5NotAliveLocked deletes instances the life-cycle
+// autopurge rules mark for dropping. The caller must hold st.mu. With
+// both autopurge bounds unset it is a no-op.
 func (st *readerState) purgeLife5NotAliveLocked(nowNanos int64) {
 	if st.autopurgeLife5NoWriter <= 0 && st.autopurgeLife5Disposed <= 0 {
 		return

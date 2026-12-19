@@ -178,7 +178,8 @@ func (s *KeyStore) Store(record MasterRecord) error {
 	}
 
 	key := keyIndex(record.Sender, record.KeyID, record.Revision)
-	if old, ok := s.masters[key]; ok {
+	old, ok := s.masters[key]
+	if ok {
 		if old.Session > cloned.Session {
 			cloned.Session = old.Session
 			cloned.NextSuffix = 0

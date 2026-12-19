@@ -410,7 +410,8 @@ func (s *MemoryStore) Declare(param Parameter, desc ParamDescriptor) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.params[param.Name]; ok {
+	_, ok := s.params[param.Name]
+	if ok {
 		return fmt.Errorf("dds: declare %q: already declared", param.Name)
 	}
 	entry := ParamEntry{
@@ -499,7 +500,8 @@ func validateSet(existing *ParamEntry, param Parameter) error {
 // applySetLocked applies one validated set, caller holds write lock.
 func (s *MemoryStore) applySetLocked(param Parameter, newParams, changedParams, deletedParams *[]Parameter) {
 	if param.Value.Type == ParamNotSet {
-		if _, ok := s.params[param.Name]; ok {
+		_, ok := s.params[param.Name]
+		if ok {
 			delete(s.params, param.Name)
 			*deletedParams = append(*deletedParams, param)
 		}
@@ -531,7 +533,8 @@ func (s *MemoryStore) SetMany(params []Parameter) []SetParametersResult {
 	var deletedParams []Parameter
 	for _, p := range params {
 		var existing *ParamEntry
-		if e, ok := s.params[p.Name]; ok {
+		e, ok := s.params[p.Name]
+		if ok {
 			cp := e
 			existing = &cp
 		}
@@ -564,7 +567,8 @@ func (s *MemoryStore) SetAtomically(params []Parameter) SetParametersResult {
 
 	for _, p := range params {
 		var existing *ParamEntry
-		if e, ok := s.params[p.Name]; ok {
+		e, ok := s.params[p.Name]
+		if ok {
 			cp := e
 			existing = &cp
 		}
@@ -654,7 +658,8 @@ func depthOf(name, prefix string) uint64 {
 
 // topLevelPrefix returns the segment before the first dot or slash.
 func topLevelPrefix(name string) string {
-	if idx := strings.IndexAny(name, "./"); idx >= 0 {
+	idx := strings.IndexAny(name, "./")
+	if idx >= 0 {
 		return name[:idx]
 	}
 	return name

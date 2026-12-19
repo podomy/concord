@@ -9,6 +9,7 @@ import (
 	"log"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Event names one auditable security outcome per INV-10.
@@ -27,6 +28,30 @@ type Event struct {
 	Seq uint64
 }
 
+// SanitizeLogField strips control characters from one log field.
+//
+// Peer-supplied identities and reasons may carry newlines or other
+// controls that would forge extra log lines; each control rune
+// becomes "?" and the result caps at 256 runes so one field cannot
+// flood a line either.
+func SanitizeLogField(s string) string {
+	runes := make([]rune, 0, len(s))
+
+	for _, r := range s {
+		if len(runes) >= 256 {
+			return string(runes) + "..."
+		}
+		if unicode.IsControl(r) {
+			runes = append(runes, '?')
+
+			continue
+		}
+		runes = append(runes, r)
+	}
+
+	return string(runes)
+}
+
 // MaxLogEntries bounds retained audit events before oldest-first eviction.
 //
 // The bound keeps a long-lived suite from growing memory without
@@ -40,8 +65,12 @@ type Plugin struct {
 	mu sync.Mutex
 	// enabled selects emission. Disabled plugins drop silently.
 	enabled bool
-	// entries holds recorded events in order.
+	// entries holds recorded events as a ring buffer: head indexes
+	// the oldest event once the buffer fills, and insertion overwrites
+	// that slot in place instead of shifting the whole slice.
 	entries []Event
+	// head is the ring index of the oldest retained event.
+	head int
 	// listener observes each event, nil for none.
 	listener func(Event)
 	// nextSeq is the next event sequence, starting at 1.
@@ -108,12 +137,12 @@ func (p *Plugin) Log(op, identity string, allowed bool, reason string) {
 
 	p.mu.Lock()
 	p.nextSeq++
-	event := Event{Op: op, Identity: identity, Allowed: allowed, Reason: reason, At: time.Now().UTC(), Seq: p.nextSeq}
+	event := Event{Op: op, Identity: SanitizeLogField(identity), Allowed: allowed, Reason: SanitizeLogField(reason), At: time.Now().UTC(), Seq: p.nextSeq}
 	evicted := false
 	if len(p.entries) >= MaxLogEntries {
-		evictedSeq := p.entries[0].Seq
-		copy(p.entries, p.entries[1:])
-		p.entries[len(p.entries)-1] = event
+		evictedSeq := p.entries[p.head].Seq
+		p.entries[p.head] = event
+		p.head = (p.head + 1) % MaxLogEntries
 		p.dropped++
 		evicted = true
 		if p.tombstone == nil {
@@ -129,7 +158,7 @@ func (p *Plugin) Log(op, identity string, allowed bool, reason string) {
 	seq := event.Seq
 	p.mu.Unlock()
 
-	log.Printf("security: audit seq=%d op=%s identity=%s allowed=%v reason=%s", seq, op, identity, allowed, reason)
+	log.Printf("security: audit seq=%d op=%s identity=%s allowed=%v reason=%s", seq, op, event.Identity, allowed, event.Reason)
 
 	if evicted {
 		log.Printf("security: audit log overflow dropped=%d seq=%d tombstone=seq=%d", dropped, seq, seq)
@@ -159,7 +188,7 @@ func (p *Plugin) Tombstone() (Event, bool) {
 	return *p.tombstone, true
 }
 
-// Entries returns a copy of recorded events.
+// Entries returns a copy of recorded events in oldest-first order.
 func (p *Plugin) Entries() []Event {
 	if p == nil {
 		return nil
@@ -168,8 +197,9 @@ func (p *Plugin) Entries() []Event {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	out := make([]Event, len(p.entries))
-	copy(out, p.entries)
+	out := make([]Event, 0, len(p.entries))
+	out = append(out, p.entries[p.head:]...)
+	out = append(out, p.entries[:p.head]...)
 
 	return out
 }
@@ -213,5 +243,5 @@ func (p *Plugin) Summary() (allowed, denied int) {
 
 // Format renders one event for logs without secrets.
 func Format(event Event) string {
-	return fmt.Sprintf("at=%s seq=%d op=%s identity=%s allowed=%v reason=%s", event.At.UTC().Format(time.RFC3339), event.Seq, event.Op, event.Identity, event.Allowed, event.Reason)
+	return fmt.Sprintf("at=%s seq=%d op=%s identity=%s allowed=%v reason=%s", event.At.UTC().Format(time.RFC3339), event.Seq, SanitizeLogField(event.Op), SanitizeLogField(event.Identity), event.Allowed, SanitizeLogField(event.Reason))
 }
