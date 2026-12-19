@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -681,7 +683,7 @@ func TestBlobRawDiscoveredCap(t *testing.T) {
 	peer := testPeer(t, storeA)
 
 	capped := New(storeB, nil, nil)
-	if capped.fetchOneRootMode(ctx, digest, []blobPeer{peer}, 64*1024) {
+	if capped.fetchOneRootMode(ctx, digest, []blobPeer{peer}, 64*1024, nil) {
 		t.Fatal("fetch under discovered cap succeeded for 200KiB raw blob")
 	}
 	_, splitManifest := blob.Split(data)
@@ -695,7 +697,7 @@ func TestBlobRawDiscoveredCap(t *testing.T) {
 	}
 
 	full := New(storeB, nil, nil)
-	if !full.fetchOneRootMode(ctx, digest, []blobPeer{peer}, maxBlobRawBytes) {
+	if !full.fetchOneRootMode(ctx, digest, []blobPeer{peer}, maxBlobRawBytes, nil) {
 		t.Fatal("fetch under full cap failed for valid raw blob")
 	}
 	complete, err := full.isComplete(ctx, digest)
@@ -739,6 +741,168 @@ func TestBlobStaleCursorMissingChunksFails(t *testing.T) {
 	}
 	if _, ok := storeB.ResolveTag(blobSyncRepo, strings.TrimPrefix(root, "sha256:")); ok {
 		t.Fatal("tag published for missing chunks")
+	}
+}
+
+// Timeout classification drives both the raw-fallback skip and the
+// dead-peer marking, so pin which error shapes count.
+func TestIsTimeoutError(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "wrapped deadline", err: fmt.Errorf("get: %w", context.DeadlineExceeded), want: true},
+		{name: "net timeout", err: fmt.Errorf("dial: %w", &net.DNSError{IsTimeout: true}), want: true},
+		{name: "cancelled", err: fmt.Errorf("get: %w", context.Canceled), want: false},
+		{name: "plain failure", err: errors.New("boom"), want: false},
+		{name: "nil", err: nil, want: false},
+	}
+	for _, tc := range cases {
+		if got := isTimeoutError(tc.err); got != tc.want {
+			t.Errorf("%s: isTimeoutError = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// hangingBlobPeer serves manifest requests that never answer until
+// the client goes away, counting manifest and raw requests apart.
+func hangingBlobPeer(t *testing.T, manifestHits, rawHits *atomic.Int32) blobPeer {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/concord-blobs/manifests/", func(w http.ResponseWriter, r *http.Request) {
+		manifestHits.Add(1)
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/v2/concord-blobs/blobs/", func(w http.ResponseWriter, r *http.Request) {
+		rawHits.Add(1)
+		http.NotFound(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return blobPeer{id: uuid.New(), base: srv.URL + "/v2"}
+}
+
+// A manifest timeout must not fall through to the raw fetch against
+// the same silent peer: that only doubles the stall.
+func TestFetchRootFromPeerTimeoutSkipsRawFallback(t *testing.T) {
+	t.Parallel()
+
+	var manifestHits atomic.Int32
+	var rawHits atomic.Int32
+	peer := hangingBlobPeer(t, &manifestHits, &rawHits)
+	syncer := New(testBlobStore(t), nil, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	root := "sha256:" + strings.Repeat("a", 64)
+	err := syncer.fetchRootFromPeerMode(ctx, peer, root, maxBlobRawBytes)
+	if err == nil {
+		t.Fatal("fetchRootFromPeerMode against a hanging peer succeeded")
+	}
+	if !isTimeoutError(err) {
+		t.Fatalf("error = %v, want timeout class", err)
+	}
+	if got := rawHits.Load(); got != 0 {
+		t.Fatalf("raw fallback hits = %d, want 0 on manifest timeout", got)
+	}
+}
+
+// A peer that times out joins the dispatch dead set, and later roots
+// in the same dispatch skip it without any new request.
+func TestFetchOneRootTimeoutMarksDeadPeer(t *testing.T) {
+	t.Parallel()
+
+	var manifestHits atomic.Int32
+	var rawHits atomic.Int32
+	peer := hangingBlobPeer(t, &manifestHits, &rawHits)
+	syncer := New(testBlobStore(t), nil, nil)
+	dead := newDeadPeerSet()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	root := "sha256:" + strings.Repeat("b", 64)
+	if syncer.fetchOneRootMode(ctx, root, []blobPeer{peer}, maxBlobRawBytes, dead) {
+		t.Fatal("fetch against a hanging peer succeeded")
+	}
+	if !dead.has(peer.id) {
+		t.Fatal("timed-out peer was not remembered as dead for the dispatch")
+	}
+
+	// Same dispatch, fresh context: the dead peer is skipped
+	// outright, so no manifest request reaches the hanging handler
+	// again.
+	hitsBefore := manifestHits.Load()
+	if hitsBefore == 0 {
+		t.Fatal("first fetch never reached the hanging manifest handler")
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel2()
+	if syncer.fetchOneRootMode(ctx2, root, []blobPeer{peer}, maxBlobRawBytes, dead) {
+		t.Fatal("fetch against a dead-marked peer succeeded")
+	}
+	if got := manifestHits.Load(); got != hitsBefore {
+		t.Fatalf("manifest hits moved %d -> %d, want the dead peer skipped entirely", hitsBefore, got)
+	}
+}
+
+// hangingBodyPeer serves empty tag lists but stalls manifest bodies
+// after sending headers: the client sees a 200, then silence until it
+// goes away. Raw blob hits are counted apart.
+func hangingBodyPeer(t *testing.T, rawHits *atomic.Int32) blobPeer {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/concord-blobs/tags/list", func(w http.ResponseWriter, _ *http.Request) {
+		body, err := json.Marshal(map[string]any{"name": transport.BlobRepo, "tags": []string{}})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(body) //nolint:errcheck // best-effort test body, no XSS sink
+	})
+	mux.HandleFunc("/v2/concord-blobs/manifests/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{partial")) //nolint:errcheck // best-effort test body, no XSS sink
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/v2/concord-blobs/blobs/", func(w http.ResponseWriter, r *http.Request) {
+		rawHits.Add(1)
+		http.NotFound(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return blobPeer{id: uuid.New(), base: srv.URL + "/v2"}
+}
+
+// A peer that stalls mid-body must not wedge the blob tick: the
+// per-tick deadline aborts the manifest read (and the tick returns)
+// instead of holding a worker on the daemon-lifetime context. The
+// timeout-class manifest failure also skips the raw fallback against
+// the same silent peer. Not parallel: it shrinks blobTickBudget.
+func TestBlobTickHangingBodyTimesOut(t *testing.T) {
+	old := blobTickBudget
+	blobTickBudget = 300 * time.Millisecond
+	t.Cleanup(func() { blobTickBudget = old })
+
+	var rawHits atomic.Int32
+	peer := hangingBodyPeer(t, &rawHits)
+	syncer := New(testBlobStore(t), nil, nil)
+	root := "sha256:" + strings.Repeat("a", 64)
+	syncer.rememberWanted([]string{root})
+
+	started := time.Now()
+	syncer.tickBlobsPeers(context.Background(), []blobPeer{peer})
+	elapsed := time.Since(started)
+	if elapsed > 5*time.Second {
+		t.Fatalf("tickBlobsPeers took %v with a hanging body, want it bounded near the 300ms tick budget", elapsed)
+	}
+	if got := rawHits.Load(); got != 0 {
+		t.Fatalf("raw fallback hits = %d, want 0 on manifest body timeout", got)
 	}
 }
 
