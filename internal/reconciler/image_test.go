@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,6 +157,128 @@ func TestStageImageRootfsAssembles(t *testing.T) {
 	}
 	if imgCfg.OS != runtime.GOOS {
 		t.Errorf("config os = %q, want host", imgCfg.OS)
+	}
+}
+
+// stubCountingImageFetch serves canned manifest, config, and layer
+// blobs like stubImageFetch, counting fetches per blob kind through
+// the manifest, config, and layer counters.
+func stubCountingImageFetch(t *testing.T, configJSON, layer []byte, manifestFetches, configFetches, layerFetches *atomic.Int64) {
+	t.Helper()
+	old := stageFetch
+	stageFetch = func(_ context.Context, digest, dest string) error {
+		var raw []byte
+		switch digest {
+		case testManifestDigest:
+			manifestFetches.Add(1)
+			raw = imageManifestJSON(t, len(configJSON), len(layer))
+		case testConfigDigest:
+			configFetches.Add(1)
+			raw = configJSON
+		case testLayerDigest:
+			layerFetches.Add(1)
+			raw = layer
+		default:
+			return os.ErrNotExist
+		}
+		return os.WriteFile(dest, raw, 0o600)
+	}
+	t.Cleanup(func() { stageFetch = old })
+}
+
+// TestStageImageRootfsCachedHitSkipsLayerFetch verifies the
+// per-digest cache: the first stage assembles the rootfs and
+// publishes the cache tree, the second stage for the same manifest
+// digest reuses the published tree and fetches no layer again,
+// while manifest and config still fetch per call.
+func TestStageImageRootfsCachedHitSkipsLayerFetch(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	var manifestFetches, configFetches, layerFetches atomic.Int64
+	stubCountingImageFetch(t, configJSON, layer, &manifestFetches, &configFetches, &layerFetches)
+
+	parent := t.TempDir()
+	firstDir := filepath.Join(parent, "first")
+	secondDir := filepath.Join(parent, "second")
+
+	rootfs1, _, cached1, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached1 {
+		t.Error("first stage reported a cache hit, want a fresh assembly")
+	}
+	if got := layerFetches.Load(); got != 1 {
+		t.Fatalf("layer fetches after first stage = %d, want 1", got)
+	}
+	rootfs2, _, cached2, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), secondDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cached2 {
+		t.Error("second stage did not report a cache hit")
+	}
+	for _, tc := range []struct {
+		name string
+		got  int64
+		want int64
+	}{
+		{name: "layer fetches after cache hit", got: layerFetches.Load(), want: 1},
+		{name: "manifest fetches", got: manifestFetches.Load(), want: 2},
+		{name: "config fetches", got: configFetches.Load(), want: 2},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %d, want %d", tc.name, tc.got, tc.want)
+		}
+	}
+	if rootfs1 != rootfs2 {
+		t.Errorf("cache hit rootfs = %q, want shared tree %q", rootfs2, rootfs1)
+	}
+	hex := strings.TrimPrefix(testManifestDigest, "sha256:")
+	wantRootfs := filepath.Join(parent, imageCacheDirName, hex, imageRootfsName)
+	if rootfs2 != wantRootfs {
+		t.Errorf("cache hit rootfs = %q, want %q", rootfs2, wantRootfs)
+	}
+	if _, err := os.Stat(filepath.Join(rootfs2, "entry")); err != nil {
+		t.Errorf("cached rootfs missing entry: %v", err)
+	}
+}
+
+// TestAssembleImageLayersCachedInvalidDigestFallsBack verifies an
+// unusable manifest digest never fails assembly: the cache is
+// skipped and layers assemble per-spec under stageDir as before.
+func TestAssembleImageLayersCachedInvalidDigestFallsBack(t *testing.T) {
+	for _, bad := range []string{"", "nginx:latest", "sha256:nothex", "sha256:../escape"} {
+		if _, _, ok := imageCachePaths(bad, t.TempDir()); ok {
+			t.Errorf("imageCachePaths(%q) ok = true, want false", bad)
+		}
+	}
+
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	stubImageFetch(t, configJSON, layer)
+	var manifest blob.ImageManifest
+	if err := json.Unmarshal(imageManifestJSON(t, len(configJSON), len(layer)), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	stageDir := t.TempDir()
+
+	rootfs, cached, err := assembleImageLayersCached(t.Context(), manifest, configJSON, stageDir, "sha256:nothex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached {
+		t.Error("invalid digest reported a cache hit")
+	}
+	wantRootfs := filepath.Join(stageDir, imageRootfsName)
+	if rootfs != wantRootfs {
+		t.Errorf("fallback rootfs = %q, want per-spec tree %q", rootfs, wantRootfs)
+	}
+	if _, err := os.Stat(filepath.Join(rootfs, "entry")); err != nil {
+		t.Errorf("per-spec rootfs missing entry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(stageDir), imageCacheDirName)); !os.IsNotExist(err) {
+		t.Errorf("invalid digest created a cache dir, stat err = %v", err)
 	}
 }
 
@@ -353,7 +476,10 @@ func TestStartImageProcessUsesInjectedLauncher(t *testing.T) {
 	exitEvents := make(chan ExitEvent, 100)
 	spec := imageSpec()
 
-	startImageProcess(t.Context(), logs.NewTest(t), &mockJournal{}, uuid.Nil, spec, t.TempDir(), running, exitEvents, nil, nil, nil)
+	launched := startImageProcess(t.Context(), logs.NewTest(t), &mockJournal{}, uuid.Nil, spec, t.TempDir(), running, exitEvents, nil, nil, nil)
+	if !launched {
+		t.Error("startImageProcess reported a failed start for a staged spec")
+	}
 
 	if fake.Calls() != 1 {
 		t.Fatalf("launcher calls = %d, want 1", fake.Calls())
@@ -889,5 +1015,177 @@ func TestProbeTargetRefusesImageExecProbe(t *testing.T) {
 	}
 	if abandoned {
 		t.Error("abandoned = true, want a decided unhealthy verdict")
+	}
+}
+
+// TestStageImageRootfsCachedCorruptedEntryEvictsAndHeals verifies a
+// cache hit whose tree lost its entrypoint file fails once, evicts
+// the cache entry, and heals on the next stage via a fresh
+// assembly (layer fetched again).
+func TestStageImageRootfsCachedCorruptedEntryEvictsAndHeals(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	var manifestFetches, configFetches, layerFetches atomic.Int64
+	stubCountingImageFetch(t, configJSON, layer, &manifestFetches, &configFetches, &layerFetches)
+
+	parent := t.TempDir()
+	firstDir := filepath.Join(parent, "first")
+	_, _, cached, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached {
+		t.Error("first stage reported a cache hit, want a fresh assembly")
+	}
+	cacheDir, cachedRootfs, cacheOK := imageCachePaths(testManifestDigest, firstDir)
+	if !cacheOK {
+		t.Fatal("test manifest digest does not resolve to a cache path")
+	}
+	err = os.Remove(filepath.Join(cachedRootfs, "entry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, _, err = stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), filepath.Join(parent, "second"))
+	if err == nil {
+		t.Fatal("stage against corrupted cache hit succeeded, want entrypoint refusal")
+	}
+	if got := layerFetches.Load(); got != 1 {
+		t.Fatalf("layer fetches after corrupted hit = %d, want 1 (served from cache)", got)
+	}
+	if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+		t.Fatalf("corrupted cache dir stat err = %v, want evicted", statErr)
+	}
+
+	rootfs, _, cached, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), filepath.Join(parent, "third"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached {
+		t.Error("healing stage reported a cache hit, want a fresh assembly")
+	}
+	if got := layerFetches.Load(); got != 2 {
+		t.Fatalf("layer fetches after healing stage = %d, want 2 (fresh assembly refetched)", got)
+	}
+	if _, err := os.Stat(filepath.Join(rootfs, "entry")); err != nil {
+		t.Errorf("healed rootfs missing entry: %v", err)
+	}
+}
+
+// TestStageImageRootfsCachedMarkerDirPublishEvictsAndRetries
+// verifies a cache dir occupied by a corrupted entry (marker as a
+// directory over a non-empty tree, so the publish rename fails and
+// the hit recheck fails) is evicted and the rename retried once.
+func TestStageImageRootfsCachedMarkerDirPublishEvictsAndRetries(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	var manifestFetches, configFetches, layerFetches atomic.Int64
+	stubCountingImageFetch(t, configJSON, layer, &manifestFetches, &configFetches, &layerFetches)
+
+	parent := t.TempDir()
+	stageDir := filepath.Join(parent, "stage")
+	cacheDir, cachedRootfs, cacheOK := imageCachePaths(testManifestDigest, stageDir)
+	if !cacheOK {
+		t.Fatal("test manifest digest does not resolve to a cache path")
+	}
+	err := os.MkdirAll(filepath.Join(cacheDir, imageCacheCompleteName), 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.MkdirAll(cachedRootfs, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(cachedRootfs, "junk"), []byte("junk"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootfs, _, cached, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached {
+		t.Error("stage reported a cache hit, want evict-and-republish assembly")
+	}
+	if _, err := os.Stat(filepath.Join(rootfs, "entry")); err != nil {
+		t.Errorf("republished rootfs missing entry: %v", err)
+	}
+	markerInfo, err := os.Stat(filepath.Join(cacheDir, imageCacheCompleteName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if markerInfo.IsDir() {
+		t.Error("cache marker still a directory after republish, want regular file")
+	}
+	if got := layerFetches.Load(); got != 1 {
+		t.Fatalf("layer fetches = %d, want 1", got)
+	}
+}
+
+// makePartialTempDir creates dir holding one partial file, the
+// shape a crashed cache assembly leaves behind.
+func makePartialTempDir(t *testing.T, dir string) {
+	t.Helper()
+	err := os.MkdirAll(dir, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(dir, "partial"), []byte("x"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAssembleImageLayersCachedSweepsStaleTemps verifies the
+// stale-temp sweep: a "<hex>.tmp-*" dir older than the bound is
+// removed at assemble start, a fresh one is untouched.
+func TestAssembleImageLayersCachedSweepsStaleTemps(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	stubImageFetch(t, configJSON, layer)
+	var manifest blob.ImageManifest
+	err := json.Unmarshal(imageManifestJSON(t, len(configJSON), len(layer)), &manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent := t.TempDir()
+	stageDir := filepath.Join(parent, "stage")
+	cacheDir, _, cacheOK := imageCachePaths(testManifestDigest, stageDir)
+	if !cacheOK {
+		t.Fatal("test manifest digest does not resolve to a cache path")
+	}
+	cacheParent := filepath.Dir(cacheDir)
+	err = os.MkdirAll(cacheParent, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hex := strings.TrimPrefix(testManifestDigest, "sha256:")
+	staleDir := filepath.Join(cacheParent, hex+".tmp-stale")
+	otherStaleDir := filepath.Join(cacheParent, "0000000000000000000000000000000000000000000000000000000000000000.tmp-stale")
+	freshDir := filepath.Join(cacheParent, hex+".tmp-fresh")
+	for _, dir := range []string{staleDir, otherStaleDir, freshDir} {
+		makePartialTempDir(t, dir)
+	}
+	staleAge := time.Now().Add(-20 * time.Minute)
+	for _, dir := range []string{staleDir, otherStaleDir} {
+		err = os.Chtimes(dir, staleAge, staleAge)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, _, err = assembleImageLayersCached(t.Context(), manifest, configJSON, stageDir, testManifestDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{staleDir, otherStaleDir} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("stale temp dir %s stat err = %v, want swept", dir, err)
+		}
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Errorf("fresh temp dir was swept: %v", err)
 	}
 }
