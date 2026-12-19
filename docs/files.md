@@ -40,11 +40,16 @@ it directly, the CLI calls it before submit, the daemon calls it at
 start. Storage underneath is a chunk store, and the client shape is
 unchanged:
 
-- Split. The store splits files into 256KB chunks. The wire stays
-  monolithic OCI for compat; chunking lives in the store and sync
-  layer transparently.
-- Hash. Each chunk hashed with sha256; the root hash is the file
-  digest carried in the spec.
+- Split. Push sends one monolithic OCI blob: the whole file in a
+  single upload, no chunking on the wire. Chunking is a sync-layer
+  concern: peer sync splits raw content into 256KB chunks locally
+  and publishes an alias manifest binding the content digest to
+  the chunk root, so later syncs move and resume per chunk.
+- Hash. The digest an artifact carries is sha256 over the whole
+  file bytes. Each chunk is likewise sha256-addressed, and the
+  chunk root is sha256 over the joined chunk hex digests; a
+  chunked fetch proves the assembled chunks hash back to the
+  carried digest before anything publishes.
 - Resume. Store and sync resume at chunk granularity; each
   received chunk verifies against its hash before use.
 - Compat. The manifest tag still derives from the blob hex, so sync
@@ -110,8 +115,12 @@ endpoint shapes live in docs/ipc.md.
 
 Size, secrets, garbage: documented, not solved
 
-- Size. No cap. The journal is protected structurally (digests
-  only), so store growth is disk planning. The distribution
+- Size. Capped per layer, not unbounded: one blob upload caps at
+  32 GiB on the wire and streams to disk in the daemon; bytes held
+  fully in RAM cap at 32 MiB (raw reads), so large files sync as
+  chunks and never sit resident; staged files cap at 32 GiB total
+  per workload. The journal stays pointers-only either way. Store
+  growth inside those caps is disk planning. The distribution
   doctrine still applies to large models: stage at the depot, pre-warm
   while charging, stagger rollouts (docs/deployment.md).
 - Secrets. Blobs replicate in plaintext to every node over peer
