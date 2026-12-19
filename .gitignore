@@ -11,6 +11,12 @@ coverage.out
 
 # Editor configs
 .zed/
+.vscode/
+.idea/
+*.swp
+
+# Build output
+dist/
 
 # Temp files folder
 .temp

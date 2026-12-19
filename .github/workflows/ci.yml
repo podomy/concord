@@ -6,22 +6,54 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: true
 
-      - run: go mod tidy
+      # CI spells the gate out (tidy + ratchet + lint + fmt + test) instead
+      # of running the full go run ./check/: the full check/ gate is the
+      # local pre-commit gate whose staged-tree and status-snapshot
+      # semantics need a staged worktree, and re-running it here would
+      # duplicate these steps including the slow full test pass. Its
+      # ratchet-only mode (go run ./check/ -ratchet, step below) needs no
+      # staged tree, so CI runs that directly.
+      - name: Check go mod tidy
+        run: |
+          go mod tidy
+          git diff --exit-code
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            exit 1
+          fi
+
+      - name: Check inline-if ratchet
+        run: go run ./check/ -ratchet
 
       - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.14.0
+
+      - name: Check formatting
+        run: |
+          set +e
+          out=$(golangci-lint fmt --diff ./...)
+          code=$?
+          set -e
+          if [ -n "$out" ]; then
+            echo "$out"
+          fi
+          exit "$code"
 
       - run: go test -coverprofile=coverage.out -covermode=atomic ./...
 
@@ -31,10 +63,26 @@ jobs:
           name: coverage
           path: coverage.out
 
+  race:
+    name: Race Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test concurrency-heavy packages with race detector
+        run: go test -race ./internal/dataplane/... ./internal/peersync/... ./internal/reconciler/... ./internal/runtime/... ./internal/transport/... ./internal/peerdiscovery/...
+
   build:
     name: Build Binaries
-    needs: verify
+    needs: [verify, race]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         include:
@@ -60,7 +108,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: true
 
       # Pure Go since the libcontainer nsexec shim was deleted: no C

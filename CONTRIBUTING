@@ -24,8 +24,9 @@ Prerequisites  Go >=1.26.3 and golangci-lint v2.14.0
 +               Install: https://golangci-lint.run/welcome/install/
 
 1. Build        go build ./cmd/concord
-2. Verify       go run ./check/   # tidy + golangci-lint fmt (gofumpt/goimports @.golangci.yml:7) + goheader fix + golangci-lint run + go test + git diff --exit-code
+2. Verify       go run ./check/   # tidy + golangci-lint fmt (gofumpt/goimports @.golangci.yml:7) + goheader fix + golangci-lint run + non-test inline-if ratchet (AST, check/) + go test + git status --porcelain compare (stage everything first; unstaged or untracked changes fail fast)
 3. Test         go test ./...   # already in verify
+                Some tests skip without root or a user namespace (bridge/netlink, sandbox); run them with sudo where the host allows it. CI also runs the inline-if ratchet standalone (go run ./check/ -ratchet) in its verify job and go test -race on the concurrency-heavy packages (dataplane, peersync, reconciler, runtime, transport, peerdiscovery) in a separate job.
 4. Pick an area in the code or a bug reported by email
 
 Local check, not a step: git config core.hooksPath .githooks runs the

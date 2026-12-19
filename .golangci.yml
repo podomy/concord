@@ -10,7 +10,10 @@ formatters:
   settings:
     gofumpt:
       module-path: github.com/podomy/concord
-      extra-rules: true
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
     goimports:
       local-prefixes:
         - github.com/podomy/concord
@@ -133,7 +136,7 @@ linters:
       toolchain-forbidden: false
       tool-forbidden: false
       go-debug-forbidden: true
-      go-version-pattern: ^1\.2[5-9](\.\d+)?$
+      go-version-pattern: ^1\.26(\.\d+)?$
       check-module-path: true
     nestif:
       min-complexity: 4
