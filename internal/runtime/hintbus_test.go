@@ -219,6 +219,89 @@ func TestStartHintBusEmptyDisables(t *testing.T) {
 	journalview.ClearHintObserver()
 }
 
+// With Secure DDS configured, a DDS construction failure fails
+// startup instead of degrading to ticker-only hints.
+func TestAttachHintBusSecureFailureIsFatal(t *testing.T) {
+	t.Parallel()
+
+	var bg sync.WaitGroup
+	hintCh, _, _, err := attachHintBus(
+		context.Background(),
+		logs.NewNop(),
+		uuid.New(),
+		nil,
+		"",
+		missingSecureConfig(t),
+		&bg,
+	)
+	if err == nil {
+		t.Fatal("expected fatal error for secure hint bus with missing files")
+	}
+	if hintCh != nil {
+		t.Fatal("fatal secure failure returned a hint channel")
+	}
+	bg.Wait()
+	journalview.ClearHintObserver()
+}
+
+// TestCheckSecurePrefixCollision pins the per-plane GUID collision
+// rule: only two secure planes deriving the same prefix collide.
+// Distinct prefixes, or either plane not secure, pass startup.
+func TestCheckSecurePrefixCollision(t *testing.T) {
+	t.Parallel()
+
+	var prefixA, prefixB [12]byte
+
+	prefixA[0] = 0xA1
+	prefixB[0] = 0xB2
+
+	cases := []struct {
+		name            string
+		hintPrefix      [12]byte
+		hintSecure      bool
+		discoveryPrefix [12]byte
+		discoverySecure bool
+		wantCollision   bool
+	}{
+		{name: "both secure same prefix", hintPrefix: prefixA, hintSecure: true, discoveryPrefix: prefixA, discoverySecure: true, wantCollision: true},
+		{name: "both secure different prefixes", hintPrefix: prefixA, hintSecure: true, discoveryPrefix: prefixB, discoverySecure: true},
+		{name: "hint secure only", hintPrefix: prefixA, hintSecure: true, discoveryPrefix: prefixA},
+		{name: "discovery secure only", hintPrefix: prefixA, discoveryPrefix: prefixA, discoverySecure: true},
+		{name: "neither secure", hintPrefix: prefixA, discoveryPrefix: prefixA},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := checkSecurePrefixCollision(tc.hintPrefix, tc.hintSecure, tc.discoveryPrefix, tc.discoverySecure)
+			if tc.wantCollision {
+				if !errors.Is(err, errSecureGUIDPrefixCollision) {
+					t.Fatalf("collision error = %v, want wrapped errSecureGUIDPrefixCollision", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected collision error: %v", err)
+			}
+		})
+	}
+}
+
+// TestSecureGUIDPrefixOfNonSecureBackends pins the unset side of the
+// prefix reader: nil and non-DDS backends carry no secure prefix, so
+// they can never collide. The secure side is pinned in the dds
+// package by TestSecureGUIDPrefixAccessor.
+func TestSecureGUIDPrefixOfNonSecureBackends(t *testing.T) {
+	t.Parallel()
+
+	if _, ok := secureGUIDPrefixOf(nil); ok {
+		t.Fatalf("nil backend reported a secure prefix")
+	}
+
+	if _, ok := secureGUIDPrefixOf(&stubBackend{}); ok {
+		t.Fatalf("non-DDS backend reported a secure prefix")
+	}
+}
+
 // TestOpenHintMQTTBackendBadBroker fails fast on an invalid broker URL
 // instead of hanging the daemon on dial.
 func TestOpenHintMQTTBackendBadBroker(t *testing.T) {

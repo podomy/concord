@@ -31,16 +31,66 @@ func FirstAnchorHost(anchors []nodepackage.AnchorEntry) string {
 	return ""
 }
 
-// OpenDDSBackend opens one DDS backend scoped to localhost, plus anchor
-// unicast when anchors exist. Discovery is scoped the same way for every
-// caller so all planes meet the same peers.
-func OpenDDSBackend(ctx context.Context, participant string, anchors []nodepackage.AnchorEntry) (bus.Backend, error) {
+// DDSPlane names one of the daemon's two DDS backends. The planes
+// are separate backends, so each needs its own identity cert: two
+// PeerConfigs sharing one cert derive the same GUID prefix and
+// collide.
+type DDSPlane int
+
+// DDS planes, one per daemon backend.
+const (
+	// DDSPlaneDiscovery is the dataplane discovery backend.
+	DDSPlaneDiscovery DDSPlane = iota
+	// DDSPlaneHint is the pull-hint backend.
+	DDSPlaneHint
+)
+
+// SecurityForPlane maps the daemon Secure DDS config to one plane's
+// DDS security config. A nil or disabled config yields the zero
+// config (tolerance, byte-identical to today). Otherwise the plane
+// gets its own cert/key pair and the shared CA, governance,
+// permissions, and CRL paths; the single shared CA fills both the
+// identity-CA and permissions-CA slots.
+func SecurityForPlane(config *nodepackage.DDSSecurityConfig, plane DDSPlane) bus.DDSSecurityConfig {
+	if !config.Active() {
+		return bus.DDSSecurityConfig{}
+	}
+	crt, key := config.CertPath, config.KeyPath
+	if plane == DDSPlaneHint {
+		crt, key = config.HintCertPath, config.HintKeyPath
+	}
+	return bus.DDSSecurityConfig{
+		Enabled:                 true,
+		IdentityCertificatePath: crt,
+		IdentityPrivateKeyPath:  key,
+		IdentityCAPath:          config.IdentityCAPath,
+		PermissionsCAPath:       config.IdentityCAPath,
+		GovernancePath:          config.GovernancePath,
+		PermissionsDocumentPath: config.PermissionsDocumentPath,
+		CRLPath:                 config.CRLPath,
+	}
+}
+
+// buildDDSOpenConfig builds the PeerConfig every daemon DDS backend
+// opens with: localhost scope, anchor unicast when anchors exist,
+// and the caller's per-plane security config.
+func buildDDSOpenConfig(anchors []nodepackage.AnchorEntry, security bus.DDSSecurityConfig) bus.DDSConfig {
 	cfg := bus.DefaultDDSConfig()
 	cfg.Range = bus.DiscoveryRangeLocalhost
+	cfg.Security = security
 	host := FirstAnchorHost(anchors)
 	if host != "" {
 		cfg.PeerAddress = host
 	}
+	return cfg
+}
+
+// OpenDDSBackend opens one DDS backend scoped to localhost, plus anchor
+// unicast when anchors exist. Discovery is scoped the same way for every
+// caller so all planes meet the same peers. Security is the caller's
+// per-plane config (see SecurityForPlane); zero keeps tolerance mode.
+func OpenDDSBackend(ctx context.Context, participant string, anchors []nodepackage.AnchorEntry, security bus.DDSSecurityConfig) (bus.Backend, error) {
+	cfg := buildDDSOpenConfig(anchors, security)
 	info := bus.DiscoveryInfo{
 		ParticipantName: participant,
 		DomainID:        cfg.DomainID,

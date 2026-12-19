@@ -54,6 +54,10 @@ type RouterConfig = dataplane.RouterConfig
 // DDSConfig configures one DDS backend.
 type DDSConfig = dds.PeerConfig
 
+// DDSSecurityConfig carries Secure DDS material for one DDS backend.
+// The zero value is disabled tolerance mode.
+type DDSSecurityConfig = dds.SecurityConfig
+
 // MQTTConfig configures one MQTT backend.
 type MQTTConfig = mqtt.MqttConfig
 

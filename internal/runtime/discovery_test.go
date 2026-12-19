@@ -122,6 +122,49 @@ func TestCollectBusCandidatesEmpty(t *testing.T) {
 	}
 }
 
+// missingSecureConfig returns an enabled Secure DDS config whose
+// files do not exist, so backend construction fails before any join.
+func missingSecureConfig(t *testing.T) *node.DDSSecurityConfig {
+	t.Helper()
+
+	dir := t.TempDir()
+	missing := func(name string) string {
+		return filepath.Join(dir, name)
+	}
+	return &node.DDSSecurityConfig{
+		Enabled:                 true,
+		CertPath:                missing("discovery-cert.pem"),
+		KeyPath:                 missing("discovery-key.pem"),
+		HintCertPath:            missing("hint-cert.pem"),
+		HintKeyPath:             missing("hint-key.pem"),
+		IdentityCAPath:          missing("ca.pem"),
+		GovernancePath:          missing("governance.xml"),
+		PermissionsDocumentPath: missing("permissions.xml"),
+	}
+}
+
+// With Secure DDS configured, a DDS construction failure fails
+// startup instead of degrading to no DDS candidates.
+func TestAttachBusDiscoverySecureFailureIsFatal(t *testing.T) {
+	t.Parallel()
+
+	sources, _, err := attachBusDiscovery(
+		context.Background(),
+		logs.NewNop(),
+		uuid.New(),
+		nil,
+		"",
+		missingSecureConfig(t),
+		netip.MustParseAddrPort("127.0.0.1:7946"),
+	)
+	if err == nil {
+		t.Fatal("expected fatal error for secure discovery with missing files")
+	}
+	if len(sources) != 0 {
+		t.Fatalf("sources = %d, want none on fatal secure failure", len(sources))
+	}
+}
+
 // attachBusDiscovery with no broker attaches the DDS source only; an
 // invalid broker degrades the MQTT source without failing the round.
 // Both use the loopback DDS backend, so the test needs no fleet.
@@ -132,13 +175,19 @@ func TestAttachBusDiscoveryBrokerHandling(t *testing.T) {
 	self := uuid.New()
 	selfAddr := netip.MustParseAddrPort("127.0.0.1:7946")
 
-	sources, cleanup := attachBusDiscovery(ctx, logs.NewNop(), self, nil, "", selfAddr)
+	sources, cleanup, err := attachBusDiscovery(ctx, logs.NewNop(), self, nil, "", nil, selfAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(cleanup)
 	if len(sources) != 1 {
 		t.Fatalf("sources = %d, want 1 (DDS only)", len(sources))
 	}
 
-	sources, cleanup = attachBusDiscovery(ctx, logs.NewNop(), self, nil, "  ", selfAddr)
+	sources, cleanup, err = attachBusDiscovery(ctx, logs.NewNop(), self, nil, "  ", nil, selfAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(cleanup)
 	if len(sources) != 1 {
 		t.Fatalf("sources = %d, want 1 (bad broker degrades MQTT)", len(sources))

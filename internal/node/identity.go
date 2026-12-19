@@ -45,6 +45,121 @@ type NodeConfig struct {
 	// keeps the MQTT source off. Provisioned with concord
 	// --mqtt-broker.
 	MQTTBroker string `json:"mqtt_broker,omitempty"`
+	// DDSSecurity is the optional Secure DDS material for the two DDS
+	// planes (hint bus and discovery bus). Nil or disabled keeps
+	// today's tolerance behavior byte-identical: no material is read
+	// and no gate changes. Provisioned with the concord
+	// --dds-security-* flags.
+	DDSSecurity *DDSSecurityConfig `json:"dds_security,omitempty"`
+}
+
+// DDSSecurityConfig carries Secure DDS file paths for one node.
+//
+// The hint bus and the discovery bus are separate DDS backends, and a
+// PeerConfig is per-backend: two backends built from configs that
+// share one identity certificate derive the same cert-derived GUID
+// prefix and collide on the wire. Each plane therefore carries its
+// own cert/key pair (discovery: CertPath/KeyPath, hint:
+// HintCertPath/HintKeyPath) while the CA, governance, permissions,
+// and CRL paths stay shared. Both pairs are required explicitly when
+// security is in effect: there is no defaulting of the hint pair to
+// the discovery pair, because silently reusing one cert for both
+// planes is exactly the collision footgun. Naming the same file for
+// both planes twice is the operator's visible choice, never a
+// fallback the config applies on its own.
+//
+// Provisioning is all-or-nothing for the required set: once any
+// security field is set, CertPath, KeyPath, HintCertPath,
+// HintKeyPath, IdentityCAPath, GovernancePath, and
+// PermissionsDocumentPath must all be set (CRLPath stays optional).
+// The first provisioning must therefore pass every required path in
+// one invocation; later single-field updates (for example rotating
+// one cert) work because they edit an already-complete stored
+// config. Clearing security back to disabled likewise clears every
+// path together. Enabled is derived at provisioning time as "both
+// cert/key pairs are set" and stored so a hand-edited file states
+// its intent plainly; a complete path set with Enabled false is
+// rejected rather than treated as inert.
+type DDSSecurityConfig struct {
+	// Enabled turns Secure DDS on for both planes. Provisioning sets
+	// it exactly when both cert/key pairs are set.
+	Enabled bool `json:"enabled,omitempty"`
+	// CertPath is the discovery-plane identity certificate PEM file.
+	CertPath string `json:"cert_path,omitempty"`
+	// KeyPath is the discovery-plane identity private key PEM file.
+	KeyPath string `json:"key_path,omitempty"`
+	// HintCertPath is the hint-plane identity certificate PEM file.
+	// It must be its own identity, distinct from CertPath: sharing
+	// one cert across planes collides the GUID prefix.
+	HintCertPath string `json:"hint_cert_path,omitempty"`
+	// HintKeyPath is the hint-plane identity private key PEM file.
+	HintKeyPath string `json:"hint_key_path,omitempty"`
+	// IdentityCAPath is the shared CA certificate file. It fills
+	// both the identity-CA and permissions-CA slots of the DDS
+	// security config (a single-CA daemon deployment); split-CA
+	// deployments are not exposed at the daemon level.
+	IdentityCAPath string `json:"identity_ca_path,omitempty"`
+	// GovernancePath is the signed governance document file, shared
+	// by both planes.
+	GovernancePath string `json:"governance_path,omitempty"`
+	// PermissionsDocumentPath is the signed permissions document
+	// file, shared by both planes.
+	PermissionsDocumentPath string `json:"permissions_document_path,omitempty"`
+	// CRLPath is the optional revocation list file, shared by both
+	// planes. Empty enforces no revocation.
+	CRLPath string `json:"crl_path,omitempty"`
+}
+
+// Active reports whether Secure DDS is configured on: the config is
+// present and Enabled. A nil or disabled config keeps tolerance mode.
+func (c *DDSSecurityConfig) Active() bool {
+	return c != nil && c.Enabled
+}
+
+// validate reports whether c is a complete security config or an
+// untouched one. Nil and all-zero configs are valid (tolerance mode).
+// Any set field - Enabled or any path - requires the full required
+// set: both cert/key pairs (explicit, never defaulted across planes)
+// plus the shared CA, governance, and permissions paths. CRLPath is
+// optional and never required. A complete path set with Enabled
+// false is rejected: stored paths are never inert leftovers.
+func (c *DDSSecurityConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	// Required paths for a complete config, by JSON field name. The
+	// CRL is tracked for any-set below but never required.
+	required := []struct {
+		name  string
+		value string
+	}{
+		{"cert_path", c.CertPath},
+		{"key_path", c.KeyPath},
+		{"hint_cert_path", c.HintCertPath},
+		{"hint_key_path", c.HintKeyPath},
+		{"identity_ca_path", c.IdentityCAPath},
+		{"governance_path", c.GovernancePath},
+		{"permissions_document_path", c.PermissionsDocumentPath},
+	}
+	anySet := c.Enabled || c.CRLPath != ""
+	var missing []string
+	for _, field := range required {
+		if field.value != "" {
+			anySet = true
+		} else {
+			missing = append(missing, field.name)
+		}
+	}
+	if !anySet {
+		return nil
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("dds security incomplete: missing %v: provision the discovery and hint cert/key pairs plus the CA, governance, and permissions paths together, or clear every dds security path", missing)
+	}
+	if !c.Enabled {
+		return errors.New("dds security paths are set but enabled is false: provision the complete set with enabled set (the --dds-security-* flags derive it), or clear every dds security path") //nolint:wrapcheck // plain sentinel, no wrap target
+	}
+	return nil
 }
 
 // AnchorEntry is one rendezvous anchor: a stable reachable address plus
@@ -173,6 +288,10 @@ func decodeNodeConfig(reader io.Reader) (*NodeConfig, error) {
 	if config.ID == uuid.Nil {
 		return nil, errors.New("node config carries no identity") //nolint:wrapcheck // plain sentinel, no wrap target
 	}
+	err = config.DDSSecurity.validate()
+	if err != nil {
+		return nil, fmt.Errorf("decode node config: %w", err)
+	}
 
 	return &config, nil
 }
@@ -184,6 +303,10 @@ func validateNodeConfig(config *NodeConfig) error {
 	}
 	if config.ID == uuid.Nil {
 		return errors.New("node config carries no identity") //nolint:wrapcheck // plain sentinel, no wrap target
+	}
+	err := config.DDSSecurity.validate()
+	if err != nil {
+		return fmt.Errorf("validate node config: %w", err)
 	}
 	return nil
 }
