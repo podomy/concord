@@ -1286,7 +1286,9 @@ func TestReadSubscribeAckBoundsBuffer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	got, buffered, dropped, err := readSubscribeAck(ctx, client, Version5, 9)
+	buf := &resumeBuffer{}
+
+	got, err := readSubscribeAck(ctx, client, Version5, 9, buf)
 	if err != nil {
 		t.Fatalf("read subscribe ack: %v", err)
 	}
@@ -1295,12 +1297,212 @@ func TestReadSubscribeAckBoundsBuffer(t *testing.T) {
 		t.Fatalf("suback id = %d, want 9", got)
 	}
 
-	if len(buffered) != maxNetQueue {
-		t.Fatalf("buffered = %d, want capped %d", len(buffered), maxNetQueue)
+	if len(buf.held) != maxNetQueue {
+		t.Fatalf("buffered = %d, want capped %d", len(buf.held), maxNetQueue)
 	}
 
-	if dropped != 100 {
-		t.Fatalf("dropped = %d, want 100 counted", dropped)
+	if buf.dropped != 100 {
+		t.Fatalf("dropped = %d, want 100 counted", buf.dropped)
+	}
+}
+
+// TestResumeBufferByteCapCumulative proves the byte bound applies
+// across the whole buffer, not per packet or per subscribe.
+func TestResumeBufferByteCapCumulative(t *testing.T) {
+	t.Parallel()
+
+	buf := &resumeBuffer{}
+	packet := make([]byte, 8<<20)
+
+	for range 40 {
+		buf.admitPacket(packet)
+	}
+
+	wantHeld := maxQueuedBytes / (8 << 20)
+
+	if len(buf.held) != wantHeld {
+		t.Fatalf("held = %d, want byte-capped %d", len(buf.held), wantHeld)
+	}
+
+	if buf.bytes != maxQueuedBytes {
+		t.Fatalf("bytes = %d, want capped %d", buf.bytes, maxQueuedBytes)
+	}
+
+	if buf.dropped != 40-wantHeld {
+		t.Fatalf("dropped = %d, want %d counted past byte cap", buf.dropped, 40-wantHeld)
+	}
+}
+
+// floodResumeSubscribePeer answers subscribes on server, flooding
+// perSub packets before each SUBACK.
+func floodResumeSubscribePeer(t *testing.T, server net.Conn, subscribes, perSub int) {
+	t.Helper()
+
+	for range subscribes {
+		subPacket, err := readPacket(server)
+		if err != nil {
+			t.Logf("peer read subscribe: %v", err)
+
+			return
+		}
+
+		for range perSub {
+			packet, err := EncodePublish(Version5, "concord/0/rt/a", 0, 0, false, Properties{}, []byte{0x01})
+			if err != nil {
+				t.Logf("peer encode: %v", err)
+
+				return
+			}
+
+			if err := writePacket(server, packet); err != nil {
+				return
+			}
+		}
+
+		if !serveSubAck(server, Version5, subPacket, 0x00) {
+			return
+		}
+	}
+}
+
+// TestResubscribeAllCumulativeBound proves mid-resume floods are
+// bounded cumulatively across filters: two subscribes flooding 700
+// packets each hold at most maxNetQueue total, not per filter.
+func TestResubscribeAllCumulativeBound(t *testing.T) {
+	t.Parallel()
+
+	client, server := net.Pipe()
+
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Logf("client close: %v", err)
+		}
+
+		if err := server.Close(); err != nil {
+			t.Logf("server close: %v", err)
+		}
+	})
+
+	conn := &netConn{
+		version:  Version5,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+	}
+
+	go floodResumeSubscribePeer(t, server, 2, 700)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	buf := &resumeBuffer{}
+	filters := map[string]byte{"concord/0/rt/#": 0, "concord/0/sdp/#": 0}
+
+	err := conn.resubscribeAll(ctx, client, filters, buf)
+	if err != nil {
+		t.Fatalf("resubscribe all: %v", err)
+	}
+
+	if len(buf.held) != maxNetQueue {
+		t.Fatalf("held = %d, want cumulative cap %d across filters", len(buf.held), maxNetQueue)
+	}
+
+	if want := 1400 - maxNetQueue; buf.dropped != want {
+		t.Fatalf("dropped = %d, want %d counted past cumulative cap", buf.dropped, want)
+	}
+
+	if buf.bytes > maxQueuedBytes {
+		t.Fatalf("bytes = %d, want <= cap %d", buf.bytes, maxQueuedBytes)
+	}
+}
+
+// TestRegisterInflightDuringResumeRejected proves registration
+// during a resume registers nothing (no stranded inflight), and
+// the wait-retry helper registers once the resume ends.
+func TestRegisterInflightDuringResumeRejected(t *testing.T) {
+	t.Parallel()
+
+	conn := &netConn{
+		version:  Version5,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+	}
+	conn.setResuming(true)
+
+	_, _, err := conn.registerInflight(7, "concord/0/rt/a", 1, false, []byte{0x01}, Properties{})
+	if !errors.Is(err, errResumeInProgress) {
+		t.Fatalf("register during resume err = %v, want errResumeInProgress", err)
+	}
+
+	conn.mu.Lock()
+	inflightLen := len(conn.inflight)
+	waitersLen := len(conn.waiters)
+	conn.mu.Unlock()
+
+	if inflightLen != 0 || waitersLen != 0 {
+		t.Fatalf("register during resume stranded inflight=%d waiters=%d, want 0/0", inflightLen, waitersLen)
+	}
+
+	type registerResult struct {
+		cleanup func()
+		err     error
+	}
+
+	done := make(chan registerResult, 1)
+
+	go func() {
+		_, cleanup, rerr := conn.registerInflightWithResumeWait(context.Background(), 7, "concord/0/rt/a", 1, false, []byte{0x01}, Properties{})
+		done <- registerResult{cleanup: cleanup, err: rerr}
+	}()
+
+	// Let the helper fail its first registration and park in
+	// waitResume, then end the resume: the retry must register.
+	time.Sleep(50 * time.Millisecond)
+	conn.setResuming(false)
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("wait-retry register: %v", res.err)
+		}
+
+		defer res.cleanup()
+	case <-time.After(5 * time.Second):
+		t.Fatalf("wait-retry register never returned after resume ended")
+	}
+
+	conn.mu.Lock()
+	_, kept := conn.inflight[7]
+	conn.mu.Unlock()
+
+	if !kept {
+		t.Fatalf("retry after resume did not register inflight")
+	}
+}
+
+// TestSubscribeOnceDuringResumeRejected proves subscribe waiter
+// registration during a resume registers no waiter.
+func TestSubscribeOnceDuringResumeRejected(t *testing.T) {
+	t.Parallel()
+
+	conn := &netConn{
+		version:  Version5,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+		filters:  make(map[string]byte),
+	}
+	conn.setResuming(true)
+
+	err := conn.subscribeOnce(context.Background(), "concord/0/rt/#", 0)
+	if !errors.Is(err, errResumeInProgress) {
+		t.Fatalf("subscribeOnce during resume err = %v, want errResumeInProgress", err)
+	}
+
+	conn.mu.Lock()
+	waitersLen := len(conn.waiters)
+	conn.mu.Unlock()
+
+	if waitersLen != 0 {
+		t.Fatalf("subscribeOnce during resume stranded %d waiters, want 0", waitersLen)
 	}
 }
 
@@ -1802,5 +2004,455 @@ func TestCloseZeroesSecrets(t *testing.T) {
 	}
 	if conn.connect.Username != "fleet" {
 		t.Fatalf("username = %q, want fleet (only secrets are wiped)", conn.connect.Username)
+	}
+}
+
+// errFakeHalfWrite marks the scripted partial-write failure.
+var errFakeHalfWrite = errors.New("mqtt test: half write then error")
+
+// halfWriteConn is a fake socket whose first write accepts a prefix
+// then fails, recording only accepted bytes.
+type halfWriteConn struct {
+	mu        sync.Mutex
+	calls     int
+	accepted  []byte
+	closed    bool
+	zeroFirst bool
+}
+
+// Write records the accepted prefix; the first call fails halfway
+// (or at zero bytes when zeroFirst is set).
+func (c *halfWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.calls++
+
+	if c.calls == 1 && c.zeroFirst {
+		return 0, fmt.Errorf("mqtt test: half write: %w", errFakeHalfWrite)
+	}
+
+	if c.calls == 1 {
+		n := min(3, len(p))
+
+		c.accepted = append(c.accepted, p[:n]...)
+
+		return n, fmt.Errorf("mqtt test: half write: %w", errFakeHalfWrite)
+	}
+
+	c.accepted = append(c.accepted, p...)
+
+	return len(p), nil
+}
+
+// Read is unsupported for the fake socket.
+func (c *halfWriteConn) Read([]byte) (int, error) { return 0, io.EOF }
+
+// Close marks the fake socket closed.
+func (c *halfWriteConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+
+	return nil
+}
+
+// LocalAddr is unsupported for the fake socket.
+func (c *halfWriteConn) LocalAddr() net.Addr { return nil }
+
+// RemoteAddr is unsupported for the fake socket.
+func (c *halfWriteConn) RemoteAddr() net.Addr { return nil }
+
+// SetDeadline is a no-op for the fake socket.
+func (c *halfWriteConn) SetDeadline(time.Time) error { return nil }
+
+// SetReadDeadline is a no-op for the fake socket.
+func (c *halfWriteConn) SetReadDeadline(time.Time) error { return nil }
+
+// SetWriteDeadline is a no-op for the fake socket.
+func (c *halfWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+// snapshot returns the fake call count, accepted bytes, and close bit.
+func (c *halfWriteConn) snapshot() (int, []byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.calls, append([]byte(nil), c.accepted...), c.closed
+}
+
+// newHalfWriteNetConn builds a hand-rolled session over fake.
+func newHalfWriteNetConn(fake *halfWriteConn) *netConn {
+	conn := &netConn{
+		version:  Version5,
+		conn:     fake,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+		qos2recv: make(map[uint16]struct{}),
+		filters:  make(map[string]byte),
+		pingStop: make(chan struct{}),
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+
+	stop := func() {}
+	conn.stop = stop
+
+	return conn
+}
+
+// TestPartialWriteNeverResendsWholePacket proves a half-written
+// packet is never resent whole on the same socket: the socket is
+// closed for reconnect replay instead, and no second copy lands.
+func TestPartialWriteNeverResendsWholePacket(t *testing.T) {
+	t.Parallel()
+
+	fake := &halfWriteConn{}
+	conn := newHalfWriteNetConn(fake)
+
+	err := conn.Publish(context.Background(), "concord/0/rt/a", 0, false, []byte{0x01, 0x02, 0x03, 0x04, 0x05}, Properties{})
+	if err == nil {
+		t.Fatalf("publish over half-writing socket succeeded, want error")
+	}
+
+	calls, accepted, closed := fake.snapshot()
+
+	if calls != 1 {
+		t.Fatalf("write calls = %d, want 1: whole packet must never resend on same socket", calls)
+	}
+
+	if len(accepted) != 3 {
+		t.Fatalf("accepted bytes = %d, want only the 3-byte partial prefix", len(accepted))
+	}
+
+	if !closed {
+		t.Fatalf("socket left open after partial write, want fatal close for reconnect")
+	}
+}
+
+// TestZeroWriteRetryRecovers proves a failure before any byte
+// reached the wire may retry once on the same socket.
+func TestZeroWriteRetryRecovers(t *testing.T) {
+	t.Parallel()
+
+	fake := &halfWriteConn{zeroFirst: true}
+	conn := newHalfWriteNetConn(fake)
+
+	err := conn.Publish(context.Background(), "concord/0/rt/a", 0, false, []byte{0x01}, Properties{})
+	if err != nil {
+		t.Fatalf("publish after zero-byte failure then retry: %v", err)
+	}
+
+	calls, _, closed := fake.snapshot()
+
+	if calls != 2 {
+		t.Fatalf("write calls = %d, want 2 (zero-byte fail plus retry)", calls)
+	}
+
+	if closed {
+		t.Fatalf("socket closed after recovered zero-byte write, want open")
+	}
+}
+
+// serveGatedResumePeer runs the fresh-socket side of a scripted
+// resume: it holds the SUBACK until released, then reports the
+// first publish packet it receives.
+func serveGatedResumePeer(server net.Conn, subscribeSeen chan<- struct{}, releaseSubAck <-chan struct{}, publishSeen chan<- []byte) {
+	packet, err := readPacket(server)
+	if err != nil {
+		return
+	}
+
+	id, err := subscribeID(packet)
+	if err != nil {
+		return
+	}
+
+	subscribeSeen <- struct{}{}
+	<-releaseSubAck
+
+	ack := []byte{packetSubAck << 4, 0x04, byte(id >> 8), byte(id), 0x00, 0x00} //nolint:gosec // G115: packet id halves always fit in one byte
+	err = writePacket(server, ack)
+	if err != nil {
+		return
+	}
+
+	for {
+		next, err := readPacket(server)
+		if err != nil {
+			return
+		}
+
+		if len(next) > 0 && next[0]>>4 == packetPublish {
+			publishSeen <- next
+
+			return
+		}
+	}
+}
+
+// TestPublishDuringResumeUsesFreshSocket proves a publish issued
+// while a scripted resubscribe is in progress gates until the swap
+// and then lands on the fresh socket, never the stale one.
+func TestPublishDuringResumeUsesFreshSocket(t *testing.T) {
+	t.Parallel()
+
+	oldClient, oldServer := net.Pipe()
+	newClient, newServer := net.Pipe()
+
+	defer func() {
+		if err := oldServer.Close(); err != nil {
+			t.Logf("close old server: %v", err)
+		}
+
+		if err := newServer.Close(); err != nil {
+			t.Logf("close new server: %v", err)
+		}
+	}()
+
+	conn := &netConn{
+		version:  Version5,
+		conn:     oldClient,
+		waiters:  make(map[uint16]chan error),
+		inflight: make(map[uint16]pendingPublish),
+		qos2recv: make(map[uint16]struct{}),
+		filters:  map[string]byte{"concord/0/rt/#": 0},
+		pingStop: make(chan struct{}),
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+	conn.stop = func() {}
+
+	subscribeSeen := make(chan struct{}, 1)
+	releaseSubAck := make(chan struct{})
+	publishSeen := make(chan []byte, 1)
+
+	go serveGatedResumePeer(newServer, subscribeSeen, releaseSubAck, publishSeen)
+
+	resumeErr := make(chan error, 1)
+
+	go func() {
+		resumeErr <- conn.resume(context.Background(), newClient)
+	}()
+
+	select {
+	case <-subscribeSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("resume never reached scripted resubscribe")
+	}
+
+	publishErr := make(chan error, 1)
+
+	go func() {
+		publishErr <- conn.Publish(context.Background(), "concord/0/rt/a", 0, false, []byte{0x09}, Properties{})
+	}()
+
+	select {
+	case err := <-publishErr:
+		t.Fatalf("publish completed during resume with err=%v, want gated until swap", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(releaseSubAck)
+
+	awaitGatedPublishPacket(t, publishSeen)
+	awaitErrResult(t, publishErr, "gated publish")
+	awaitErrResult(t, resumeErr, "resume")
+	assertSwappedToFresh(t, conn, newClient)
+}
+
+// awaitGatedPublishPacket waits for the gated publish on the fresh
+// socket and pins its topic.
+func awaitGatedPublishPacket(t *testing.T, publishSeen <-chan []byte) {
+	t.Helper()
+
+	select {
+	case packet := <-publishSeen:
+		decoded, _, err := DecodePublish(Version5, packet)
+		if err != nil {
+			t.Fatalf("decode gated publish: %v", err)
+		}
+
+		if decoded.Topic != "concord/0/rt/a" {
+			t.Fatalf("gated publish topic = %q, want fresh-socket publish", decoded.Topic)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("gated publish never landed on fresh socket")
+	}
+}
+
+// awaitErrResult waits for one error result or fails the test.
+func awaitErrResult(t *testing.T, result <-chan error, what string) {
+	t.Helper()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s never returned", what)
+	}
+}
+
+// assertSwappedToFresh pins the live socket to the fresh conn.
+func assertSwappedToFresh(t *testing.T, conn *netConn, fresh net.Conn) {
+	t.Helper()
+
+	conn.mu.Lock()
+	swapped := conn.conn == fresh
+	conn.mu.Unlock()
+
+	if !swapped {
+		t.Fatalf("socket never swapped to fresh conn")
+	}
+}
+
+// serveHeldConnect accepts one socket, reads CONNECT, then holds
+// the session without replying so the client handshake stays open.
+func serveHeldConnect(listener net.Listener, accepted chan<- net.Conn, connectSeen chan<- struct{}) {
+	raw, err := listener.Accept()
+	if err != nil {
+		return
+	}
+
+	accepted <- raw
+
+	_, err = readPacket(raw)
+	if err != nil {
+		return
+	}
+
+	connectSeen <- struct{}{}
+}
+
+// waitSessionClosed polls until Close marks the session closed.
+func waitSessionClosed(t *testing.T, conn *netConn, stopLife context.CancelFunc) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for !conn.snapshotClosed() {
+		if time.Now().After(deadline) {
+			stopLife()
+			t.Fatalf("close never marked the session closed")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestCloseDuringReconnectHandshake proves Close waits out an
+// in-progress reconnect handshake before wiping secrets, so the
+// redial replay never races the wipe.
+func TestCloseDuringReconnectHandshake(t *testing.T) {
+	t.Parallel()
+
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	defer func() {
+		if cerr := listener.Close(); cerr != nil {
+			t.Logf("listener close: %v", cerr)
+		}
+	}()
+
+	accepted := make(chan net.Conn, 1)
+	connectSeen := make(chan struct{}, 1)
+
+	go serveHeldConnect(listener, accepted, connectSeen)
+
+	conn, life, stopLife := newHeldHandshakeConn(t, listener.Addr().String())
+
+	reconnected := make(chan bool, 1)
+
+	go func() {
+		reconnected <- conn.reconnect(life)
+	}()
+
+	select {
+	case <-connectSeen:
+	case <-time.After(5 * time.Second):
+		stopLife()
+		t.Fatalf("reconnect handshake never sent CONNECT")
+	}
+
+	closeErr := make(chan error, 1)
+
+	go func() {
+		closeErr <- conn.Close()
+	}()
+
+	waitSessionClosed(t, conn, stopLife)
+
+	raw := <-accepted
+
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close held connack socket: %v", err)
+	}
+
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("close during reconnect: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("close never returned after handshake released")
+	}
+
+	select {
+	case alive := <-reconnected:
+		if alive {
+			t.Fatalf("reconnect resumed after close, want stopped")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("reconnect never returned after close")
+	}
+
+	assertPasswordCleared(t, conn)
+}
+
+// newHeldHandshakeConn builds a hand-rolled session pointed at addr
+// with a cancellable lifetime whose cancel is also the stop func.
+func newHeldHandshakeConn(t *testing.T, addr string) (*netConn, context.Context, context.CancelFunc) {
+	t.Helper()
+
+	endpoint, err := parseBrokerAddr("tcp://" + addr)
+	if err != nil {
+		t.Fatalf("parse endpoint: %v", err)
+	}
+
+	life, stopLife := context.WithCancel(context.Background())
+
+	conn := &netConn{
+		version:   Version5,
+		endpoint:  endpoint,
+		waiters:   make(map[uint16]chan error),
+		inflight:  make(map[uint16]pendingPublish),
+		qos2recv:  make(map[uint16]struct{}),
+		filters:   make(map[string]byte),
+		pingStop:  make(chan struct{}),
+		stop:      stopLife,
+		keepAlive: DefaultKeepAliveSecs,
+		connect: ConnectOptions{
+			Version:   Version5,
+			ClientID:  "close-race",
+			KeepAlive: DefaultKeepAliveSecs,
+			Username:  "fleet",
+			Password:  []byte("s3cret"),
+		},
+	}
+	conn.wake = sync.NewCond(&conn.mu)
+
+	return conn, life, stopLife
+}
+
+// assertPasswordCleared pins every password byte zeroed.
+func assertPasswordCleared(t *testing.T, conn *netConn) {
+	t.Helper()
+
+	for i, b := range conn.connect.Password {
+		if b != 0 {
+			t.Fatalf("password byte %d not cleared after close: %x", i, b)
+		}
 	}
 }

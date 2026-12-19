@@ -969,3 +969,186 @@ func assertConcurrentDrain(t *testing.T, client *ServiceClient, server *ServiceS
 		t.Fatalf("active must drain to 0, got %d", got)
 	}
 }
+
+// TestServiceFakeClockExpiryPurgedOnTakeAndComplete proves expired
+// state purges inside TakeRequest and CompleteCall using the stored
+// clock, without any explicit Expire poll.
+func TestServiceFakeClockExpiryPurgedOnTakeAndComplete(t *testing.T) {
+	t.Parallel()
+
+	clock := &serviceFakeClock{}
+	guid := serviceTestGUID()
+	timeout := NewDuration(0, 100000000)
+
+	server := NewServiceServer(clock.Now, false, nil)
+
+	err := server.EnqueueRequest(context.Background(), "/svc", guid, 1, timeout)
+	if err != nil {
+		t.Fatalf("enqueue expiring request: %v", err)
+	}
+
+	err = server.EnqueueRequest(context.Background(), "/svc", guid, 2, InfiniteDuration())
+	if err != nil {
+		t.Fatalf("enqueue live request: %v", err)
+	}
+
+	clock.Advance(200000000)
+
+	req, ok := server.TakeRequest()
+	if !ok {
+		t.Fatalf("take after expiry purge found nothing")
+	}
+
+	if req.Sequence != 2 {
+		t.Fatalf("take dispatched seq %d, want live seq 2 (expired head purged)", req.Sequence)
+	}
+
+	if got := server.TimeoutCount(); got != 1 {
+		t.Fatalf("server timeouts = %d, want 1 purged on take", got)
+	}
+
+	client := NewServiceClient(clock.Now, false, nil)
+
+	err = client.BeginCall(context.Background(), "/svc", guid, 7, timeout)
+	if err != nil {
+		t.Fatalf("begin expiring call: %v", err)
+	}
+
+	clock.Advance(200000000)
+
+	err = client.CompleteCall("/svc", guid, 7)
+	if !errors.Is(err, ErrServiceNoPending) {
+		t.Fatalf("complete expired call err = %v, want ErrServiceNoPending", err)
+	}
+
+	if got := client.PendingCount(); got != 0 {
+		t.Fatalf("pending after expired complete = %d, want purged 0", got)
+	}
+
+	if got := client.TimeoutCount(); got != 1 {
+		t.Fatalf("client timeouts = %d, want 1 purged on complete", got)
+	}
+}
+
+// TestServiceHasPendingPurgesExpired proves HasPending purges with
+// the stored fake clock: an expired call reports false and counts
+// one timeout without any explicit ExpireCalls poll.
+func TestServiceHasPendingPurgesExpired(t *testing.T) {
+	t.Parallel()
+
+	clock := &serviceFakeClock{}
+	guid := serviceTestGUID()
+	client := NewServiceClient(clock.Now, false, nil)
+
+	err := client.BeginCall(context.Background(), "/svc", guid, 11, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("begin call: %v", err)
+	}
+
+	if !client.HasPending("/svc", guid, 11) {
+		t.Fatalf("has pending before expiry = false, want true")
+	}
+
+	clock.Advance(200000000)
+
+	if client.HasPending("/svc", guid, 11) {
+		t.Fatalf("has pending after expiry = true, want purged false")
+	}
+
+	if got := client.PendingCount(); got != 0 {
+		t.Fatalf("pending = %d, want purged 0", got)
+	}
+
+	if got := client.TimeoutCount(); got != 1 {
+		t.Fatalf("timeouts = %d, want 1 purged on HasPending", got)
+	}
+}
+
+// TestServiceReplyExpiredPurged proves Reply purges with the
+// stored fake clock: a reply after the active request deadline
+// treats it expired instead of completing, and counts the timeout.
+func TestServiceReplyExpiredPurged(t *testing.T) {
+	t.Parallel()
+
+	clock := &serviceFakeClock{}
+	guid := serviceTestGUID()
+	server := NewServiceServer(clock.Now, false, nil)
+
+	err := server.EnqueueRequest(context.Background(), "/svc", guid, 12, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	if _, ok := server.TakeRequest(); !ok {
+		t.Fatalf("take active request found nothing")
+	}
+
+	clock.Advance(200000000)
+
+	err = server.Reply("/svc", guid, 12)
+	if !errors.Is(err, ErrServiceTimeout) {
+		t.Fatalf("reply after expiry err = %v, want ErrServiceTimeout", err)
+	}
+
+	if got := server.ActiveCount(); got != 0 {
+		t.Fatalf("active = %d, want purged 0", got)
+	}
+
+	if got := server.TimeoutCount(); got != 1 {
+		t.Fatalf("timeouts = %d, want 1 purged on Reply", got)
+	}
+}
+
+// TestServiceClientPendingBounded proves BeginCall past the bound
+// fails loudly instead of growing the pending map without bound.
+func TestServiceClientPendingBounded(t *testing.T) {
+	t.Parallel()
+
+	client := NewServiceClient(nil, false, nil)
+	guid := serviceTestGUID()
+
+	for i := range maxServicePendingCalls {
+		err := client.BeginCall(context.Background(), "/svc", guid, uint64(i+1), InfiniteDuration())
+		if err != nil {
+			t.Fatalf("begin %d: %v", i, err)
+		}
+	}
+
+	err := client.BeginCall(context.Background(), "/svc", guid, maxServicePendingCalls+1, InfiniteDuration())
+	if err == nil {
+		t.Fatalf("begin past pending bound succeeded, want loud error")
+	}
+
+	if got := client.PendingCount(); got != maxServicePendingCalls {
+		t.Fatalf("pending = %d, want bounded %d", got, maxServicePendingCalls)
+	}
+}
+
+// TestServiceServerQueueBounded proves enqueue past the bound evicts
+// the oldest queued request with counting instead of growing forever.
+func TestServiceServerQueueBounded(t *testing.T) {
+	t.Parallel()
+
+	server := NewServiceServer(nil, false, nil)
+	guid := serviceTestGUID()
+
+	for i := range maxServiceQueuedRequests + 5 {
+		err := server.EnqueueRequest(context.Background(), "/svc", guid, uint64(i+1), InfiniteDuration())
+		if err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+
+	if got := server.QueuedCount(); got != maxServiceQueuedRequests {
+		t.Fatalf("queued = %d, want bounded %d", got, maxServiceQueuedRequests)
+	}
+
+	if got := server.DroppedCount(); got != 5 {
+		t.Fatalf("dropped = %d, want 5 counted evictions", got)
+	}
+
+	req, ok := server.TakeRequest()
+	if !ok || req.Sequence != 6 {
+		t.Fatalf("oldest surviving take = %+v ok=%v, want seq 6 after 5 evictions", req, ok)
+	}
+}

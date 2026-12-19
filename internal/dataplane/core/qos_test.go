@@ -1811,3 +1811,110 @@ func checkBestAvailableManualParticipant(t *testing.T) {
 		t.Fatalf("transient peer must resolve transient local, got %s", got)
 	}
 }
+
+// TestOwnershipAndLatencyBestAvailableResolution pins the resolver
+// gaps: ownership best available resolves shared and a latency
+// budget sentinel resolves zero in system defaults, both endpoint
+// directions, and the service merge, with guards seeing the markers.
+func TestOwnershipAndLatencyBestAvailableResolution(t *testing.T) {
+	t.Parallel()
+
+	marked := DefaultQoS()
+	marked.Ownershipqos4 = Ownershipqos4BestAvailable
+	marked.LatencyBudget = LatencyBudgetQosPolicy{Duration: BestAvailableDuration()}
+
+	if !hasBestAvailable(marked) {
+		t.Fatalf("hasBestAvailable must see ownership and latency markers")
+	}
+
+	if !hasServiceMarker(marked) {
+		t.Fatalf("hasServiceMarker must see ownership and latency markers")
+	}
+
+	resolved := ResolveSystemDefaults(marked)
+
+	if resolved.Ownershipqos4 != Ownershipqos4Shared {
+		t.Fatalf("system defaults ownership = %s, want shared", resolved.Ownershipqos4)
+	}
+
+	if !resolved.LatencyBudget.Duration.IsUnspecified() {
+		t.Fatalf("system defaults latency = %s, want zero/unspecified", resolved.LatencyBudget.Duration)
+	}
+
+	assertMarkedEndpointResolves(t, marked)
+
+	serviceEndpoint, err := CreateEndpoint("/svc", "srv", EndpointSubscription, marked, nil, true)
+	if err != nil {
+		t.Fatalf("create service endpoint: %v", err)
+	}
+
+	if got := serviceEndpoint.ActualQoS().Ownershipqos4; got != Ownershipqos4Shared {
+		t.Fatalf("service ownership = %s, want shared", got)
+	}
+
+	if got := serviceEndpoint.ActualQoS().LatencyBudget.Duration; !got.IsUnspecified() {
+		t.Fatalf("service latency = %s, want zero/unspecified", got)
+	}
+
+	svc, _, err := ResolveServiceQoS("/svc", marked)
+	if err != nil {
+		t.Fatalf("resolve service QoS: %v", err)
+	}
+
+	if svc.Request.Ownershipqos4 != Ownershipqos4Shared || !svc.Request.LatencyBudget.Duration.IsUnspecified() {
+		t.Fatalf("service QoS markers unresolved: %+v", svc.Request)
+	}
+}
+
+// assertMarkedEndpointResolves pins both endpoint directions
+// resolving ownership and latency markers from a marked profile.
+func assertMarkedEndpointResolves(t *testing.T, marked QoSProfile) {
+	t.Helper()
+
+	for _, kind := range []EndpointKind{EndpointPublisher, EndpointSubscription} {
+		endpoint, err := CreateEndpoint("/t", "ep", kind, marked, nil, false)
+		if err != nil {
+			t.Fatalf("create %s endpoint: %v", kind, err)
+		}
+
+		actual := endpoint.ActualQoS()
+
+		if actual.Ownershipqos4 != Ownershipqos4Shared {
+			t.Fatalf("%s ownership = %s, want shared", kind, actual.Ownershipqos4)
+		}
+
+		if !actual.LatencyBudget.Duration.IsUnspecified() {
+			t.Fatalf("%s latency = %s, want zero/unspecified", kind, actual.LatencyBudget.Duration)
+		}
+	}
+}
+
+// TestShouldRetainDurabilityRanks pins offered durability at or
+// above transient local retaining for late joiners.
+func TestShouldRetainDurabilityRanks(t *testing.T) {
+	t.Parallel()
+
+	base := ResolveSystemDefaults(DefaultQoS())
+	requested := base
+	requested.Durability = DurabilityTransientLocal
+
+	cases := []struct {
+		name string
+		dur  DurabilityPolicy
+		want bool
+	}{
+		{"volatile", DurabilityVolatile, false},
+		{"transient local", DurabilityTransientLocal, true},
+		{"transient", Durabilityqos4Transient, true},
+		{"persistent", Durabilityqos4Persistent, true},
+	}
+
+	for _, tc := range cases {
+		offered := base
+		offered.Durability = tc.dur
+
+		if got := ShouldRetainForLateJoiner(offered, requested); got != tc.want {
+			t.Fatalf("%s: ShouldRetainForLateJoiner = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

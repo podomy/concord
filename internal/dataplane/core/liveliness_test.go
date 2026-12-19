@@ -5,6 +5,7 @@ package core
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -472,4 +473,38 @@ func checkLivelinessParticipantAssert(t *testing.T) {
 	if got := tracker.Generation(); got != 2 {
 		t.Fatalf("generation = %d, want 2 (expired plus recovery)", got)
 	}
+}
+
+// TestLivelinessGettersRaceReconfigure proves getters stay race-free
+// and consistent while Reconfigure swaps kind and lease concurrently.
+func TestLivelinessGettersRaceReconfigure(t *testing.T) {
+	t.Parallel()
+
+	tracker := NewLivelinessTracker("/scan", "talker", LivelinessAutomatic, NewDuration(1, 0), 0)
+
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		for range 200 {
+			tracker.Reconfigure(LivelinessManualByTopic, NewDuration(2, 0))
+			tracker.Reconfigure(LivelinessAutomatic, NewDuration(1, 0))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		for range 200 {
+			_ = tracker.Topic()
+			_ = tracker.Writer()
+			_ = tracker.Kind()
+			_ = tracker.Lease()
+		}
+	}()
+
+	wg.Wait()
 }

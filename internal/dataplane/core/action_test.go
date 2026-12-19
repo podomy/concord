@@ -5,6 +5,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -35,7 +36,7 @@ func TestAction(t *testing.T) {
 }
 
 // newActiveServer returns an activated server for tests.
-func newActiveServer(t *testing.T, domain ClockDomain, resultTimeout int64) *ActionServer { //nolint:unparam // test helper keeps explicit resultTimeout param for clarity across retention cases
+func newActiveServer(t *testing.T, domain ClockDomain, resultTimeout int64) *ActionServer {
 	t.Helper()
 	srv, err := NewActionServer("/navigate_to_pose", domain, resultTimeout)
 	if err != nil {
@@ -675,5 +676,141 @@ func checkActionSweepExpired(t *testing.T) {
 	srv.mu.Unlock()
 	if stillThere {
 		t.Fatal("reading live g2 must sweep expired g1")
+	}
+}
+
+// TestActionResultCacheBounded proves completed-result caching evicts
+// the oldest result past the bound with counting.
+func TestActionResultCacheBounded(t *testing.T) {
+	t.Parallel()
+
+	srv := newActiveServer(t, ClockWall, 1<<62)
+
+	for i := range maxActionResults + 3 {
+		id := fmt.Sprintf("g%d", i)
+		ts := int64(i + 1)
+
+		err := srv.AcceptGoal(id, ts, ClockWall, ts)
+		if err != nil {
+			t.Fatalf("accept %s: %v", id, err)
+		}
+
+		err = srv.CompleteGoal(id, GoalSucceeded, []byte("r"), ts)
+		if err != nil {
+			t.Fatalf("complete %s: %v", id, err)
+		}
+	}
+
+	if got := srv.DroppedResultCount(); got != 3 {
+		t.Fatalf("dropped results = %d, want 3 counted evictions", got)
+	}
+
+	srv.mu.Lock()
+	count := len(srv.results)
+	_, oldestThere := srv.results["g0"]
+	_, newestThere := srv.results[fmt.Sprintf("g%d", maxActionResults+2)]
+	srv.mu.Unlock()
+
+	if count != maxActionResults {
+		t.Fatalf("cached results = %d, want bounded %d", count, maxActionResults)
+	}
+
+	if oldestThere {
+		t.Fatalf("oldest completed result survived bounded eviction")
+	}
+
+	if !newestThere {
+		t.Fatalf("newest completed result missing after evictions")
+	}
+}
+
+// newActionSweepServer builds a server with one expired retained
+// result ("old") and one live active goal ("live").
+func newActionSweepServer(t *testing.T) *ActionServer {
+	t.Helper()
+
+	srv := newActiveServer(t, ClockWall, 100)
+
+	if err := srv.AcceptGoal("old", 0, ClockWall, 0); err != nil {
+		t.Fatalf("accept old: %v", err)
+	}
+
+	if err := srv.CompleteGoal("old", GoalSucceeded, []byte("r"), 0); err != nil {
+		t.Fatalf("complete old: %v", err)
+	}
+
+	if err := srv.AcceptGoal("live", 0, ClockWall, 0); err != nil {
+		t.Fatalf("accept live: %v", err)
+	}
+
+	return srv
+}
+
+// readActionFeedbackSnapshot reads feedback for the live goal.
+func readActionFeedbackSnapshot(t *testing.T, srv *ActionServer, now int64) {
+	t.Helper()
+
+	if _, err := srv.FeedbackSnapshot("live", now); err != nil {
+		t.Fatalf("feedback snapshot live: %v", err)
+	}
+}
+
+// readActionFeedbackLost reads the lost count for the live goal.
+func readActionFeedbackLost(t *testing.T, srv *ActionServer, now int64) {
+	t.Helper()
+
+	if _, ok := srv.FeedbackLost("live", now); !ok {
+		t.Fatalf("feedback lost live missing, want active goal present")
+	}
+}
+
+// readActionGetResult reads the result slot for the live goal.
+func readActionGetResult(t *testing.T, srv *ActionServer, now int64) {
+	t.Helper()
+
+	if _, _, err := srv.GetResult("live", now); err == nil {
+		t.Fatalf("get result live succeeded, want not-complete error")
+	}
+}
+
+// readActionGoalStatus reads the status of the live goal.
+func readActionGoalStatus(t *testing.T, srv *ActionServer, now int64) {
+	t.Helper()
+
+	status, ok := srv.GoalStatusOf("live", now)
+	if !ok || status != GoalExecuting {
+		t.Fatalf("goal status live = %s,%v, want executing,true", status, ok)
+	}
+}
+
+// TestActionReadsSweepExpiredResults proves each read entry point
+// (FeedbackSnapshot, GetResult, GoalStatusOf, FeedbackLost) sweeps
+// every expired result even when the queried goal is the in-flight
+// active goal whose early return used to skip the sweep.
+func TestActionReadsSweepExpiredResults(t *testing.T) {
+	t.Parallel()
+
+	reads := map[string]func(*testing.T, *ActionServer, int64){
+		"feedback snapshot": readActionFeedbackSnapshot,
+		"feedback lost":     readActionFeedbackLost,
+		"get result":        readActionGetResult,
+		"goal status":       readActionGoalStatus,
+	}
+
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newActionSweepServer(t)
+			read(t, srv, 1000)
+
+			srv.mu.Lock()
+			count := len(srv.results)
+			srv.mu.Unlock()
+
+			if count != 0 {
+				t.Fatalf("expired results after %s read = %d, want swept 0", name, count)
+			}
+		})
 	}
 }

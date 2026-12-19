@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,13 @@ type routerFakeBackend struct {
 	joined      bool
 	closed      bool
 	closeCalls  int
+	// closeErr, when set, fails Close attempts without marking the
+	// fake closed so router close retries remain observable.
+	closeErr error
+	// closeGate, when non-nil, blocks Close until closed.
+	closeGate chan struct{}
+	// closeEntered signals each Close attempt (buffered by tests).
+	closeEntered chan struct{}
 	// blockUntil, when non-nil, gates TakeBytes until closed,
 	// simulating a quiet backend that ignores cancellation while
 	// holding a popped sample.
@@ -162,16 +170,43 @@ func (f *routerFakeBackend) ReportLiveliness(ctx context.Context, _ dataplane.Li
 }
 
 // Close marks the fake closed and counts the call.
+//
+// A configured closeErr fails the attempt without marking closed
+// (retryable); a configured closeGate blocks the caller until the
+// test closes it, signalling entry on closeEntered first.
 func (f *routerFakeBackend) Close() error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	if f.closed {
+		f.mu.Unlock()
+
 		return nil
 	}
 
 	f.closeCalls++
+	entered := f.closeEntered
+	gate := f.closeGate
+	cerr := f.closeErr
+	f.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+
+	if gate != nil {
+		<-gate
+	}
+
+	if cerr != nil {
+		return cerr
+	}
+
+	f.mu.Lock()
 	f.closed = true
+	f.mu.Unlock()
 
 	return nil
 }
@@ -734,5 +769,680 @@ func TestRouterZeroValueFails(t *testing.T) {
 
 	if err := router.Close(); err == nil {
 		t.Fatalf("zero router close succeeded, want error")
+	}
+}
+
+// TestRouterSecondTakeHonorsContext proves a second caller queued
+// behind a blocked first take returns its own context error promptly
+// instead of waiting on the take lock past cancellation.
+func TestRouterSecondTakeHonorsContext(t *testing.T) {
+	t.Parallel()
+
+	quiet := &routerFakeBackend{blockUntil: make(chan struct{})}
+	backends := map[string]dataplane.Backend{"quiet": quiet}
+	cfg := dataplane.RouterConfig{Default: "quiet"}
+	router := newJoinedRouter(t, backends, cfg)
+
+	firstErr := make(chan error, 1)
+
+	go func() {
+		_, err := router.TakeBytes(context.Background())
+		firstErr <- err
+	}()
+
+	waitRouterGated(t, quiet, "quiet backend")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	_, err := router.TakeBytes(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second take err = %v, want deadline exceeded", err)
+	}
+
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("second take blocked %v past deadline, want prompt ctx return", elapsed)
+	}
+
+	close(quiet.blockUntil)
+
+	select {
+	case <-firstErr:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("first take never returned after gate opened")
+	}
+}
+
+// scriptedTakeBackend pops queued messages and gates its first take.
+type scriptedTakeBackend struct {
+	mu       sync.Mutex
+	queue    []dataplane.IncomingMessage
+	gate     chan struct{}
+	gateUsed bool
+	joined   bool
+	closed   bool
+}
+
+// PublishBytes is a no-op success after join.
+func (s *scriptedTakeBackend) PublishBytes(ctx context.Context, _ dataplane.OutgoingMessage) error {
+	err := ctx.Err()
+	if err != nil {
+		return fmt.Errorf("scripted take: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return dataplane.ErrBackendClosed
+	}
+
+	if !s.joined {
+		return dataplane.ErrNotJoined
+	}
+
+	return nil
+}
+
+// TakeBytes pops one queued message, blocking on the gate first when set.
+//
+// The pop happens before the gate wait: the gate models a backend that
+// already popped a sample but is slow to deliver the result, so a context
+// cancellation landing while delivery is gated must not un-pop the sample
+// (the router's drain exists precisely for that simultaneous winner).
+// Checking ctx before the pop instead would make the outcome depend on
+// goroutine scheduling under load.
+func (s *scriptedTakeBackend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, error) {
+	s.mu.Lock()
+	var gate chan struct{}
+	if !s.gateUsed {
+		gate = s.gate
+		s.gateUsed = true
+	}
+
+	var msg dataplane.IncomingMessage
+
+	popped := len(s.queue) > 0
+	if popped {
+		msg = s.queue[0]
+		s.queue = s.queue[1:]
+	}
+	s.mu.Unlock()
+
+	if gate != nil {
+		<-gate
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return dataplane.IncomingMessage{}, dataplane.ErrBackendClosed
+	}
+
+	if !s.joined {
+		return dataplane.IncomingMessage{}, dataplane.ErrNotJoined
+	}
+
+	if !popped {
+		err := ctx.Err()
+		if err != nil {
+			return dataplane.IncomingMessage{}, fmt.Errorf("scripted take: %w", err)
+		}
+		return dataplane.IncomingMessage{}, fmt.Errorf("router take: %w", errRouterTakeEmpty)
+	}
+
+	return msg, nil
+}
+
+// JoinDiscovery marks the scripted backend joined.
+func (s *scriptedTakeBackend) JoinDiscovery(ctx context.Context, _ dataplane.DiscoveryInfo) error {
+	err := ctx.Err()
+	if err != nil {
+		return fmt.Errorf("scripted take: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.joined = true
+
+	return nil
+}
+
+// ReportLiveliness is a no-op success after join.
+func (s *scriptedTakeBackend) ReportLiveliness(ctx context.Context, _ dataplane.LivelinessReport) error {
+	err := ctx.Err()
+	if err != nil {
+		return fmt.Errorf("scripted take: %w", err)
+	}
+
+	return nil
+}
+
+// Close marks the scripted backend closed.
+func (s *scriptedTakeBackend) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+
+	return nil
+}
+
+// TestRouterDelayedSimultaneousWinnerOrder proves the next take
+// waits for the prior race drain: a delayed backend that pops in
+// race one is delivered second, ahead of a fresh race's winner.
+func TestRouterDelayedSimultaneousWinnerOrder(t *testing.T) {
+	t.Parallel()
+
+	delayed := &scriptedTakeBackend{
+		queue: []dataplane.IncomingMessage{{TopicName: "/delayed"}},
+		gate:  make(chan struct{}),
+	}
+	quick := &scriptedTakeBackend{
+		queue: []dataplane.IncomingMessage{{TopicName: "/first"}, {TopicName: "/later"}},
+	}
+
+	backends := map[string]dataplane.Backend{"quick": quick, "delayed": delayed}
+	cfg := dataplane.RouterConfig{
+		Default: "quick",
+		Routes:  []dataplane.Route{{Prefix: "/d", BackendName: "delayed"}},
+	}
+
+	router := newJoinedRouter(t, backends, cfg)
+	defer func() {
+		if err := router.Close(); err != nil {
+			t.Logf("router close: %v", err)
+		}
+	}()
+
+	first, err := router.TakeBytes(context.Background())
+	if err != nil {
+		t.Fatalf("first take: %v", err)
+	}
+
+	if first.TopicName != "/first" {
+		t.Fatalf("first take = %q, want quick winner /first", first.TopicName)
+	}
+
+	type takeOutcome struct {
+		msg dataplane.IncomingMessage
+		err error
+	}
+
+	second := make(chan takeOutcome, 1)
+
+	go func() {
+		msg, err := router.TakeBytes(context.Background())
+		second <- takeOutcome{msg: msg, err: err}
+	}()
+
+	close(delayed.gate)
+
+	select {
+	case out := <-second:
+		if out.err != nil {
+			t.Fatalf("second take: %v", out.err)
+		}
+
+		if out.msg.TopicName != "/delayed" {
+			t.Fatalf("second take = %q, want delayed simultaneous winner /delayed ahead of fresh race", out.msg.TopicName)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("second take never returned")
+	}
+
+	third, err := router.TakeBytes(context.Background())
+	if err != nil {
+		t.Fatalf("third take: %v", err)
+	}
+
+	if third.TopicName != "/later" {
+		t.Fatalf("third take = %q, want remaining /later", third.TopicName)
+	}
+}
+
+// TestRouterConcurrentCloseWaits proves a second concurrent closer
+// waits for the in-flight attempt instead of returning early.
+func TestRouterConcurrentCloseWaits(t *testing.T) {
+	t.Parallel()
+
+	gated := &routerFakeBackend{
+		closeGate:    make(chan struct{}),
+		closeEntered: make(chan struct{}, 4),
+	}
+	plain := &routerFakeBackend{}
+
+	backends := map[string]dataplane.Backend{"gated": gated, "plain": plain}
+	cfg := dataplane.RouterConfig{Default: "gated"}
+	router := newJoinedRouter(t, backends, cfg)
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+
+	go func() { first <- router.Close() }()
+
+	select {
+	case <-gated.closeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("first close never entered backend close")
+	}
+
+	go func() { second <- router.Close() }()
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-first:
+			t.Fatalf("first close returned %v while backend close gated", err)
+		case err := <-second:
+			t.Fatalf("second close returned %v while first close still in flight", err)
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	close(gated.closeGate)
+
+	for _, result := range []chan error{first, second} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("concurrent close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrent close never returned after gate opened")
+		}
+	}
+
+	gated.mu.Lock()
+	calls := gated.closeCalls
+	gated.mu.Unlock()
+
+	if calls != 1 {
+		t.Fatalf("gated backend closes = %d, want 1", calls)
+	}
+}
+
+// TestRouterCloseRetryAfterFailure proves a failed backend close is
+// retried by a later Close while successes are never re-closed.
+func TestRouterCloseRetryAfterFailure(t *testing.T) {
+	t.Parallel()
+
+	bad := &routerFakeBackend{closeErr: errors.New("boom close")}
+	ok := &routerFakeBackend{}
+
+	backends := map[string]dataplane.Backend{"ok": ok, "bad": bad}
+	cfg := dataplane.RouterConfig{
+		Default: "ok",
+		Routes:  []dataplane.Route{{Prefix: "/b", BackendName: "bad"}},
+	}
+
+	router := newJoinedRouter(t, backends, cfg)
+
+	err := router.Close()
+	if err == nil {
+		t.Fatalf("close with failing backend succeeded, want error")
+	}
+
+	bad.mu.Lock()
+	bad.closeErr = nil
+	bad.mu.Unlock()
+
+	if err := router.Close(); err != nil {
+		t.Fatalf("retry close: %v", err)
+	}
+
+	if bad.closeCalls != 2 {
+		t.Fatalf("bad closes = %d, want 2 attempts", bad.closeCalls)
+	}
+
+	if ok.closeCalls != 1 {
+		t.Fatalf("ok closes = %d, want 1 (success never re-closed)", ok.closeCalls)
+	}
+
+	if err := router.Close(); err != nil {
+		t.Fatalf("third close: %v", err)
+	}
+
+	if bad.closeCalls != 2 || ok.closeCalls != 1 {
+		t.Fatalf("idempotent close re-ran backends: bad=%d ok=%d", bad.closeCalls, ok.closeCalls)
+	}
+}
+
+// TestRouterJoinRetrySkipsJoined proves a retry after a partial join
+// only calls backends that have not joined yet.
+func TestRouterJoinRetrySkipsJoined(t *testing.T) {
+	t.Parallel()
+
+	ok := &routerFakeBackend{}
+	failing := &routerFakeBackend{joinErr: errors.New("boom join")}
+
+	backends := map[string]dataplane.Backend{"ok": ok, "failing": failing}
+	cfg := dataplane.RouterConfig{
+		Default: "ok",
+		Routes:  []dataplane.Route{{Prefix: "/f", BackendName: "failing"}},
+	}
+
+	router, err := dataplane.NewRouter(backends, cfg)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	err = router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"})
+	if err == nil {
+		t.Fatalf("partial join succeeded, want error")
+	}
+
+	failing.mu.Lock()
+	failing.joinErr = nil
+	failing.mu.Unlock()
+
+	if err := router.JoinDiscovery(context.Background(), dataplane.DiscoveryInfo{ParticipantName: "p"}); err != nil {
+		t.Fatalf("join retry: %v", err)
+	}
+
+	if ok.joinCalls != 1 {
+		t.Fatalf("ok joins = %d, want 1 (retry skips joined)", ok.joinCalls)
+	}
+
+	if failing.joinCalls != 2 {
+		t.Fatalf("failing joins = %d, want 2 attempts", failing.joinCalls)
+	}
+
+	if _, err := router.TakeBytes(context.Background()); errors.Is(err, dataplane.ErrNotJoined) {
+		t.Fatalf("take after successful retry err = %v, want joined router", err)
+	}
+}
+
+// TestRouterJoinDomainMismatch proves a second join with a
+// differing DomainID or Range fails loudly before any backend
+// runs, while the same info skips already-joined backends.
+func TestRouterJoinDomainMismatch(t *testing.T) {
+	t.Parallel()
+
+	dds := &routerFakeBackend{}
+	mqtt := &routerFakeBackend{}
+	backends := map[string]dataplane.Backend{"dds": dds, "mqtt": mqtt}
+	cfg := dataplane.RouterConfig{Default: "dds"}
+
+	router, err := dataplane.NewRouter(backends, cfg)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	info := dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 7, Range: dataplane.DiscoveryRangeSubnet}
+
+	if err := router.JoinDiscovery(context.Background(), info); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	differingDomain := info
+	differingDomain.DomainID = 8
+
+	if err := router.JoinDiscovery(context.Background(), differingDomain); err == nil || !strings.Contains(err.Error(), "mismatches joined") {
+		t.Fatalf("join differing domain err = %v, want loud mismatch", err)
+	}
+
+	differingRange := info
+	differingRange.Range = dataplane.DiscoveryRangeLocalhost
+
+	if err := router.JoinDiscovery(context.Background(), differingRange); err == nil {
+		t.Fatalf("join differing range succeeded, want loud mismatch")
+	}
+
+	if err := router.JoinDiscovery(context.Background(), info); err != nil {
+		t.Fatalf("rejoin same info: %v", err)
+	}
+
+	if dds.joinCalls != 1 || mqtt.joinCalls != 1 {
+		t.Fatalf("join calls dds=%d mqtt=%d, want 1 each (mismatch and same-info rejoin call no backend)", dds.joinCalls, mqtt.joinCalls)
+	}
+}
+
+// TestRouterPartialJoinRetrySameInfo proves the stored join info
+// from a partial join gates the retry: a differing domain errors
+// before the unjoined backend runs, and the same info completes.
+func TestRouterPartialJoinRetrySameInfo(t *testing.T) {
+	t.Parallel()
+
+	ok := &routerFakeBackend{}
+	failing := &routerFakeBackend{joinErr: errors.New("boom join")}
+
+	backends := map[string]dataplane.Backend{"ok": ok, "failing": failing}
+	cfg := dataplane.RouterConfig{Default: "ok"}
+
+	router, err := dataplane.NewRouter(backends, cfg)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	info := dataplane.DiscoveryInfo{ParticipantName: "p", DomainID: 3, Range: dataplane.DiscoveryRangeSubnet}
+
+	if err := router.JoinDiscovery(context.Background(), info); err == nil {
+		t.Fatalf("partial join succeeded, want error")
+	}
+
+	differing := info
+	differing.DomainID = 9
+
+	if err := router.JoinDiscovery(context.Background(), differing); err == nil {
+		t.Fatalf("retry differing domain succeeded, want loud mismatch")
+	}
+
+	failing.mu.Lock()
+	failingCalls := failing.joinCalls
+	failing.mu.Unlock()
+
+	if failingCalls != 1 {
+		t.Fatalf("failing joins = %d after differing retry, want 1 (no backend ran)", failingCalls)
+	}
+
+	failing.mu.Lock()
+	failing.joinErr = nil
+	failing.mu.Unlock()
+
+	if err := router.JoinDiscovery(context.Background(), info); err != nil {
+		t.Fatalf("retry same info: %v", err)
+	}
+
+	if ok.joinCalls != 1 {
+		t.Fatalf("ok joins = %d, want 1 (retry skips joined)", ok.joinCalls)
+	}
+
+	failing.mu.Lock()
+	failingCalls = failing.joinCalls
+	failing.mu.Unlock()
+
+	if failingCalls != 2 {
+		t.Fatalf("failing joins = %d, want 2 attempts", failingCalls)
+	}
+}
+
+// TestRouterNilTakeFails proves a nil router reports
+// not-initialized from TakeBytes instead of panicking on the take
+// semaphore.
+func TestRouterNilTakeFails(t *testing.T) {
+	t.Parallel()
+
+	var router *dataplane.Router
+
+	_, err := router.TakeBytes(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("nil router take err = %v, want not initialized", err)
+	}
+}
+
+// TestRouterCancelledTakeKeepsPending proves a ctx cancelled while
+// a take waits for the prior race drain does not deliver the
+// pending simultaneous winner to the dead context: the error
+// returns and a later live take still receives the sample.
+func TestRouterCancelledTakeKeepsPending(t *testing.T) {
+	t.Parallel()
+
+	delayed := &scriptedTakeBackend{
+		queue: []dataplane.IncomingMessage{{TopicName: "/delayed"}},
+		gate:  make(chan struct{}),
+	}
+	quick := &scriptedTakeBackend{
+		queue: []dataplane.IncomingMessage{{TopicName: "/first"}, {TopicName: "/later"}},
+	}
+
+	backends := map[string]dataplane.Backend{"quick": quick, "delayed": delayed}
+	cfg := dataplane.RouterConfig{
+		Default: "quick",
+		Routes:  []dataplane.Route{{Prefix: "/d", BackendName: "delayed"}},
+	}
+
+	router := newJoinedRouter(t, backends, cfg)
+	defer func() {
+		if err := router.Close(); err != nil {
+			t.Logf("router close: %v", err)
+		}
+	}()
+
+	first, err := router.TakeBytes(context.Background())
+	if err != nil {
+		t.Fatalf("first take: %v", err)
+	}
+
+	if first.TopicName != "/first" {
+		t.Fatalf("first take = %q, want /first", first.TopicName)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	type takeOutcome struct {
+		msg dataplane.IncomingMessage
+		err error
+	}
+
+	second := make(chan takeOutcome, 1)
+
+	go func() {
+		msg, terr := router.TakeBytes(ctx)
+		second <- takeOutcome{msg: msg, err: terr}
+	}()
+
+	// Let the second take park in the drain wait, then cancel and
+	// release the delayed simultaneous winner.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	close(delayed.gate)
+
+	select {
+	case out := <-second:
+		if !errors.Is(out.err, context.Canceled) {
+			t.Fatalf("cancelled take err = %v, want context canceled (msg %+v)", out.err, out.msg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("cancelled take never returned")
+	}
+
+	msg, err := router.TakeBytes(context.Background())
+	if err != nil {
+		t.Fatalf("take after cancel: %v", err)
+	}
+
+	if msg.TopicName != "/delayed" {
+		t.Fatalf("take after cancel = %q, want preserved pending /delayed", msg.TopicName)
+	}
+}
+
+// assertRouterClosersGated polls for a short window, failing if
+// either closer returns while backend close stays gated.
+func assertRouterClosersGated(t *testing.T, leader, waiter <-chan error) {
+	t.Helper()
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-leader:
+			t.Fatalf("leader close returned %v while gated", err)
+		case err := <-waiter:
+			t.Fatalf("waiter close returned %v while leader gated", err)
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// awaitRouterCloseResult returns one closer result or fails.
+func awaitRouterCloseResult(t *testing.T, result <-chan error, what string) error {
+	t.Helper()
+
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s close never returned", what)
+
+		return nil
+	}
+}
+
+// TestRouterConcurrentCloseAttribution proves a waiter on a failed
+// close attempt returns that attempt's error even after a retry
+// close succeeds first.
+func TestRouterConcurrentCloseAttribution(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("boom close attribution")
+	gated := &routerFakeBackend{
+		closeErr:     sentinel,
+		closeGate:    make(chan struct{}),
+		closeEntered: make(chan struct{}, 4),
+	}
+	plain := &routerFakeBackend{}
+
+	backends := map[string]dataplane.Backend{"gated": gated, "plain": plain}
+	cfg := dataplane.RouterConfig{Default: "gated"}
+	router := newJoinedRouter(t, backends, cfg)
+
+	leader := make(chan error, 1)
+
+	go func() { leader <- router.Close() }()
+
+	select {
+	case <-gated.closeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("leader close never entered backend close")
+	}
+
+	waiter := make(chan error, 1)
+
+	go func() { waiter <- router.Close() }()
+
+	assertRouterClosersGated(t, leader, waiter)
+
+	gated.mu.Lock()
+	gated.closeErr = nil
+	gated.mu.Unlock()
+
+	close(gated.closeGate)
+
+	if err := awaitRouterCloseResult(t, leader, "leader"); !errors.Is(err, sentinel) {
+		t.Fatalf("leader close err = %v, want attempt sentinel", err)
+	}
+
+	// Retry succeeds before the waiter reads its outcome; the
+	// waiter must still report the attempt it waited on.
+	if err := router.Close(); err != nil {
+		t.Fatalf("retry close: %v", err)
+	}
+
+	if err := awaitRouterCloseResult(t, waiter, "waiter"); !errors.Is(err, sentinel) {
+		t.Fatalf("waiter close err = %v, want its attempt's sentinel, not retry success", err)
+	}
+
+	gated.mu.Lock()
+	calls := gated.closeCalls
+	gated.mu.Unlock()
+
+	if calls != 2 {
+		t.Fatalf("gated closes = %d, want 2 (failed attempt plus retry)", calls)
 	}
 }

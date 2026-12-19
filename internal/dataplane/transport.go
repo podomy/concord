@@ -196,6 +196,14 @@ type DiscoveryInfo struct {
 	// liveliness observations correlate by exact string match.
 	ParticipantName string
 	// DomainID is the resolved domain id the participant joins.
+	// Zero means unspecified: backends join on their configured
+	// domain. A nonzero value that differs from a backend's
+	// configured domain is a loud mismatch error in the MQTT
+	// backend (the Router fan-out passes info through verbatim, so
+	// the mismatch surfaces there too); other backends may ignore
+	// the field. Domain 0 configured explicitly therefore only
+	// joins via the zero-means-configured form, which is the same
+	// domain.
 	DomainID uint32
 	// Range is the configured discovery range.
 	Range DiscoveryRange

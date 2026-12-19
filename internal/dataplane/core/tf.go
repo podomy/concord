@@ -368,7 +368,8 @@ func (s *TFStore) Lookup(target, source string, stampNanos int64) (TransformStam
 		return composed, nil
 	}
 	if stampNanos != 0 {
-		if from, to, earliest, latest, isPast, isFuture := tfExtrapolationBounds(dynamicsCopy, staticsCopy, nTarget, nSource, stampNanos); isPast || isFuture {
+		from, to, earliest, latest, isPast, isFuture := tfExtrapolationBounds(dynamicsCopy, staticsCopy, nTarget, nSource, stampNanos)
+		if isPast || isFuture {
 			_ = from
 			_ = to
 			if isPast {
@@ -656,7 +657,8 @@ func tfComposePath(dynamics map[tfKey][]TransformStamped, statics map[tfKey]Tran
 	for _, edge := range path {
 		var sample TransformStamped
 		var ok bool
-		if stored, isStatic := statics[edge.key]; isStatic {
+		stored, isStatic := statics[edge.key]
+		if isStatic {
 			sample = stored
 			ok = true
 		} else {
@@ -712,7 +714,8 @@ func tfNewestAtOrBefore(history []TransformStamped, stamp int64) (TransformStamp
 // tfPathIsStaticOnly reports whether every edge on the path is static.
 func tfPathIsStaticOnly(statics map[tfKey]TransformStamped, path []tfEdge) bool {
 	for _, edge := range path {
-		if _, ok := statics[edge.key]; !ok {
+		_, ok := statics[edge.key]
+		if !ok {
 			return false
 		}
 	}
@@ -734,10 +737,12 @@ func tfPathLatest(dynamics map[tfKey][]TransformStamped, statics map[tfKey]Trans
 		}
 	}
 	for _, edge := range path {
-		if _, ok := statics[edge.key]; ok {
+		_, ok := statics[edge.key]
+		if ok {
 			continue
 		}
-		if best, ok := tfNewestSample(dynamics[edge.key]); ok {
+		best, ok := tfNewestSample(dynamics[edge.key])
+		if ok {
 			consider(best.StampNanos)
 		}
 	}
@@ -745,7 +750,8 @@ func tfPathLatest(dynamics map[tfKey][]TransformStamped, statics map[tfKey]Trans
 		return latest
 	}
 	for _, edge := range path {
-		if stored, ok := statics[edge.key]; ok {
+		stored, ok := statics[edge.key]
+		if ok {
 			consider(stored.StampNanos)
 		}
 	}
@@ -772,7 +778,8 @@ func tfExtrapolationBounds(dynamics map[tfKey][]TransformStamped, statics map[tf
 	var latest int64
 	first := true
 	for _, edge := range path {
-		if _, ok := statics[edge.key]; ok {
+		_, ok := statics[edge.key]
+		if ok {
 			continue
 		}
 		history := dynamics[edge.key]

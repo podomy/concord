@@ -124,7 +124,8 @@ func (g *PooledGroup[T]) Attach(name string, handle func(T)) (*PooledSubscriptio
 	if g.closed {
 		return nil, fmt.Errorf("core: pooled group attach %q: group is closed", name)
 	}
-	if _, dup := g.byName[name]; dup {
+	_, dup := g.byName[name]
+	if dup {
 		return nil, fmt.Errorf("core: pooled group attach %q: subscription name already attached", name)
 	}
 	lane := &pooledLane[T]{name: name, handle: handle}
@@ -216,19 +217,49 @@ func (g *PooledGroup[T]) Publish(v T) int {
 //
 // Queued values are dropped without running their handlers; in flight
 // handlers run to completion before Close returns. Close is idempotent and
-// safe for concurrent use. Callers must let blocking handlers return before
-// Close, otherwise Close waits for them. After Close, Attach fails and
-// Submit plus Publish drop without counting. A nil group is a no op.
+// safe for concurrent use from non-handler goroutines. Never call Close
+// from inside a handler running on a group worker: Close waits for every
+// worker, including the caller itself, so that deadlocks. Handlers that
+// need to shut the group down call CloseAsync instead, and the owning
+// goroutine (or a later Close from outside a handler) joins the workers.
+// Callers must let blocking handlers return before Close, otherwise Close
+// waits for them. After Close begins, Attach fails and Submit plus Publish
+// drop without counting. A nil group is a no op.
 func (g *PooledGroup[T]) Close() {
 	if g == nil {
 		return
 	}
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
+	g.beginClose()
+	g.wg.Wait()
+}
+
+// CloseAsync begins Close without joining the workers.
+//
+// It discards pending tasks and marks the group closed exactly like
+// Close, then returns immediately so a handler running on a worker can
+// call it without deadlocking on itself. Workers exit after their
+// current handler returns; the owner joins them with a later Close call
+// from a non-handler goroutine or by waiting for its own shutdown path.
+// CloseAsync is idempotent. A nil group is a no op.
+func (g *PooledGroup[T]) CloseAsync() {
+	if g == nil {
 		return
 	}
+	g.beginClose()
+}
+
+// beginClose marks the group closed and discards queued work. It
+// reports whether this call performed the transition.
+func (g *PooledGroup[T]) beginClose() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.closed {
+		return false
+	}
+
 	g.closed = true
+
 	for _, lane := range g.lanes {
 		var zero T
 		for i := range lane.queue {
@@ -236,9 +267,10 @@ func (g *PooledGroup[T]) Close() {
 		}
 		lane.queue = lane.queue[:0]
 	}
+
 	g.cond.Broadcast()
-	g.mu.Unlock()
-	g.wg.Wait()
+
+	return true
 }
 
 // Name returns the subscription lane name.

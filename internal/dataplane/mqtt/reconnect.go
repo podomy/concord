@@ -76,14 +76,16 @@ func (c *netConn) tryReconnect(ctx context.Context) bool {
 		return false
 	}
 
-	if err := c.handshake(ctx, raw); err != nil {
+	err = c.handshake(ctx, raw)
+	if err != nil {
 		log.Printf("mqtt: handshake retry: %v", err)
 		c.closeQuietly(raw, "handshake conn")
 
 		return false
 	}
 
-	if err := c.resume(ctx, raw); err != nil {
+	err = c.resume(ctx, raw)
+	if err != nil {
 		c.closeQuietly(raw, "resume conn")
 
 		return false
@@ -94,7 +96,8 @@ func (c *netConn) tryReconnect(ctx context.Context) bool {
 
 // closeQuietly closes one socket, logging failures.
 func (c *netConn) closeQuietly(raw net.Conn, what string) {
-	if err := raw.Close(); err != nil {
+	err := raw.Close()
+	if err != nil {
 		log.Printf("mqtt: close failed %s: %v", what, err)
 	}
 }
@@ -107,7 +110,9 @@ func backoffJitter(bound time.Duration) time.Duration {
 		return 0
 	}
 	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+
+	_, err := rand.Read(raw[:])
+	if err != nil {
 		return 0
 	}
 	// The modulo result is below bound+1 nanos, far inside int64 range.
@@ -133,9 +138,20 @@ func backoffNext(delay time.Duration) time.Duration {
 // PUBREL while PUBCOMP is awaited. PUBLISH packets arriving mid
 // resubscribe are buffered and dispatched after the swap so retained
 // or in-flight samples are never dropped. Inbound QoS 2 ids survive
-// resume so redelivery still dedups under clean start. Any failure
-// leaves the old state for the next backoff round.
+// resume so redelivery still dedups under clean start. Writers gate
+// on the resume flag for the whole resume (see waitResume), and the
+// inflight plus filter sets are re-snapshotted before the swap so
+// anything registered just before the gate closed still replays on
+// the fresh socket. Any failure leaves the old state for the next
+// backoff round.
 func (c *netConn) resume(life context.Context, raw net.Conn) error {
+	// Gate writers first: from here until the swap, publishes and
+	// subscribes block on waitResume instead of registering inflight
+	// state or writing to the stale socket. The defer opens the
+	// gate on every exit path, success or failure.
+	c.setResuming(true)
+	defer c.setResuming(false)
+
 	c.mu.Lock()
 	filters := make(map[string]byte, len(c.filters))
 	maps.Copy(filters, c.filters)
@@ -147,8 +163,10 @@ func (c *netConn) resume(life context.Context, raw net.Conn) error {
 	ctx, cancel := context.WithTimeout(life, 10*time.Second)
 	defer cancel()
 
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := raw.SetDeadline(deadline); err != nil {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		err := raw.SetDeadline(deadline)
+		if err != nil {
 			return fmt.Errorf("mqtt: resume deadline: %w", err)
 		}
 
@@ -157,18 +175,30 @@ func (c *netConn) resume(life context.Context, raw net.Conn) error {
 
 	old := c.currentConn()
 
-	buffered, overrun, err := c.resubscribeAll(ctx, raw, filters)
+	// One cumulative buffer bounds mid-resume publishes across the
+	// initial resubscribe and any late resubscribes by count and
+	// bytes (see resumeBuffer).
+	buf := &resumeBuffer{}
+
+	err := c.resubscribeAll(ctx, raw, filters, buf)
 	if err != nil {
-		c.absorbResumeLeftovers(life, buffered, overrun)
+		c.absorbResumeLeftovers(life, buf.held, buf.dropped)
 
 		return err
 	}
 
-	c.absorbResumeLeftovers(life, nil, overrun)
+	c.absorbResumeLeftovers(life, nil, buf.dropped)
+	countedOverrun := buf.dropped
 
-	if err := republishPending(c.version, raw, pending); err != nil {
-		c.absorbResumeLeftovers(life, buffered, 0)
+	err = republishPending(c.version, raw, pending)
+	if err != nil {
+		c.absorbResumeLeftovers(life, buf.held, 0)
 
+		return err
+	}
+
+	err = c.replayLateRegistrations(ctx, life, raw, filters, pending, buf, countedOverrun)
+	if err != nil {
 		return err
 	}
 
@@ -195,7 +225,8 @@ func (c *netConn) resume(life context.Context, raw net.Conn) error {
 	c.writeMu.Unlock()
 
 	if old != nil {
-		if cerr := old.Close(); cerr != nil {
+		cerr := old.Close()
+		if cerr != nil {
 			log.Printf("mqtt: close replaced conn: %v", cerr)
 		}
 	}
@@ -205,12 +236,124 @@ func (c *netConn) resume(life context.Context, raw net.Conn) error {
 	c.readErr = nil
 	c.mu.Unlock()
 
-	for _, held := range buffered {
+	for _, held := range buf.held {
 		c.dispatchPacket(life, held)
 	}
 
 	c.noteRecv()
 	c.broadcast()
+
+	return nil
+}
+
+// replayLateRegistrations re-snapshots inflight and filters before
+// the swap: a publish or subscribe that registered just before the
+// gate closed (after the first snapshot) must still replay on the
+// fresh socket instead of stranding on the stale one. Writers are
+// gated now, so this settles within a pass or two. The filters map
+// is updated in place with filters replayed here. On error the
+// buffered packets plus overrun are absorbed before returning.
+func (c *netConn) replayLateRegistrations(
+	ctx context.Context,
+	life context.Context,
+	raw net.Conn,
+	filters map[string]byte,
+	pending map[uint16]pendingPublish,
+	buf *resumeBuffer,
+	countedOverrun int,
+) error {
+	replayed := make(map[uint16]struct{}, len(pending))
+
+	for id := range pending {
+		replayed[id] = struct{}{}
+	}
+
+	for {
+		extraPending, extraFilters := c.snapshotLateRegistrations(replayed, filters)
+
+		if len(extraPending) == 0 && len(extraFilters) == 0 {
+			break
+		}
+
+		subErr := c.subscribeLateFilters(ctx, life, raw, filters, extraFilters, buf, countedOverrun)
+		if subErr != nil {
+			return subErr
+		}
+
+		if len(extraPending) > 0 {
+			replayErr := republishPending(c.version, raw, extraPending)
+			if replayErr != nil {
+				c.absorbResumeLeftovers(life, buf.held, buf.dropped-countedOverrun)
+
+				return replayErr
+			}
+
+			for id := range extraPending {
+				replayed[id] = struct{}{}
+			}
+		}
+	}
+
+	c.absorbResumeLeftovers(life, nil, buf.dropped-countedOverrun)
+
+	return nil
+}
+
+// snapshotLateRegistrations snapshots current inflight and filters
+// and diffs them against what resume already replayed and
+// resubscribed. The caller holds no lock.
+func (c *netConn) snapshotLateRegistrations(replayed map[uint16]struct{}, filters map[string]byte) (map[uint16]pendingPublish, map[string]byte) {
+	c.mu.Lock()
+	currentPending := make(map[uint16]pendingPublish, len(c.inflight))
+	maps.Copy(currentPending, c.inflight)
+
+	currentFilters := make(map[string]byte, len(c.filters))
+	maps.Copy(currentFilters, c.filters)
+	c.mu.Unlock()
+
+	extraPending := make(map[uint16]pendingPublish)
+
+	for id, sample := range currentPending {
+		_, done := replayed[id]
+		if !done {
+			extraPending[id] = sample
+		}
+	}
+
+	extraFilters := make(map[string]byte)
+
+	for filter, qos := range currentFilters {
+		oldQos, seen := filters[filter]
+		if !seen || oldQos != qos {
+			extraFilters[filter] = qos
+		}
+	}
+
+	return extraPending, extraFilters
+}
+
+// subscribeLateFilters resubscribes late filters on the fresh
+// socket, absorbing buffered packets plus overrun on failure. The
+// filters map is updated in place with filters replayed here.
+func (c *netConn) subscribeLateFilters(
+	ctx context.Context,
+	life context.Context,
+	raw net.Conn,
+	filters map[string]byte,
+	extraFilters map[string]byte,
+	buf *resumeBuffer,
+	countedOverrun int,
+) error {
+	for filter, qos := range extraFilters {
+		subErr := c.subscribeOn(ctx, raw, filter, qos, buf)
+		if subErr != nil {
+			c.absorbResumeLeftovers(life, buf.held, buf.dropped-countedOverrun)
+
+			return fmt.Errorf("mqtt: resume subscribe %q: %w", filter, subErr)
+		}
+
+		filters[filter] = qos
+	}
 
 	return nil
 }
@@ -240,24 +383,20 @@ func (c *netConn) absorbResumeLeftovers(ctx context.Context, buffered [][]byte, 
 	}
 }
 
-// resubscribeAll restores every stored filter on the fresh socket and
-// returns PUBLISH packets that arrived mid resubscribe for dispatch
-// after the socket swap.
-func (c *netConn) resubscribeAll(ctx context.Context, raw net.Conn, filters map[string]byte) ([][]byte, int, error) {
-	var buffered [][]byte
-	dropped := 0
-
+// resubscribeAll restores every stored filter on the fresh socket,
+// buffering PUBLISH packets that arrive mid resubscribe in buf for
+// dispatch after the socket swap. The buffer bound is cumulative
+// across every filter (see resumeBuffer): a flooding broker cannot
+// hold maxNetQueue packets per filter unbounded.
+func (c *netConn) resubscribeAll(ctx context.Context, raw net.Conn, filters map[string]byte, buf *resumeBuffer) error {
 	for filter, qos := range filters {
-		held, lost, err := c.subscribeOn(ctx, raw, filter, qos)
-		dropped += lost
-		buffered = append(buffered, held...)
-
+		err := c.subscribeOn(ctx, raw, filter, qos, buf)
 		if err != nil {
-			return buffered, dropped, fmt.Errorf("mqtt: resume subscribe %q: %w", filter, err)
+			return fmt.Errorf("mqtt: resume subscribe %q: %w", filter, err)
 		}
 	}
 
-	return buffered, dropped, nil
+	return nil
 }
 
 // republishPending replays every unacked sample: QoS 1 PUBLISH with
@@ -266,7 +405,8 @@ func (c *netConn) resubscribeAll(ctx context.Context, raw net.Conn, filters map[
 func republishPending(version Version, raw net.Conn, pending map[uint16]pendingPublish) error {
 	for id, sample := range pending {
 		if sample.qos == 2 && sample.phase == phasePubRelSent {
-			if err := republishPubRel(raw, id); err != nil {
+			err := republishPubRel(raw, id)
+			if err != nil {
 				return err
 			}
 
@@ -278,7 +418,8 @@ func republishPending(version Version, raw net.Conn, pending map[uint16]pendingP
 			return err
 		}
 
-		if err := writePacket(raw, packet); err != nil {
+		err = writePacket(raw, packet)
+		if err != nil {
 			return fmt.Errorf("mqtt: resume republish: %w", err)
 		}
 	}
@@ -294,7 +435,8 @@ func republishPubRel(raw net.Conn, id uint16) error {
 		return err
 	}
 
-	if err := writePacket(raw, packet); err != nil {
+	err = writePacket(raw, packet)
+	if err != nil {
 		return fmt.Errorf("mqtt: resume republish pubrel: %w", err)
 	}
 
@@ -313,55 +455,89 @@ func (c *netConn) currentConn() net.Conn {
 	return c.conn
 }
 
-// subscribeOn sends one SUBSCRIBE over an explicit socket and returns
-// PUBLISH packets that arrived while awaiting its SUBACK, plus the
-// count dropped past the resume buffer bound.
-func (c *netConn) subscribeOn(ctx context.Context, raw net.Conn, filter string, qos byte) ([][]byte, int, error) {
+// resumeBuffer holds PUBLISH packets arriving mid resubscribe for
+// dispatch after the socket swap, bounded cumulatively across every
+// resubscribe of one resume by count and by bytes in buf.
+//
+// A per-SUBACK bound alone lets a flooding broker hold
+// maxNetQueue max-size packets per stored filter, so the count cap
+// and the maxQueuedBytes byte cap apply to the whole resume: packets
+// past either cap drop and count in dropped for the loud summary.
+type resumeBuffer struct {
+	// held packets awaiting dispatch after the swap.
+	held [][]byte
+	// bytes sums held packet lengths against maxQueuedBytes.
+	bytes uint64
+	// dropped counts packets dropped past the cumulative bound.
+	dropped int
+}
+
+// admitPacket holds one packet within the cumulative bound,
+// counting drops past it. Only the resume goroutine touches the
+// buffer, so no lock guards it.
+func (b *resumeBuffer) admitPacket(packet []byte) {
+	if len(b.held) >= maxNetQueue || b.bytes+uint64(len(packet)) > maxQueuedBytes {
+		b.dropped++
+
+		return
+	}
+
+	b.held = append(b.held, packet)
+	b.bytes += uint64(len(packet))
+}
+
+// subscribeOn sends one SUBSCRIBE over an explicit socket, buffering
+// PUBLISH packets that arrive while awaiting its SUBACK in buf.
+func (c *netConn) subscribeOn(ctx context.Context, raw net.Conn, filter string, qos byte, buf *resumeBuffer) error {
 	id, err := c.nextPacketID()
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 
 	packet, err := EncodeSubscribe(c.version, id, filter, qos)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 
 	err = writePacket(raw, packet)
 	if err != nil {
-		return nil, 0, fmt.Errorf("mqtt: resume subscribe write: %w", err)
+		return fmt.Errorf("mqtt: resume subscribe write: %w", err)
 	}
 
-	rawPacket, buffered, dropped, err := readSubscribeAck(ctx, raw, c.version, id)
+	rawPacket, err := readSubscribeAck(ctx, raw, c.version, id, buf)
 	if err != nil {
-		return buffered, dropped, err
+		return err
 	}
 
 	if rawPacket != id {
-		return nil, 0, fmt.Errorf("mqtt: resume suback id %d mismatches %d", rawPacket, id)
+		return fmt.Errorf("mqtt: resume suback id %d mismatches %d", rawPacket, id)
 	}
 
-	return buffered, dropped, nil
+	return nil
 }
 
 // readSubscribeAck reads packets until the matching SUBACK arrives,
 // buffering PUBLISH packets for dispatch after the socket swap.
 //
 // The caller context bounds the wait through a socket deadline.
-// PUBLISH packets arriving mid resubscribe are held up to maxNetQueue:
-// clean start sessions may deliver retained samples here, and dropping
-// a QoS 2 sample without answering PUBREC would stall the broker.
-// Beyond the bound samples drop loudly and senders replay unacked
-// QoS 1 and QoS 2; QoS 0 mid-resume loss is by design. Other packet
-// types are still ignored; broker retries cover those.
-func readSubscribeAck(ctx context.Context, raw net.Conn, version Version, id uint16) (uint16, [][]byte, int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, nil, 0, fmt.Errorf("mqtt: resume subscribe context: %w", err)
+// PUBLISH packets arriving mid resubscribe accumulate in buf under
+// its cumulative count and byte bound: clean start sessions may
+// deliver retained samples here, and dropping a QoS 2 sample
+// without answering PUBREC would stall the broker. Beyond the
+// bound samples drop loudly (counted in buf) and senders replay
+// unacked QoS 1 and QoS 2; QoS 0 mid-resume loss is by design.
+// Other packet types are still ignored; broker retries cover those.
+func readSubscribeAck(ctx context.Context, raw net.Conn, version Version, id uint16, buf *resumeBuffer) (uint16, error) {
+	err := ctx.Err()
+	if err != nil {
+		return 0, fmt.Errorf("mqtt: resume subscribe context: %w", err)
 	}
 
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := raw.SetDeadline(deadline); err != nil {
-			return 0, nil, 0, fmt.Errorf("mqtt: resume subscribe deadline: %w", err)
+	deadline, ok := ctx.Deadline()
+	if ok {
+		err := raw.SetDeadline(deadline)
+		if err != nil {
+			return 0, fmt.Errorf("mqtt: resume subscribe deadline: %w", err)
 		}
 
 		// No reset here: the deadline belongs to the outer resume
@@ -371,35 +547,25 @@ func readSubscribeAck(ctx context.Context, raw net.Conn, version Version, id uin
 		// deadline, hanging Close on reconMu against a stuck broker.
 	}
 
-	var buffered [][]byte
-	dropped := 0
-
 	for {
-		if err := ctx.Err(); err != nil {
-			return 0, buffered, dropped, fmt.Errorf("mqtt: resume subscribe context: %w", err)
+		err := ctx.Err()
+		if err != nil {
+			return 0, fmt.Errorf("mqtt: resume subscribe context: %w", err)
 		}
 
 		got, matched, held, err := awaitSubAck(raw, version, id)
 		if err != nil {
-			return 0, buffered, dropped, err
+			return 0, err
 		}
 
-		buffered, dropped = admitResumePacket(buffered, held, dropped)
+		for _, packet := range held {
+			buf.admitPacket(packet)
+		}
 
 		if matched {
-			return got, buffered, dropped, nil
+			return got, nil
 		}
 	}
-}
-
-// admitResumePacket holds mid-resume packets within the bound,
-// counting drops past it for the loud summary at swap time.
-func admitResumePacket(buffered, held [][]byte, dropped int) ([][]byte, int) {
-	if len(buffered)+len(held) > maxNetQueue {
-		return buffered, dropped + len(held)
-	}
-
-	return append(buffered, held...), dropped
 }
 
 // logResumeDropped reports one resume buffer overrun loudly.
@@ -438,7 +604,8 @@ func awaitSubAck(raw net.Conn, version Version, id uint16) (uint16, bool, [][]by
 		return 0, false, nil, nil
 	}
 
-	if err := checkAckResult(version, packet); err != nil {
+	err = checkAckResult(version, packet)
+	if err != nil {
 		return 0, false, nil, err
 	}
 
@@ -447,7 +614,8 @@ func awaitSubAck(raw net.Conn, version Version, id uint16) (uint16, bool, [][]by
 
 // resetDeadline clears one socket deadline, logging failures.
 func resetDeadline(raw net.Conn) {
-	if err := raw.SetDeadline(time.Time{}); err != nil {
+	err := raw.SetDeadline(time.Time{})
+	if err != nil {
 		log.Printf("mqtt: reset deadline: %v", err)
 	}
 }

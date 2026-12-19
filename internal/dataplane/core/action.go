@@ -285,7 +285,16 @@ type ActionServer struct {
 	pendingGoal        *actionGoal
 	results            map[string]*actionResult
 	emptyTakes         uint64
+	// droppedResults counts oldest-result evictions from bounding.
+	droppedResults uint64
 }
+
+// maxActionResults bounds cached terminal results per server.
+//
+// Completion caches forever otherwise. Past the bound the oldest
+// completed result evicts first (expired results purge before any
+// eviction), and every eviction ticks droppedResults.
+const maxActionResults = 1024
 
 // NewActionServer returns an inactive server with the given clock domain
 // and result retention.
@@ -396,7 +405,8 @@ func (s *ActionServer) AcceptGoal(goalID string, stampNanos int64, goalDomain Cl
 	if s.pendingGoal != nil && s.pendingGoal.id == goalID {
 		return fmt.Errorf("core: action %q: duplicate goal %q is already pending", s.name, goalID)
 	}
-	if _, ok := s.results[goalID]; ok {
+	_, ok := s.results[goalID]
+	if ok {
 		return fmt.Errorf("core: action %q: duplicate goal %q result is still retained", s.name, goalID)
 	}
 	err := ValidateGoalClock(s.name, goalID, stampNanos, goalDomain, s.serverDomain)
@@ -455,7 +465,8 @@ func (s *ActionServer) CancelGoal(goalID string, nowNanos int64) error {
 		s.pendingGoal = nil
 		return nil
 	}
-	if res, ok := s.results[goalID]; ok {
+	res, ok := s.results[goalID]
+	if ok {
 		return fmt.Errorf("core: action %q: cancel goal %q already terminal as %s", s.name, goalID, res.status.String())
 	}
 	return fmt.Errorf("core: action %q: unknown goal %q for cancel", s.name, goalID)
@@ -497,6 +508,8 @@ func (s *ActionServer) PublishFeedback(goalID string, payload []byte, nowNanos i
 func (s *ActionServer) FeedbackSnapshot(goalID string, nowNanos int64) ([]FeedbackSample, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	expiredTarget := s.expiredResultLocked(goalID, nowNanos)
+	s.purgeExpiredLocked(nowNanos)
 	if s.activeGoal != nil && s.activeGoal.id == goalID {
 		return copyFeedback(s.activeGoal.feedback), nil
 	}
@@ -506,6 +519,10 @@ func (s *ActionServer) FeedbackSnapshot(goalID string, nowNanos int64) ([]Feedba
 	res, ok := s.results[goalID]
 	if !ok {
 		s.purgeExpiredLocked(nowNanos)
+		if expiredTarget {
+			return nil, fmt.Errorf("core: action %q: feedback for goal %q timed out", s.name, goalID)
+		}
+
 		return nil, fmt.Errorf("core: action %q: unknown goal %q for feedback", s.name, goalID)
 	}
 	if s.isExpiredLocked(res, nowNanos) {
@@ -523,6 +540,7 @@ func (s *ActionServer) FeedbackSnapshot(goalID string, nowNanos int64) ([]Feedba
 func (s *ActionServer) FeedbackLost(goalID string, nowNanos int64) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.purgeExpiredLocked(nowNanos)
 	if s.activeGoal != nil && s.activeGoal.id == goalID {
 		return s.activeGoal.lost, true
 	}
@@ -587,6 +605,8 @@ func (s *ActionServer) CompleteGoal(goalID string, status GoalStatus, result []b
 func (s *ActionServer) GetResult(goalID string, nowNanos int64) ([]byte, GoalStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	expiredTarget := s.expiredResultLocked(goalID, nowNanos)
+	s.purgeExpiredLocked(nowNanos)
 	if s.activeGoal != nil && s.activeGoal.id == goalID {
 		return nil, GoalUnknown, fmt.Errorf("core: action %q: goal %q is not complete", s.name, goalID)
 	}
@@ -596,6 +616,10 @@ func (s *ActionServer) GetResult(goalID string, nowNanos int64) ([]byte, GoalSta
 	res, ok := s.results[goalID]
 	if !ok {
 		s.purgeExpiredLocked(nowNanos)
+		if expiredTarget {
+			return nil, GoalUnknown, fmt.Errorf("core: action %q: result for goal %q timed out", s.name, goalID)
+		}
+
 		return nil, GoalUnknown, fmt.Errorf("core: action %q: unknown goal %q for result", s.name, goalID)
 	}
 	if s.isExpiredLocked(res, nowNanos) {
@@ -681,6 +705,7 @@ func (s *ActionServer) PendingGoalID() (string, bool) {
 func (s *ActionServer) GoalStatusOf(goalID string, nowNanos int64) (GoalStatus, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.purgeExpiredLocked(nowNanos)
 	if s.activeGoal != nil && s.activeGoal.id == goalID {
 		return s.activeGoal.status, true
 	}
@@ -707,6 +732,19 @@ func (s *ActionServer) GoalStatusOf(goalID string, nowNanos int64) (GoalStatus, 
 // mutation cannot rewrite the cache. The cache survives slot clearing and
 // handle close independent of goal lifetime.
 func (s *ActionServer) cacheLocked(goal *actionGoal, status GoalStatus, payload []byte, nowNanos int64) {
+	if s.results == nil {
+		s.results = make(map[string]*actionResult)
+	}
+
+	s.purgeExpiredLocked(nowNanos)
+
+	_, exists := s.results[goal.id]
+	if !exists {
+		for len(s.results) >= maxActionResults {
+			s.evictOldestResultLocked()
+		}
+	}
+
 	cp := append([]byte(nil), payload...)
 	s.results[goal.id] = &actionResult{
 		status:         status,
@@ -715,6 +753,37 @@ func (s *ActionServer) cacheLocked(goal *actionGoal, status GoalStatus, payload 
 		feedback:       copyFeedback(goal.feedback),
 		lost:           goal.lost,
 	}
+}
+
+// evictOldestResultLocked drops the least recently completed result
+// and counts the eviction. The caller holds mu and the cache is
+// non-empty.
+func (s *ActionServer) evictOldestResultLocked() {
+	var oldestID string
+
+	var oldestAt int64
+	found := false
+
+	for id, res := range s.results {
+		if !found || res.completedNanos < oldestAt {
+			oldestID = id
+			oldestAt = res.completedNanos
+			found = true
+		}
+	}
+
+	if found {
+		delete(s.results, oldestID)
+		s.droppedResults++
+	}
+}
+
+// DroppedResultCount returns the monotonic count of bounded result evictions.
+func (s *ActionServer) DroppedResultCount() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.droppedResults
 }
 
 // isExpiredLocked reports whether a result reached retention from completion.
@@ -729,6 +798,19 @@ func (s *ActionServer) isExpiredLocked(res *actionResult, nowNanos int64) bool {
 		return false
 	}
 	return saturatingSub(nowNanos, res.completedNanos) >= s.resultTimeoutNanos
+}
+
+// expiredResultLocked reports whether goalID names a retained
+// result already expired at nowNanos. Read entry points capture
+// this before the sweep so the queried goal keeps its timed-out
+// error instead of collapsing into unknown. Callers hold mu.
+func (s *ActionServer) expiredResultLocked(goalID string, nowNanos int64) bool {
+	res, ok := s.results[goalID]
+	if !ok {
+		return false
+	}
+
+	return s.isExpiredLocked(res, nowNanos)
 }
 
 // purgeExpiredLocked evicts results whose retention lapsed at nowNanos.

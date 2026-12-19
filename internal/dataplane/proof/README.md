@@ -29,4 +29,13 @@ land in pending, on success, abort, or late arrival), cancel freezes
 takes and returns an error, no loss or starvation absent cancel plus
 close, a close strands only that backend's queued samples, deadlock
 freedom. The race returns the first win immediately while stragglers
-drain late; concurrent TakeBytes callers serialize on takeMu.
+drain late; concurrent TakeBytes callers serialize on a context-aware
+semaphore and each take waits for the prior race's drain generation
+to finish before racing again.
+
+Known divergence: `Router.Close` is not modeled as such. `Close(c)`
+models one backend closing mid-race, after which pending samples
+stay deliverable in the model. The real `Router.Close` reports
+`ErrBackendClosed` from takes even when pending holds buffered
+samples, stranding them undelivered. Treat post-Close pending
+samples as abandoned; the proof covers backend-close behavior only.

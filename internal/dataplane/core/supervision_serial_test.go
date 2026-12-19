@@ -760,3 +760,318 @@ func assertSerialOrder(t *testing.T, got, want []string) {
 		}
 	}
 }
+
+// TestSerialDeactivateStopsDeliveryBeforeTeardown proves teardown
+// callbacks never race delivery: once the Deactivate callback is
+// entered, no Take runs again, including after Deactivate returns.
+func TestSerialDeactivateStopsDeliveryBeforeTeardown(t *testing.T) {
+	t.Parallel()
+
+	var takes atomic.Int64
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var atTeardown atomic.Int64
+
+	group := newSerialTestGroup(t, SerialEntity{
+		Name: "worker",
+		Take: func() bool {
+			takes.Add(1)
+
+			return true
+		},
+		Deactivate: func() error {
+			atTeardown.Store(takes.Load())
+			once.Do(func() { close(entered) })
+			<-release
+
+			return nil
+		},
+	})
+	defer group.Destroy()
+
+	stop := make(chan struct{})
+	spinDone := make(chan struct{})
+
+	go func() {
+		defer close(spinDone)
+		group.Spin(stop)
+	}()
+
+	waitSerialCount(t, &takes, 1, 5*time.Second)
+
+	deactivated := make(chan error, 1)
+
+	go func() {
+		deactivated <- group.Deactivate()
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serial: deactivate callback never entered")
+	}
+
+	countAtTeardown := atTeardown.Load()
+
+	close(release)
+
+	select {
+	case err := <-deactivated:
+		if err != nil {
+			t.Fatalf("serial: deactivate: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serial: deactivate never returned")
+	}
+
+	close(stop)
+
+	select {
+	case <-spinDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serial: spin never stopped")
+	}
+
+	if got := takes.Load(); got != countAtTeardown {
+		t.Fatalf("serial: takes after teardown began = %d, want frozen %d", got, countAtTeardown)
+	}
+}
+
+// serialCountingTake returns a Take that records each call and
+// never reports work, so one SpinOnce scans every delivered entity.
+func serialCountingTake(counter *atomic.Int32) func() bool {
+	return func() bool {
+		counter.Add(1)
+
+		return false
+	}
+}
+
+// assertSerialPartialTeardown runs one failing teardown round
+// and proves restored delivery skips the torn-down entity.
+func assertSerialPartialTeardown(t *testing.T, group *SerialGroup, calls map[string]*atomic.Int32, name string, run func(*SerialGroup) error) {
+	t.Helper()
+
+	if err := run(group); err == nil {
+		t.Fatalf("serial: partial %s succeeded, want error", name)
+	}
+
+	if !group.IsActive() {
+		t.Fatalf("serial: group inactive after failed %s, want restored delivery", name)
+	}
+
+	if group.SpinOnce() {
+		t.Fatalf("serial: spin reported work from all-false takes")
+	}
+
+	if got := calls["e3"].Load(); got != 0 {
+		t.Fatalf("serial: already-torn-down e3 Take ran %d times after failed %s restore, want 0", got, name)
+	}
+
+	if calls["e1"].Load() == 0 || calls["e2"].Load() == 0 {
+		t.Fatalf("serial: restored delivery skipped live entities e1=%d e2=%d, want both called", calls["e1"].Load(), calls["e2"].Load())
+	}
+}
+
+// TestSerialPartialTeardownKeepsTornDownExcluded proves a failed
+// Deactivate (second entity in reverse order) and a failed Shutdown
+// each restore group delivery without resurrecting the third
+// entity, already successfully torn down in the failed round.
+func TestSerialPartialTeardownKeepsTornDownExcluded(t *testing.T) {
+	t.Parallel()
+
+	boom := errors.New("serial test: teardown boom")
+
+	cases := []struct {
+		name    string
+		failing func(func() bool) SerialEntity
+		run     func(*SerialGroup) error
+	}{
+		{"deactivate", func(take func() bool) SerialEntity {
+			return SerialEntity{Name: "e2", Take: take, Deactivate: func() error { return fmt.Errorf("deactivate e2: %w", boom) }}
+		}, (*SerialGroup).Deactivate},
+		{"shutdown", func(take func() bool) SerialEntity {
+			return SerialEntity{Name: "e2", Take: take, Shutdown: func() error { return fmt.Errorf("shutdown e2: %w", boom) }}
+		}, (*SerialGroup).Shutdown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := map[string]*atomic.Int32{"e1": {}, "e2": {}, "e3": {}}
+
+			group := newSerialTestGroup(t,
+				SerialEntity{Name: "e1", Take: serialCountingTake(calls["e1"])},
+				tc.failing(serialCountingTake(calls["e2"])),
+				SerialEntity{Name: "e3", Take: serialCountingTake(calls["e3"])},
+			)
+			defer group.Destroy()
+
+			assertSerialPartialTeardown(t, group, calls, tc.name, tc.run)
+		})
+	}
+}
+
+// TestSerialDetachCleanupFailureKeepsEntityExcluded proves a
+// Detach whose Cleanup fails restores group delivery for the
+// remaining entities while the torn-down entity receives no Take.
+func TestSerialDetachCleanupFailureKeepsEntityExcluded(t *testing.T) {
+	t.Parallel()
+
+	boom := errors.New("serial test: cleanup boom")
+	otherCalls := &atomic.Int32{}
+	workerCalls := &atomic.Int32{}
+
+	group := newSerialTestGroup(t,
+		SerialEntity{Name: "other", Take: serialCountingTake(otherCalls)},
+		SerialEntity{
+			Name: "worker",
+			Take: serialCountingTake(workerCalls),
+			Cleanup: func() error {
+				return fmt.Errorf("cleanup worker: %w", boom)
+			},
+		},
+	)
+	defer group.Destroy()
+
+	if err := group.Detach("worker"); err == nil {
+		t.Fatalf("serial: detach with failing cleanup succeeded, want error")
+	}
+
+	if group.Len() != 2 {
+		t.Fatalf("serial: len = %d after failed detach, want entity kept for retry", group.Len())
+	}
+
+	if !group.IsActive() {
+		t.Fatalf("serial: group inactive after failed detach, want restored delivery")
+	}
+
+	if group.SpinOnce() {
+		t.Fatalf("serial: spin reported work from all-false takes")
+	}
+
+	if got := workerCalls.Load(); got != 0 {
+		t.Fatalf("serial: cleanup-failed worker Take ran %d times after restore, want 0", got)
+	}
+
+	if otherCalls.Load() == 0 {
+		t.Fatalf("serial: restored delivery skipped remaining entity, want called")
+	}
+}
+
+// serialRevivalCase describes one partial-teardown revival scenario:
+// the failing second entity, an optional prepare step, the failing
+// teardown run, and whether that failure restores group delivery.
+type serialRevivalCase struct {
+	name     string
+	failing  func(func() bool) SerialEntity
+	prepare  func(*SerialGroup) error
+	run      func(*SerialGroup) error
+	restored bool
+}
+
+// serialRevivalCases returns the Deactivate, Shutdown, and Cleanup
+// revival scenarios, each failing on the second entity in reverse
+// teardown order so the third entity is already torn down.
+func serialRevivalCases(boom error) []serialRevivalCase {
+	return []serialRevivalCase{
+		{"deactivate", func(take func() bool) SerialEntity {
+			return SerialEntity{Name: "e2", Take: take, Deactivate: func() error { return fmt.Errorf("deactivate e2: %w", boom) }}
+		}, nil, (*SerialGroup).Deactivate, true},
+		{"shutdown", func(take func() bool) SerialEntity {
+			return SerialEntity{Name: "e2", Take: take, Shutdown: func() error { return fmt.Errorf("shutdown e2: %w", boom) }}
+		}, nil, (*SerialGroup).Shutdown, true},
+		{"cleanup", func(take func() bool) SerialEntity {
+			return SerialEntity{Name: "e2", Take: take, Cleanup: func() error { return fmt.Errorf("cleanup e2: %w", boom) }}
+		}, (*SerialGroup).Deactivate, (*SerialGroup).Cleanup, false},
+	}
+}
+
+// TestSerialRevivalAfterPartialTeardown proves a partial teardown
+// round can be revived by a successful Configure plus Activate: a
+// failed Deactivate, Cleanup, or Shutdown leaves the group configured
+// with the already-torn-down third entity excluded, and Configure
+// (shutdown and teardown exclusion) plus Activate (deactivated
+// exclusion) must clear that exclusion so Take delivers again. Before
+// the fix Configure and Activate early-returned without clearing, so
+// the revived entity stayed excluded forever. The pre-revival phase
+// also covers retry-without-Configure: restored delivery (Deactivate
+// and Shutdown cases) still skips the torn-down entity.
+func TestSerialRevivalAfterPartialTeardown(t *testing.T) {
+	t.Parallel()
+
+	cases := serialRevivalCases(errors.New("serial test: teardown boom"))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkSerialRevivalAfterPartialTeardown(t, tc)
+		})
+	}
+}
+
+// checkSerialRevivalAfterPartialTeardown runs one revival scenario:
+// fail the teardown round, then Configure plus Activate must deliver
+// every entity again.
+func checkSerialRevivalAfterPartialTeardown(t *testing.T, tc serialRevivalCase) {
+	t.Helper()
+
+	calls := map[string]*atomic.Int32{"e1": {}, "e2": {}, "e3": {}}
+
+	group := newSerialTestGroup(t,
+		SerialEntity{Name: "e1", Take: serialCountingTake(calls["e1"])},
+		tc.failing(serialCountingTake(calls["e2"])),
+		SerialEntity{Name: "e3", Take: serialCountingTake(calls["e3"])},
+	)
+	defer group.Destroy()
+
+	if tc.prepare != nil {
+		if err := tc.prepare(group); err != nil {
+			t.Fatalf("serial: prepare for %s revival: %v", tc.name, err)
+		}
+	}
+
+	runSerialRevivalFailure(t, group, calls, tc)
+
+	for _, counter := range calls {
+		counter.Store(0)
+	}
+
+	if err := group.Configure(); err != nil {
+		t.Fatalf("serial: revival configure after failed %s: %v", tc.name, err)
+	}
+	if err := group.Activate(); err != nil {
+		t.Fatalf("serial: revival activate after failed %s: %v", tc.name, err)
+	}
+
+	if group.SpinOnce() {
+		t.Fatalf("serial: spin reported work from all-false takes after %s revival", tc.name)
+	}
+
+	for name, counter := range calls {
+		if counter.Load() == 0 {
+			t.Fatalf("serial: entity %s Take never ran after %s revival, want delivered", name, tc.name)
+		}
+	}
+}
+
+// runSerialRevivalFailure runs the failing teardown round for one
+// revival scenario and proves the pre-revival exclusion state.
+func runSerialRevivalFailure(t *testing.T, group *SerialGroup, calls map[string]*atomic.Int32, tc serialRevivalCase) {
+	t.Helper()
+
+	if tc.restored {
+		assertSerialPartialTeardown(t, group, calls, tc.name, tc.run)
+		return
+	}
+
+	if err := tc.run(group); err == nil {
+		t.Fatalf("serial: partial %s succeeded, want error", tc.name)
+	}
+	if group.IsActive() {
+		t.Fatalf("serial: group active after failed %s, want inactive", tc.name)
+	}
+}

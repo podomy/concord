@@ -54,7 +54,8 @@ func (c RouterConfig) Validate() error {
 // Use NewRouter to build one; the zero value is not usable.
 type Router struct {
 	mu       sync.Mutex
-	takeMu   sync.Mutex
+	takeSem  chan struct{}
+	joinSem  chan struct{}
 	backends map[string]Backend
 	order    []string
 	cfg      RouterConfig
@@ -67,6 +68,39 @@ type Router struct {
 	pending []IncomingMessage
 	closed  bool
 	joined  bool
+	// joinedBackends tracks per-backend join success so a retry
+	// after a partial join only calls backends that have not joined
+	// yet instead of re-joining the whole fan-out.
+	joinedBackends map[string]bool
+	// drainDone is closed when the current race generation's late
+	// drain finishes. The next take waits on it (under its own ctx)
+	// so a delayed simultaneous winner from the prior race is
+	// buffered ahead of any sample a fresh race could produce,
+	// preserving delivery order. Nil means no drain is running.
+	drainDone chan struct{}
+	// closeAttempt is non-nil while a Close attempt is in flight.
+	// Concurrent closers hold the attempt pointer they waited on
+	// and read its err slot directly after done closes, so every
+	// waiter reports the outcome of the attempt it actually waited
+	// on even if a retry attempt starts and finishes first.
+	closeAttempt *routerCloseAttempt
+	// joinInfo is the first DiscoveryInfo under which a backend
+	// joined successfully, and joinInfoSet marks it stored. Later
+	// joins must match its DomainID and Range (see JoinDiscovery).
+	joinInfo    DiscoveryInfo
+	joinInfoSet bool
+	// backendClosed tracks per-backend close success so a retry
+	// after a failed backend close only retries the failures.
+	backendClosed map[string]bool
+}
+
+// routerCloseAttempt carries one Close attempt's outcome to the
+// closers waiting on that exact attempt.
+type routerCloseAttempt struct {
+	// done closes when the attempt finishes.
+	done chan struct{}
+	// err is the attempt outcome, written before done closes.
+	err error
 }
 
 // routerTakeResult carries one backend take outcome.
@@ -92,6 +126,53 @@ func (r *Router) checkReady() error {
 	return nil
 }
 
+// takeSemaphore returns the take semaphore, creating it lazily.
+//
+// The zero value has no semaphore; checkReady rejects it before any
+// take proceeds, but creating here keeps the helper total.
+func (r *Router) takeSemaphore() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.takeSem == nil {
+		r.takeSem = make(chan struct{}, 1)
+	}
+
+	return r.takeSem
+}
+
+// joinSemaphore returns the join semaphore, creating it lazily.
+func (r *Router) joinSemaphore() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.joinSem == nil {
+		r.joinSem = make(chan struct{}, 1)
+	}
+
+	return r.joinSem
+}
+
+// acquireRouterSem takes one buffered-1 semaphore or reports ctx.Err.
+//
+// A caller queued behind an in-flight take or join still honors its
+// own context promptly instead of blocking on a mutex past cancel.
+func acquireRouterSem(ctx context.Context, sem chan struct{}, op string) (func(), error) {
+	err := ctx.Err()
+	if err != nil {
+		return nil, fmt.Errorf("dataplane: router %s context done: %w", op, err)
+	}
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		err := ctx.Err()
+
+		return nil, fmt.Errorf("dataplane: router %s context done: %w", op, err)
+	}
+}
+
 // NewRouter builds a Router over explicit backends and config.
 func NewRouter(backends map[string]Backend, cfg RouterConfig) (*Router, error) {
 	err := cfg.Validate()
@@ -103,12 +184,14 @@ func NewRouter(backends map[string]Backend, cfg RouterConfig) (*Router, error) {
 		return nil, errors.New("dataplane: router needs at least one backend") //nolint:wrapcheck // new error, nothing to wrap
 	}
 
-	if _, ok := backends[cfg.Default]; !ok {
+	_, ok := backends[cfg.Default]
+	if !ok {
 		return nil, fmt.Errorf("dataplane: router unknown default backend %q", cfg.Default)
 	}
 
 	for i, route := range cfg.Routes {
-		if _, ok := backends[route.BackendName]; !ok {
+		_, ok := backends[route.BackendName]
+		if !ok {
 			return nil, fmt.Errorf("dataplane: router route %d unknown backend %q", i, route.BackendName)
 		}
 	}
@@ -147,9 +230,13 @@ func NewRouter(backends map[string]Backend, cfg RouterConfig) (*Router, error) {
 	order = append(order, extra...)
 
 	return &Router{
-		backends: copied,
-		order:    order,
-		cfg:      RouterConfig{Default: cfg.Default, Routes: routes},
+		backends:       copied,
+		order:          order,
+		cfg:            RouterConfig{Default: cfg.Default, Routes: routes},
+		takeSem:        make(chan struct{}, 1),
+		joinSem:        make(chan struct{}, 1),
+		joinedBackends: make(map[string]bool),
+		backendClosed:  make(map[string]bool),
 	}, nil
 }
 
@@ -177,7 +264,8 @@ func (r *Router) PublishBytes(ctx context.Context, msg OutgoingMessage) error {
 		return fmt.Errorf("dataplane: router publish context done: %w", err)
 	}
 
-	if err := r.checkReady(); err != nil {
+	err = r.checkReady()
+	if err != nil {
 		return err
 	}
 
@@ -317,7 +405,7 @@ func raceTakes(ctx context.Context, r *Router, order []string, backends map[stri
 				continue
 			}
 
-			go r.drainRaceResults(results, remaining)
+			r.spawnDrainAfterRace(results, remaining)
 
 			return res.msg, nil
 		}
@@ -348,45 +436,111 @@ func (r *Router) abortRace(ctx context.Context, results <-chan routerTakeResult,
 				r.bufferPending([]IncomingMessage{res.msg})
 			}
 		default:
-			go r.drainRaceResults(results, remaining)
+			r.spawnDrainAfterRace(results, remaining)
 
 			return fmt.Errorf("dataplane: router take context done: %w", err)
 		}
 	}
 }
 
+// spawnDrainAfterRace starts the late-drain goroutine for a race
+// that still has remaining backend outcomes outstanding.
+func (r *Router) spawnDrainAfterRace(results <-chan routerTakeResult, remaining int) {
+	if remaining <= 0 {
+		return
+	}
+
+	done := r.beginDrain()
+	go r.drainRaceResults(results, remaining, done)
+}
+
+// beginDrain registers a new drain generation and returns its done
+// channel. The winning or aborted take itself never waits on it;
+// the next take does (see waitForDrain).
+func (r *Router) beginDrain() chan struct{} {
+	done := make(chan struct{})
+
+	r.mu.Lock()
+	r.drainDone = done
+	r.mu.Unlock()
+
+	return done
+}
+
+// waitForDrain blocks until the prior race generation's drain
+// finishes buffering its late successes, or ctx ends. Takes run
+// serially on the take semaphore and each waits here before racing
+// again, so generations never overlap and a delayed simultaneous
+// winner from the prior race is delivered ahead of anything a
+// fresh race produces.
+func (r *Router) waitForDrain(ctx context.Context) error {
+	r.mu.Lock()
+	done := r.drainDone
+	r.mu.Unlock()
+
+	if done == nil {
+		return nil
+	}
+
+	select {
+	case <-ctx.Done():
+		err := ctx.Err()
+
+		return fmt.Errorf("dataplane: router take context done: %w", err)
+	case <-done:
+		return nil
+	}
+}
+
 // drainRaceResults buffers late simultaneous successes after the
 // winner returns. Errors are ignored: the winning take already
 // succeeded. It terminates after count receives; every sender
-// terminates because the race context is cancelled on return.
-func (r *Router) drainRaceResults(results <-chan routerTakeResult, count int) {
+// terminates because the race context is cancelled on return. On
+// completion it clears the registered drain generation and closes
+// done so the waiting next take proceeds.
+func (r *Router) drainRaceResults(results <-chan routerTakeResult, count int, done chan struct{}) {
 	for range count {
-		if res := <-results; res.err == nil {
+		res := <-results
+		if res.err == nil {
 			r.bufferPending([]IncomingMessage{res.msg})
 		}
 	}
+
+	r.mu.Lock()
+	if r.drainDone == done {
+		r.drainDone = nil
+	}
+	r.mu.Unlock()
+
+	close(done)
 }
 
 // TakeBytes races backends concurrently and returns the first message.
 //
-// Takes serialize on takeMu; concurrent callers queue behind the
-// in-flight race. The first winning backend returns immediately;
-// late simultaneous successes buffer for later takes. Cancellation
-// reports ctx.Err and buffers arrived successes instead of dropping
-// them; a closed router reports ErrBackendClosed even with buffered
-// samples waiting.
+// Takes serialize on a context-aware semaphore; concurrent callers
+// queue behind the in-flight race but still honor their own ctx
+// while waiting. The first winning backend returns immediately;
+// late simultaneous successes buffer for later takes. Each take
+// first waits for the prior race generation's drain to finish (see
+// waitForDrain) so delayed simultaneous winners keep their place
+// ahead of fresh-race samples. Cancellation reports ctx.Err and
+// buffers arrived successes instead of dropping them; a closed
+// router reports ErrBackendClosed even with buffered samples waiting.
 func (r *Router) TakeBytes(ctx context.Context) (IncomingMessage, error) {
-	r.takeMu.Lock()
-	defer r.takeMu.Unlock()
-
-	err := ctx.Err()
+	// checkReady runs before takeSemaphore: a nil or zero router
+	// reports not-initialized like PublishBytes instead of
+	// dereferencing a nil receiver acquiring the semaphore.
+	err := r.checkReady()
 	if err != nil {
-		return IncomingMessage{}, fmt.Errorf("dataplane: router take context done: %w", err)
-	}
-
-	if err := r.checkReady(); err != nil {
 		return IncomingMessage{}, err
 	}
+
+	releaseTake, err := acquireRouterSem(ctx, r.takeSemaphore(), "take")
+	if err != nil {
+		return IncomingMessage{}, err
+	}
+
+	defer releaseTake()
 
 	r.mu.Lock()
 	closed, joined := r.closed, r.joined
@@ -400,7 +554,22 @@ func (r *Router) TakeBytes(ctx context.Context) (IncomingMessage, error) {
 		return IncomingMessage{}, ErrNotJoined
 	}
 
-	if msg, ok := r.drainPending(); ok {
+	err = r.waitForDrain(ctx)
+	if err != nil {
+		return IncomingMessage{}, err
+	}
+
+	// Recheck ctx after the drain wait: cancellation landing while
+	// waiting (including a wait that returned via the drain side)
+	// must not deliver a pending sample to a dead context. The
+	// buffered sample stays pending for a later live take.
+	err = ctx.Err()
+	if err != nil {
+		return IncomingMessage{}, fmt.Errorf("dataplane: router take context done: %w", err)
+	}
+
+	msg, ok := r.drainPending()
+	if ok {
 		return r.deliverDrained(msg)
 	}
 
@@ -449,16 +618,66 @@ func (r *Router) fanOut(ctx context.Context, op string, call func(Backend) error
 //
 // The router counts as joined only when every backend accepts;
 // a partial join leaves it unjoined so later takes fail loudly
-// instead of running on a subset.
+// instead of running on a subset. Per-backend successes are
+// remembered: a retry after a partial failure calls only the
+// backends that have not joined yet, so join itself need not be
+// idempotent on already-joined backends. Concurrent joins
+// serialize on a context-aware semaphore. The first DiscoveryInfo
+// under which any backend joins successfully is stored: a later
+// join whose DomainID or Range differs from it fails loudly
+// before any backend runs, because already-joined backends cannot
+// switch discovery domain or range under a live fan-out. A retry
+// after a partial join must therefore repeat the same DomainID
+// and Range; a fully successful re-join with the same info is a
+// no-op skip.
 func (r *Router) JoinDiscovery(ctx context.Context, info DiscoveryInfo) error {
-	if err := r.checkReady(); err != nil {
+	err := r.checkReady()
+	if err != nil {
 		return err
 	}
 
-	if err := r.fanOut(ctx, "join", func(backend Backend) error {
-		return backend.JoinDiscovery(ctx, info)
-	}); err != nil {
+	releaseJoin, err := acquireRouterSem(ctx, r.joinSemaphore(), "join")
+	if err != nil {
 		return err
+	}
+
+	defer releaseJoin()
+
+	err = ctx.Err()
+	if err != nil {
+		return fmt.Errorf("dataplane: router join context done: %w", err)
+	}
+
+	order, backends, err := r.snapshotJoin(info)
+	if err != nil {
+		return err
+	}
+
+	var firstErr error
+
+	for _, name := range order {
+		r.mu.Lock()
+		already := r.joinedBackends[name]
+		r.mu.Unlock()
+
+		if already {
+			continue
+		}
+
+		err := backends[name].JoinDiscovery(ctx, info)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("dataplane: router join backend %q: %w", name, err)
+			}
+
+			continue
+		}
+
+		r.noteBackendJoined(name, info)
+	}
+
+	if firstErr != nil {
+		return firstErr
 	}
 
 	// Re-check under the lock: a Close that landed mid-join must win
@@ -466,6 +685,48 @@ func (r *Router) JoinDiscovery(ctx context.Context, info DiscoveryInfo) error {
 	// gate. Takes check closed first so a closed+joined router still
 	// reports ErrBackendClosed everywhere.
 	return r.markJoined()
+}
+
+// snapshotJoin gates one join on closed and on the stored join
+// info, then snapshots the fan-out order. A stored info whose
+// DomainID or Range differs from info fails loudly before any
+// backend runs.
+func (r *Router) snapshotJoin(info DiscoveryInfo) ([]string, map[string]Backend, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return nil, nil, ErrBackendClosed
+	}
+
+	if r.joinInfoSet && (info.DomainID != r.joinInfo.DomainID || info.Range != r.joinInfo.Range) {
+		stored := r.joinInfo
+
+		return nil, nil, fmt.Errorf("dataplane: router join domain %d range %d mismatches joined domain %d range %d", info.DomainID, int(info.Range), stored.DomainID, int(stored.Range))
+	}
+
+	order := append([]string(nil), r.order...)
+	backends := r.backends
+
+	return order, backends, nil
+}
+
+// noteBackendJoined records one backend's successful join and
+// stores the join info on the first success.
+func (r *Router) noteBackendJoined(name string, info DiscoveryInfo) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.joinedBackends == nil {
+		r.joinedBackends = make(map[string]bool)
+	}
+
+	r.joinedBackends[name] = true
+
+	if !r.joinInfoSet {
+		r.joinInfo = info
+		r.joinInfoSet = true
+	}
 }
 
 // markJoined marks the router joined unless a concurrent Close won.
@@ -484,7 +745,8 @@ func (r *Router) markJoined() error {
 
 // ReportLiveliness fans out one report to all backends.
 func (r *Router) ReportLiveliness(ctx context.Context, report LivelinessReport) error {
-	if err := r.checkReady(); err != nil {
+	err := r.checkReady()
+	if err != nil {
 		return err
 	}
 
@@ -506,36 +768,107 @@ func (r *Router) ReportLiveliness(ctx context.Context, report LivelinessReport) 
 }
 
 // Close closes all backends once and stays idempotent.
+//
+// Concurrent closers wait for the in-flight attempt to finish and
+// report that attempt's outcome instead of returning early while
+// backends are still closing. Each waiter holds the attempt struct
+// it waited on and reads its error slot directly, so its result
+// stays attributed to that attempt even when a retry attempt
+// starts and finishes before the waiter wakes. A backend whose
+// Close fails is not marked closed, so a later Close retries
+// exactly the failed backends; successes are never re-closed. The
+// router stays closed to new operations from the first attempt
+// onward.
 func (r *Router) Close() error {
-	if err := r.checkReady(); err != nil {
+	err := r.checkReady()
+	if err != nil {
 		return err
 	}
 
 	r.mu.Lock()
-	if r.closed {
+
+	if r.closeAttempt != nil {
+		attempt := r.closeAttempt
 		r.mu.Unlock()
+
+		<-attempt.done
+
+		return attempt.err
+	}
+
+	if r.closed && len(r.backendClosed) == len(r.order) {
+		r.mu.Unlock()
+
 		return nil
 	}
 
 	r.closed = true
-	order := append([]string(nil), r.order...)
+	attempt := &routerCloseAttempt{done: make(chan struct{})}
+	r.closeAttempt = attempt
+	todo := r.closeTodoLocked()
 	backends := r.backends
 	r.mu.Unlock()
 
+	firstErr := r.runCloseAttempt(todo, backends)
+	r.finishCloseAttempt(attempt, firstErr)
+
+	return firstErr
+}
+
+// closeTodoLocked returns backends not yet successfully closed. The
+// caller holds mu.
+func (r *Router) closeTodoLocked() []string {
+	var todo []string
+
+	for _, name := range r.order {
+		if !r.backendClosed[name] {
+			todo = append(todo, name)
+		}
+	}
+
+	return todo
+}
+
+// runCloseAttempt closes each todo backend, marking successes so a
+// retry only re-runs failures. It returns the first failure wrapped.
+func (r *Router) runCloseAttempt(todo []string, backends map[string]Backend) error {
 	var firstErr error
 
-	for _, name := range order {
+	for _, name := range todo {
 		err := backends[name].Close()
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("dataplane: router close backend %q: %w", name, err)
 			}
+
+			continue
 		}
+
+		r.mu.Lock()
+
+		if r.backendClosed == nil {
+			r.backendClosed = make(map[string]bool)
+		}
+
+		r.backendClosed[name] = true
+		r.mu.Unlock()
 	}
 
-	if firstErr != nil {
-		return firstErr
+	return firstErr
+}
+
+// finishCloseAttempt records an attempt outcome in its own slot
+// and releases every concurrent closer waiting on that attempt.
+// The error write happens before done closes, so a waiter reading
+// attempt.err after done synchronizes with it.
+func (r *Router) finishCloseAttempt(attempt *routerCloseAttempt, firstErr error) {
+	r.mu.Lock()
+	attempt.err = firstErr
+
+	if r.closeAttempt == attempt {
+		r.closeAttempt = nil
 	}
 
-	return nil
+	close(attempt.done)
+	r.mu.Unlock()
 }

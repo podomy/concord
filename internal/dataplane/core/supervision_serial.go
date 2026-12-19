@@ -7,9 +7,9 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Serial supervision invariants: one callback at a time in a stated order,
@@ -42,8 +42,20 @@ import (
 // Teardown: Destroy sets the destroyed flag, closes the done channel, skips
 // pending Takes, and joins spinners. Destroy is idempotent. Lifecycle and
 // attach calls serialize on the bringup goroutine; SpinOnce, Spin, Destroy,
-// and bond probes are safe for concurrent use. Do not call Destroy from
-// inside a Take callback; call it from another goroutine while Spin runs.
+// and bond probes are safe for concurrent use. Do not call Detach,
+// Deactivate, Cleanup, Shutdown, or Destroy from inside a Take callback:
+// SpinOnce holds runMu across its Take calls and haltDelivery (used by
+// Detach, Deactivate, Cleanup, and Shutdown) acquires runMu to drain an
+// in-flight SpinOnce, so a lifecycle call from a Take deadlocks against
+// itself, and Destroy from a Take running on the Spin goroutine joins
+// itself. Call lifecycle teardown from another goroutine while Spin runs.
+// Entities whose Deactivate, Cleanup, or Shutdown already succeeded stay
+// excluded from delivery even when a later teardown failure restores
+// group delivery for a retry (see restoreDelivery).
+
+// serialSpinIdleSleep paces an idle Spin loop. A brief sleep keeps
+// stop and Destroy latency sub-millisecond without busy-yielding a core.
+const serialSpinIdleSleep = 500 * time.Microsecond
 
 // Serial bond liveliness bounds in nanoseconds.
 const (
@@ -92,6 +104,24 @@ type serialEntry struct {
 	lastHeartbeatNanos int64
 	// hasHeartbeat is true after the first recorded heartbeat.
 	hasHeartbeat bool
+	// deactivated marks an entity whose Deactivate succeeded. It stays
+	// excluded from delivery until a successful Activate clears it,
+	// even when a later teardown failure restores group delivery.
+	deactivated bool
+	// shutdown marks an entity whose Shutdown succeeded. It stays
+	// excluded until a successful Configure clears it.
+	shutdown bool
+	// teardownFailed marks an entity excluded by Detach or Cleanup
+	// teardown that failed partway (including a successful Cleanup
+	// whose removal then failed). It stays excluded until a
+	// successful Configure clears it.
+	teardownFailed bool
+}
+
+// deliveryExcluded reports whether this entity must never receive
+// Take delivery in its current lifecycle state.
+func (e *serialEntry) deliveryExcluded() bool {
+	return e.deactivated || e.shutdown || e.teardownFailed
 }
 
 // SerialGroup delivers attached entities one at a time in priority plus
@@ -254,8 +284,14 @@ func (g *SerialGroup) Attach(e SerialEntity) error {
 // Cleanup runs after a successful Deactivate; a failing Deactivate or Cleanup
 // keeps the entity attached for retry. The order mirrors Attach, which runs
 // Configure plus Activate, so Detach runs Deactivate plus Cleanup without
-// Shutdown, which stays a group teardown step. Serialize Detach with other
-// bringup calls.
+// Shutdown, which stays a group teardown step. Delivery halts before the
+// callbacks run and resumes for the remaining entities after a successful
+// removal; a failing callback restores delivery with the entity still
+// attached, but an entity whose Deactivate succeeded stays excluded, and
+// a Cleanup failure marks the entity excluded outright, so a torn-down
+// entity never receives Take again after delivery resumes. Serialize
+// Detach with other bringup calls, and never call it from a Take
+// callback (see the group lifecycle note).
 func (g *SerialGroup) Detach(name string) error {
 	if g == nil {
 		return errors.New("core: serial group detach on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -273,27 +309,51 @@ func (g *SerialGroup) Detach(name string) error {
 	configured := g.configured
 	entity := g.entries[idx].entity
 	g.mu.Unlock()
+
+	wasActive := g.haltDelivery()
+
 	if active {
 		err := callSerialCallback(entity.Deactivate)
 		if err != nil {
+			g.restoreDelivery(wasActive)
+
 			return fmt.Errorf("core: serial group detach %q deactivate: %w", name, err)
 		}
+
+		g.markSerialLifecycle(name, func(entry *serialEntry) {
+			entry.deactivated = true
+		})
 	}
 	if configured {
 		err := callSerialCallback(entity.Cleanup)
 		if err != nil {
+			g.markSerialLifecycle(name, func(entry *serialEntry) {
+				entry.teardownFailed = true
+			})
+			g.restoreDelivery(wasActive)
+
 			return fmt.Errorf("core: serial group detach %q cleanup: %w", name, err)
 		}
+
+		g.markSerialLifecycle(name, func(entry *serialEntry) {
+			entry.teardownFailed = true
+		})
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	idx = findSerialIndex(g.entries, name)
 	if idx < 0 {
+		g.mu.Unlock()
+		g.restoreDelivery(wasActive)
+
 		return fmt.Errorf("core: serial group detach unknown entity %q", name)
 	}
 	copy(g.entries[idx:], g.entries[idx+1:])
 	g.entries[len(g.entries)-1] = nil
 	g.entries = g.entries[:len(g.entries)-1]
+	g.mu.Unlock()
+
+	g.restoreDelivery(wasActive)
+
 	return nil
 }
 
@@ -321,8 +381,16 @@ func (g *SerialGroup) RegisterPreshutdown(fn func()) error {
 //
 // Success marks the group configured and clears the Shutdown done flag so a
 // later Shutdown runs again after bringup. The call is idempotent once
-// configured. A destroyed group and the first failing callback are errors;
-// the group stays unconfigured on failure.
+// configured, and the idempotent path also clears every entity's shutdown
+// and teardown exclusion plus the group Shutdown flag: a failed Cleanup or
+// Shutdown round leaves the group configured with already-torn-down
+// entities excluded, and this successful Configure is what revives them
+// for a following Activate. Retrying the teardown without Configure
+// leaves the flags intact, so already-torn-down entities stay excluded
+// from the restored delivery. A destroyed group and the first failing
+// callback are errors; the group stays unconfigured on failure. Each
+// successful entity Configure clears that entity's shutdown and teardown
+// exclusion, so a reconfigured entity delivers again after Activate.
 func (g *SerialGroup) Configure() error {
 	if g == nil {
 		return errors.New("core: serial group configure on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -333,6 +401,11 @@ func (g *SerialGroup) Configure() error {
 		return errors.New("core: serial group configure on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	if g.configured {
+		for _, entry := range g.entries {
+			entry.shutdown = false
+			entry.teardownFailed = false
+		}
+		g.shutdown = false
 		g.mu.Unlock()
 		return nil
 	}
@@ -343,6 +416,11 @@ func (g *SerialGroup) Configure() error {
 		if err != nil {
 			return fmt.Errorf("core: serial group configure entity %q: %w", entities[i].Name, err)
 		}
+
+		g.markSerialLifecycle(entities[i].Name, func(entry *serialEntry) {
+			entry.shutdown = false
+			entry.teardownFailed = false
+		})
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -357,8 +435,15 @@ func (g *SerialGroup) Configure() error {
 // Activate runs entity Activate forward in attach order.
 //
 // The group must be configured first. Success marks the group active and
-// SpinOnce starts delivering. The call is idempotent once active. A
-// destroyed group and the first failing callback are errors.
+// SpinOnce starts delivering. The call is idempotent once active, and the
+// idempotent path also clears every entity's deactivated exclusion: a
+// failed Deactivate round restores group delivery with already-deactivated
+// entities excluded, and this successful Activate is what revives them
+// after Configure. Retrying the teardown without Activate leaves the
+// flags intact. A destroyed group and the first failing callback are
+// errors. Each successful entity Activate clears only that entity's
+// deactivated exclusion, so shutdown or teardown-failed entities stay
+// excluded until Configure revives them.
 func (g *SerialGroup) Activate() error {
 	if g == nil {
 		return errors.New("core: serial group activate on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -369,6 +454,9 @@ func (g *SerialGroup) Activate() error {
 		return errors.New("core: serial group activate on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	if g.active {
+		for _, entry := range g.entries {
+			entry.deactivated = false
+		}
 		g.mu.Unlock()
 		return nil
 	}
@@ -383,6 +471,10 @@ func (g *SerialGroup) Activate() error {
 		if err != nil {
 			return fmt.Errorf("core: serial group activate entity %q: %w", entities[i].Name, err)
 		}
+
+		g.markSerialLifecycle(entities[i].Name, func(entry *serialEntry) {
+			entry.deactivated = false
+		})
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -393,11 +485,55 @@ func (g *SerialGroup) Activate() error {
 	return nil
 }
 
+// haltDelivery stops new Take delivery and waits out any in-flight
+// SpinOnce. It reports whether the group was active so callers can
+// restore delivery when a teardown callback fails and a retry may
+// follow. It acquires runMu, which SpinOnce holds across its Take
+// calls, so no caller of haltDelivery (Detach, Deactivate, Cleanup,
+// Shutdown) may run inside a Take callback: it would wait on itself.
+func (g *SerialGroup) haltDelivery() bool {
+	g.mu.Lock()
+	wasActive := g.active
+	g.active = false
+	g.mu.Unlock()
+
+	// Drain an in-flight SpinOnce: it holds runMu from snapshot
+	// through its Take calls, so a brief acquire here guarantees no
+	// Take is running (or starts) once teardown callbacks begin.
+	g.runMu.Lock()
+	g.runMu.Unlock() //nolint:staticcheck // SA2001: empty section is the drain - acquiring runMu waits out any in-flight SpinOnce
+
+	return wasActive
+}
+
+// restoreDelivery re-enables delivery after a failed teardown when
+// the group was active before the halt. A destroyed group stays halted.
+// Restoring group delivery never resurrects an entity already torn
+// down in this round: snapshotTakes skips deactivated, shutdown, and
+// teardown-failed entities until their matching bringup callback
+// (Activate or Configure) succeeds for that entity.
+func (g *SerialGroup) restoreDelivery(wasActive bool) {
+	if !wasActive {
+		return
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.destroyed {
+		g.active = true
+	}
+}
+
 // Deactivate runs entity Deactivate in reverse attach order.
 //
-// Success marks the group inactive and SpinOnce stops calling Take, which
-// rejects new work. The call is idempotent once inactive. The first failing
-// callback is an error and the group stays active for retry.
+// Delivery halts before any teardown callback runs: SpinOnce stops
+// calling Take first, so no callback can race delivery. Success
+// leaves the group inactive. The call is idempotent once inactive.
+// The first failing callback restores delivery and is an error, so
+// the caller may retry Deactivate on a still-active group; entities
+// already deactivated in the failed round stay excluded from the
+// restored delivery. Never call Deactivate from a Take callback.
 func (g *SerialGroup) Deactivate() error {
 	if g == nil {
 		return errors.New("core: serial group deactivate on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -409,15 +545,22 @@ func (g *SerialGroup) Deactivate() error {
 	}
 	entities := copySerialEntities(g.entries)
 	g.mu.Unlock()
+
+	wasActive := g.haltDelivery()
+
 	for i := range slices.Backward(entities) {
 		err := callSerialCallback(entities[i].Deactivate)
 		if err != nil {
+			g.restoreDelivery(wasActive)
+
 			return fmt.Errorf("core: serial group deactivate entity %q: %w", entities[i].Name, err)
 		}
+
+		g.markSerialLifecycle(entities[i].Name, func(entry *serialEntry) {
+			entry.deactivated = true
+		})
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.active = false
+
 	return nil
 }
 
@@ -425,7 +568,9 @@ func (g *SerialGroup) Deactivate() error {
 //
 // The group must be inactive; deactivating first is required. Success clears
 // the configured flag. The call is idempotent once unconfigured. The first
-// failing callback is an error.
+// failing callback is an error. Entities already cleaned stay excluded
+// from delivery until a successful Configure revives them. Never call
+// Cleanup from a Take callback.
 func (g *SerialGroup) Cleanup() error {
 	if g == nil {
 		return errors.New("core: serial group cleanup on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -441,11 +586,20 @@ func (g *SerialGroup) Cleanup() error {
 	}
 	entities := copySerialEntities(g.entries)
 	g.mu.Unlock()
+
+	// Delivery is already inactive, but drain any in-flight SpinOnce
+	// so Cleanup callbacks never overlap a Take.
+	g.haltDelivery()
+
 	for i := range slices.Backward(entities) {
 		err := callSerialCallback(entities[i].Cleanup)
 		if err != nil {
 			return fmt.Errorf("core: serial group cleanup entity %q: %w", entities[i].Name, err)
 		}
+
+		g.markSerialLifecycle(entities[i].Name, func(entry *serialEntry) {
+			entry.teardownFailed = true
+		})
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -456,11 +610,15 @@ func (g *SerialGroup) Cleanup() error {
 // Shutdown runs preshutdown callbacks then entity Shutdown in reverse order.
 //
 // Preshutdown callbacks run in reverse registration order before entities,
-// which run in reverse attach order. Shutdown clears active and configured so
-// the group can be brought up again. The first failing callback is an error.
-// Shutdown is idempotent guarded by a done flag: a second call while already
-// shut down is a no-op success without re-running callbacks. Configure
-// clears the flag so a later Shutdown after bringup runs again.
+// which run in reverse attach order. Delivery halts before any callback
+// runs. Shutdown clears active and configured so the group can be brought
+// up again. The first failing callback restores the prior delivery state
+// and is an error, but entities already shut down in the failed round
+// stay excluded from the restored delivery. Never call Shutdown from a
+// Take callback. Shutdown is idempotent guarded by a done flag: a second
+// call while already shut down is a no-op success without re-running
+// callbacks. Configure clears the flag so a later Shutdown after bringup
+// runs again.
 func (g *SerialGroup) Shutdown() error {
 	if g == nil {
 		return errors.New("core: serial group shutdown on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -478,6 +636,9 @@ func (g *SerialGroup) Shutdown() error {
 	preshutdown := make([]func(), len(g.preshutdown))
 	copy(preshutdown, g.preshutdown)
 	g.mu.Unlock()
+
+	wasActive := g.haltDelivery()
+
 	for i := range slices.Backward(preshutdown) {
 		if preshutdown[i] != nil {
 			preshutdown[i]()
@@ -486,8 +647,14 @@ func (g *SerialGroup) Shutdown() error {
 	for i := range slices.Backward(entities) {
 		err := callSerialCallback(entities[i].Shutdown)
 		if err != nil {
+			g.restoreDelivery(wasActive)
+
 			return fmt.Errorf("core: serial group shutdown entity %q: %w", entities[i].Name, err)
 		}
+
+		g.markSerialLifecycle(entities[i].Name, func(entry *serialEntry) {
+			entry.shutdown = true
+		})
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -503,7 +670,10 @@ func (g *SerialGroup) Shutdown() error {
 // SpinOnce does nothing and reports false when the group is not active or is
 // destroyed, without calling any Take. Ready entities of equal priority run
 // in insertion order. Concurrent SpinOnce callers serialize so callbacks
-// never overlap.
+// never overlap. Take callbacks run under runMu: they must not call
+// Detach, Deactivate, Cleanup, Shutdown, or Destroy (haltDelivery
+// acquires runMu; Destroy joins the Spin goroutine), or they deadlock
+// against the delivery they run inside.
 func (g *SerialGroup) SpinOnce() bool {
 	if g == nil {
 		return false
@@ -525,15 +695,6 @@ func (g *SerialGroup) SpinOnce() bool {
 	return false
 }
 
-// Spin delivers callbacks until stop closes or Destroy runs.
-//
-// Spin is the detached thread entry point: run it with go Spin(stop) where
-// ROS uses a detached executor. A nil stop means run until Destroy. Idle
-// spins yield instead of blocking so Destroy and stop stay responsive. The
-// started channel closes on entry after the worker is counted so Destroy can
-// wait for started then Wait without racing Add. Do not call Destroy from
-// inside a Take callback; call it from the goroutine that owns teardown
-// while Spin runs elsewhere.
 // spinShouldStop reports whether the spinner must exit on done or stop.
 func (g *SerialGroup) spinShouldStop(stop <-chan struct{}) bool {
 	select {
@@ -546,6 +707,17 @@ func (g *SerialGroup) spinShouldStop(stop <-chan struct{}) bool {
 	}
 }
 
+// Spin delivers callbacks until stop closes or Destroy runs.
+//
+// Spin is the detached thread entry point: run it with go Spin(stop) where
+// ROS uses a detached executor. A nil stop means run until Destroy. Idle
+// spins sleep briefly (see serialSpinIdleSleep) instead of busy-yielding,
+// so an idle group costs no core while Destroy and stop stay responsive
+// within one sleep. The started channel closes on entry after the worker
+// is counted so Destroy can wait for started then Wait without racing
+// Add. Do not call Destroy, Detach, Deactivate, Cleanup, or Shutdown
+// from inside a Take callback; call lifecycle teardown from the
+// goroutine that owns teardown while Spin runs elsewhere.
 func (g *SerialGroup) Spin(stop <-chan struct{}) {
 	if g == nil {
 		return
@@ -576,7 +748,7 @@ func (g *SerialGroup) Spin(stop <-chan struct{}) {
 		if g.spinShouldStop(stop) {
 			return
 		}
-		runtime.Gosched()
+		time.Sleep(serialSpinIdleSleep)
 	}
 }
 
@@ -585,7 +757,8 @@ func (g *SerialGroup) Spin(stop <-chan struct{}) {
 // Destroy is idempotent and safe for concurrent use with Spin and SpinOnce.
 // It clears active plus configured so IsActive is false after destroy.
 // After Destroy, SpinOnce reports false without calling Take. A nil group is
-// a no op. Destroy waits for started when Spin ran, then joins workers.
+// a no op. Destroy waits for started when Spin ran, then joins workers, so
+// it must never run inside a Take callback on the Spin goroutine.
 func (g *SerialGroup) Destroy() {
 	if g == nil {
 		return
@@ -906,6 +1079,20 @@ func callSerialCallback(fn func() error) error {
 	return nil
 }
 
+// markSerialLifecycle mutates one attached entry's lifecycle flags
+// under mu. Lifecycle loops copy entities before running callbacks,
+// so per-entity delivery exclusion lands here by name; an entity
+// detached mid-loop simply stays unmarked.
+func (g *SerialGroup) markSerialLifecycle(name string, mutate func(*serialEntry)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	idx := findSerialIndex(g.entries, name)
+	if idx >= 0 {
+		mutate(g.entries[idx])
+	}
+}
+
 // findSerialIndex returns the index of name or minus one when absent.
 func findSerialIndex(entries []*serialEntry, name string) int {
 	for i := range entries {
@@ -930,7 +1117,8 @@ func copySerialEntities(entries []*serialEntry) []SerialEntity {
 // sequence ascending.
 func sortSerialEntries(out []*serialEntry) {
 	slices.SortFunc(out, func(a, b *serialEntry) int {
-		if c := cmp.Compare(a.entity.Priority, b.entity.Priority); c != 0 {
+		c := cmp.Compare(a.entity.Priority, b.entity.Priority)
+		if c != 0 {
 			return c
 		}
 		return cmp.Compare(a.seq, b.seq)
@@ -939,6 +1127,9 @@ func sortSerialEntries(out []*serialEntry) {
 
 // snapshotTakes copies Take callbacks in scan order. It returns nil when the
 // group is destroyed or inactive so SpinOnce skips pending work.
+// Entities excluded by per-entity lifecycle state (deactivated,
+// shutdown, or teardown-failed) never appear, even when group
+// delivery was restored after a failed teardown round.
 func (g *SerialGroup) snapshotTakes() []func() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -950,6 +1141,10 @@ func (g *SerialGroup) snapshotTakes() []func() bool {
 	sortSerialEntries(out)
 	takes := make([]func() bool, 0, len(out))
 	for _, entry := range out {
+		if entry.deliveryExcluded() {
+			continue
+		}
+
 		takes = append(takes, entry.entity.Take)
 	}
 	return takes

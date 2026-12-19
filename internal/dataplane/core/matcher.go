@@ -47,11 +47,14 @@ const DefaultHistoryDepth = 10
 // must map infinite deadline and lease to their vendor infinite and must not
 // invent a separate default encoding, so core profiles interoperate after
 // this call. Keep all depth is preserved verbatim but ignored. Best available
-// and unknown markers pass through for endpoint resolution and validation.
-// Unspecified lifespan passes through untouched because lifespan is publisher
-// side expiry, not an RxO promise. Presentation and latency budget pass
-// through untouched as concrete DDS defaults. The avoidance flag is never resolved, per
-// the actual getter rule.
+// ownership resolves to shared and a best available latency budget
+// sentinel resolves to the concrete zero here; the remaining best
+// available and unknown markers pass through for endpoint resolution
+// and validation. Unspecified lifespan passes through untouched because
+// lifespan is publisher side expiry, not an RxO promise. Presentation
+// and explicit latency budget values pass through untouched as concrete
+// DDS defaults. The avoidance flag is never resolved, per the actual
+// getter rule.
 func ResolveSystemDefaults(p QoSProfile) QoSProfile {
 	out := p
 	if out.History == HistorySystemDefault {
@@ -69,8 +72,11 @@ func ResolveSystemDefaults(p QoSProfile) QoSProfile {
 	if out.Liveliness == LivelinessSystemDefault {
 		out.Liveliness = LivelinessAutomatic
 	}
-	if out.Ownershipqos4 == Ownershipqos4SystemDefault {
+	if out.Ownershipqos4 == Ownershipqos4SystemDefault || out.Ownershipqos4 == Ownershipqos4BestAvailable {
 		out.Ownershipqos4 = Ownershipqos4Shared
+	}
+	if IsBestAvailableDuration(out.LatencyBudget.Duration) {
+		out.LatencyBudget.Duration = Duration{}
 	}
 	if out.Deadline.IsUnspecified() {
 		out.Deadline = InfiniteDuration()

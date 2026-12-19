@@ -117,7 +117,7 @@ func CreateEndpoint(topic, name string, kind EndpointKind, requested QoSProfile,
 	} else {
 		actual = resolveBestAvailable(kind, resolved, visible)
 	}
-	if IsBestAvailableDuration(actual.Deadline) || IsBestAvailableDuration(actual.LeaseDuration) || IsBestAvailableDuration(actual.Lifespan) {
+	if IsBestAvailableDuration(actual.Deadline) || IsBestAvailableDuration(actual.LeaseDuration) || IsBestAvailableDuration(actual.Lifespan) || IsBestAvailableDuration(actual.LatencyBudget.Duration) {
 		return Endpoint{}, fmt.Errorf("core: create endpoint %q on %q: best available duration sentinel survived resolution", name, topic)
 	}
 	err := Validate(actual)
@@ -232,9 +232,11 @@ func hasBestAvailable(p QoSProfile) bool {
 	return p.Reliability == ReliabilityBestAvailable ||
 		p.Durability == DurabilityBestAvailable ||
 		p.Liveliness == LivelinessBestAvailable ||
+		p.Ownershipqos4 == Ownershipqos4BestAvailable ||
 		IsBestAvailableDuration(p.Deadline) ||
 		IsBestAvailableDuration(p.Lifespan) ||
-		IsBestAvailableDuration(p.LeaseDuration)
+		IsBestAvailableDuration(p.LeaseDuration) ||
+		IsBestAvailableDuration(p.LatencyBudget.Duration)
 }
 
 // resolveServiceBestAvailable merges per field: every best available marker
@@ -261,6 +263,12 @@ func resolveServiceBestAvailable(requested, resolved QoSProfile) QoSProfile {
 	}
 	if IsBestAvailableDuration(requested.LeaseDuration) {
 		out.LeaseDuration = svc.LeaseDuration
+	}
+	if requested.Ownershipqos4 == Ownershipqos4BestAvailable {
+		out.Ownershipqos4 = svc.Ownershipqos4
+	}
+	if IsBestAvailableDuration(requested.LatencyBudget.Duration) {
+		out.LatencyBudget = svc.LatencyBudget
 	}
 	return out
 }
@@ -307,6 +315,12 @@ func resolvePublisherBestAvailable(out *QoSProfile, visible []Peer) {
 	if IsBestAvailableDuration(out.Lifespan) {
 		out.Lifespan = UnspecifiedDuration()
 	}
+	if out.Ownershipqos4 == Ownershipqos4BestAvailable {
+		out.Ownershipqos4 = Ownershipqos4Shared
+	}
+	if IsBestAvailableDuration(out.LatencyBudget.Duration) {
+		out.LatencyBudget.Duration = Duration{}
+	}
 }
 
 // resolveSubscriberBestAvailable applies the subscriber rules: reliable
@@ -347,6 +361,12 @@ func resolveSubscriberBestAvailable(out *QoSProfile, visible []Peer) {
 	}
 	if IsBestAvailableDuration(out.Lifespan) {
 		out.Lifespan = UnspecifiedDuration()
+	}
+	if out.Ownershipqos4 == Ownershipqos4BestAvailable {
+		out.Ownershipqos4 = Ownershipqos4Shared
+	}
+	if IsBestAvailableDuration(out.LatencyBudget.Duration) {
+		out.LatencyBudget.Duration = Duration{}
 	}
 }
 
@@ -536,15 +556,25 @@ func EndpointsCanDeliver(publisher, subscriber *Endpoint) bool {
 // for late joiners.
 //
 // It returns true only when the pair is compatible and the offered
-// durability is transient local. Volatile offered keeps no history.
-// Incompatible pairs keep no servable history even when offered is
-// transient local because they stay silent. History kind and depth size
-// retention through RetentionCapacity but never change this decision.
+// durability ranks at or above transient local (transient local,
+// transient, or persistent per DDS 1.4 section 2.2.3.4 ordering).
+// Volatile offered keeps no history. Incompatible pairs keep no servable
+// history even when offered is transient local because they stay silent.
+// History kind and depth size retention through RetentionCapacity but
+// never change this decision.
 func ShouldRetainForLateJoiner(offered, requested QoSProfile) bool {
 	if !PairShouldDeliver(offered, requested) {
 		return false
 	}
-	return offered.Durability == DurabilityTransientLocal
+
+	switch offered.Durability {
+	case DurabilityTransientLocal, Durabilityqos4Transient, Durabilityqos4Persistent:
+		return true
+	case DurabilitySystemDefault, DurabilityVolatile, DurabilityBestAvailable, DurabilityUnknown:
+		return false
+	default:
+		return false
+	}
 }
 
 // EndpointsRetainForLateJoiner reports whether publisher history must be

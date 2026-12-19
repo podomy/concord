@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/podomy/concord/internal/dataplane"
 )
@@ -47,15 +48,72 @@ type endpointKey struct {
 	rosTopic string
 }
 
+// maxDiscoveryRecords bounds retained endpoint records kept in memory.
+//
+// A hostile or buggy peer announcing forever must not grow the cache
+// without bound. Overflow evicts tombstones first; when every record
+// is live the incoming new key is dropped instead of evicting a live
+// record, and every loss ticks dropped so it stays visible.
+const maxDiscoveryRecords = 4096
+
+// maxGenerationFutureSkewNanos is how far ahead of the wall clock a
+// discovery generation may plausibly sit. Generations are seeded from
+// UnixNano (see nextDiscoveryGenerationLocked), so a record claiming a
+// generation far beyond now plus this skew is absurd. Such records are
+// clamped to now plus this skew on install (see clampGeneration)
+// instead of rejected outright: rejecting them forever would lock out
+// a synced writer whenever the receiver clock lags more than the skew
+// behind the writer clock, because the gap never closes while both
+// clocks advance in step. Clamping accepting the clamped watermark
+// lets later legitimately greater writer generations install
+// progressively as receiver time advances, and bounds even a
+// MaxUint64 poison generation to the same watermark plus skew of
+// receiver time instead of infinity.
+const maxGenerationFutureSkewNanos = uint64(24 * time.Hour)
+
+// clampGeneration bounds one generation to now plus the future skew.
+//
+// The second result reports whether clamping happened. Zero is a
+// legacy writer without generations and passes through unchanged, as
+// does any generation at or below the watermark, including small
+// pre-seed generations far in the past.
+func clampGeneration(gen, nowNanos uint64) (uint64, bool) {
+	if gen == 0 {
+		return gen, false
+	}
+
+	limit := nowNanos + maxGenerationFutureSkewNanos
+	if limit < nowNanos {
+		limit = ^uint64(0)
+	}
+
+	if gen <= limit {
+		return gen, false
+	}
+
+	return limit, true
+}
+
 // endpointCache stores the newest record per endpoint.
 type endpointCache struct {
 	// mu guards records.
 	mu sync.Mutex
 	// records maps endpoint keys to their newest record.
 	records map[endpointKey]endpointRecord
+	// order holds keys in first-install order for bounded eviction.
+	order []endpointKey
 	// installs counts effective installs for observability. Dropped
 	// stale or duplicate records do not tick it.
 	installs uint64
+	// clamped counts records whose generation was clamped to the
+	// future-skew watermark on install.
+	clamped uint64
+	// dropped counts clamped generations, bounded-cache evictions,
+	// and incoming keys dropped against a full cache of live records.
+	dropped uint64
+	// now supplies receiver wall time in nanos for clamping. Tests
+	// substitute a skewed fake clock; nil means the wall clock.
+	now func() uint64
 }
 
 // newEndpointCache returns an empty discovery cache.
@@ -63,31 +121,188 @@ func newEndpointCache() *endpointCache {
 	return &endpointCache{records: make(map[endpointKey]endpointRecord)}
 }
 
+// receiverNowNanos returns receiver wall nanos for clamping. The
+// caller holds mu; a nil clock falls back to the wall clock so
+// hand-built caches stay total.
+func (c *endpointCache) receiverNowNanos() uint64 {
+	if c.now != nil {
+		return c.now()
+	}
+
+	return uint64(time.Now().UnixNano())
+}
+
 // install stores one record when it is newer than the stored one.
 //
-// The first sighting always stores. Otherwise only a greater
-// generation replaces: a delayed duplicate or stale retract carries
-// an older or equal generation and is dropped, so it can never hide
-// a newer announce. This is the greater-wins rule proven in
-// proof/liveliness.tla (Announce/Retract).
-func (c *endpointCache) install(key endpointKey, record endpointRecord) {
+// The first sighting always stores (subject to the bound below).
+// Otherwise only a greater generation replaces: a delayed duplicate
+// or stale retract carries an older or equal generation and is
+// dropped, so it can never hide a newer announce. This is the
+// greater-wins rule proven in proof/liveliness.tla
+// (Announce/Retract). Generations beyond now plus the future skew
+// are clamped to that watermark (see clampGeneration) and counted in
+// clamped and dropped, so a skewed receiver still accepts a synced
+// writer progressively and a MaxUint64 poison stays bounded instead
+// of locking the slot forever. Replacing a key moves it to the tail
+// of the eviction order (least-recently-replaced last). The cache
+// is bounded: installing a new key past maxDiscoveryRecords evicts
+// a tombstone first, counted in dropped; when every record is live
+// the incoming key is dropped instead of evicting a live record.
+//
+// The results report whether the effective record is present after
+// the call (newly stored, or an identical duplicate already stored,
+// which a pump racing our own publish may have installed first) and
+// whether clamping happened. Callers that publish their own record
+// check both results so a clamped or rejected own install is
+// visible instead of silently ignored.
+func (c *endpointCache) install(key endpointKey, record endpointRecord) (bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var wasClamped bool
+
+	record.Generation, wasClamped = clampGeneration(record.Generation, c.receiverNowNanos())
+	if wasClamped {
+		c.clamped++
+		c.dropped++
+	}
+
 	stored, ok := c.records[key]
-	if !ok || record.Generation > stored.Generation {
-		c.records[key] = record
-		c.installs++
+	if ok {
+		present, replaced := c.considerExistingLocked(key, record, stored)
+		if !replaced {
+			return present, wasClamped
+		}
+	} else if !c.admitNewKeyLocked(key, wasClamped) {
+		return false, wasClamped
+	}
+
+	c.records[key] = record
+	c.installs++
+
+	return true, wasClamped
+}
+
+// admitNewKeyLocked makes room for a new key, counting the drop
+// when the cache is full of live records. The caller holds mu.
+func (c *endpointCache) admitNewKeyLocked(key endpointKey, wasClamped bool) bool {
+	if !c.evictForRoomLocked() {
+		if !wasClamped {
+			c.dropped++
+		}
+
+		return false
+	}
+
+	c.order = append(c.order, key)
+
+	return true
+}
+
+// considerExistingLocked decides one install against a stored
+// record. It reports whether the effective record is already
+// present and whether the caller should store the replacement;
+// replacement counts as recent use, so it moves the key to the
+// tail. The caller holds mu.
+func (c *endpointCache) considerExistingLocked(key endpointKey, record, stored endpointRecord) (bool, bool) {
+	if record.Generation < stored.Generation {
+		return false, false
+	}
+
+	if record.Generation == stored.Generation {
+		return record == stored, false
+	}
+
+	c.moveToTailLocked(key)
+
+	return true, true
+}
+
+// moveToTailLocked moves key to the end of the eviction order. The
+// caller holds mu and the key is present.
+func (c *endpointCache) moveToTailLocked(key endpointKey) {
+	for i, candidate := range c.order {
+		if candidate == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			c.order = append(c.order, key)
+
+			return
+		}
 	}
 }
 
-// hasLive reports whether a live announcement names one topic plus kind.
-func (c *endpointCache) hasLive(rosTopic string, kind Kind) bool {
+// evictForRoomLocked makes room for one new key at the bound by
+// evicting tombstones oldest first. It reports false, without
+// evicting any live record, when the cache is full of live records:
+// the caller then drops the incoming key. The caller holds mu.
+func (c *endpointCache) evictForRoomLocked() bool {
+	for len(c.records) >= maxDiscoveryRecords {
+		victim := c.oldestTombstoneLocked()
+		if victim == nil {
+			return false
+		}
+
+		key := *victim
+		delete(c.records, key)
+		c.dropped++
+
+		for i, candidate := range c.order {
+			if candidate == key {
+				c.order = append(c.order[:i], c.order[i+1:]...)
+
+				break
+			}
+		}
+	}
+
+	return true
+}
+
+// oldestTombstoneLocked returns the oldest disposed key, or nil when
+// every record is live. The caller holds mu.
+func (c *endpointCache) oldestTombstoneLocked() *endpointKey {
+	for i := range c.order {
+		record, ok := c.records[c.order[i]]
+		if ok && !record.Alive {
+			return &c.order[i]
+		}
+	}
+
+	return nil
+}
+
+// clampedCount returns clamped generation attempts.
+func (c *endpointCache) clampedCount() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.clamped
+}
+
+// droppedCount returns clamped generations plus bounded evictions
+// and incoming keys dropped against a full cache of live records.
+func (c *endpointCache) droppedCount() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.dropped
+}
+
+// recordCount returns the number of cached records.
+func (c *endpointCache) recordCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return len(c.records)
+}
+
+// hasLive reports whether a live data-leg announcement names one topic.
+func (c *endpointCache) hasLive(rosTopic string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	for key, record := range c.records {
-		if record.Alive && key.rosTopic == rosTopic && key.kind == kind {
+		if record.Alive && key.rosTopic == rosTopic && key.kind == KindData {
 			return true
 		}
 	}
@@ -107,8 +322,9 @@ func (c *endpointCache) installCount() uint64 {
 //
 // It reports true when the topic parses as a discovery announcement,
 // in which case the caller must skip the data path. Announcements for
-// foreign domains are acknowledged and skipped. Malformed bodies are
-// skipped without poisoning the cache.
+// foreign domains are acknowledged and skipped. Malformed bodies and
+// malformed discovery-leg topics are skipped without poisoning the
+// cache and counted in Backend dropped.
 func (b *Backend) noteDiscoveryMessage(wire ConnMessage) bool {
 	b.mu.Lock()
 	prefix := b.prefix
@@ -122,7 +338,12 @@ func (b *Backend) noteDiscoveryMessage(wire ConnMessage) bool {
 		// the inbox, where TakeBytes would surface it as a data
 		// sample and TakeService would park it where no role can
 		// ever match it. Non-discovery topics still return false.
-		if _, wireKind, _, kindErr := DecodeTopic(prefix, wire.Topic); kindErr == nil && wireKind == KindDiscovery {
+		_, wireKind, _, kindErr := DecodeTopic(prefix, wire.Topic)
+		if kindErr == nil && wireKind == KindDiscovery {
+			b.mu.Lock()
+			b.dropped++
+			b.mu.Unlock()
+
 			return true
 		}
 
@@ -136,12 +357,35 @@ func (b *Backend) noteDiscoveryMessage(wire ConnMessage) bool {
 	var record endpointRecord
 	err = json.Unmarshal(wire.Payload, &record)
 	if err != nil {
+		b.mu.Lock()
+		b.dropped++
+		b.mu.Unlock()
+
 		return true
 	}
 
 	b.discovery.install(endpointKey{participant: participant, kind: kind, rosTopic: rosTopic}, record)
 
 	return true
+}
+
+// nextDiscoveryGenerationLocked returns the next local generation.
+//
+// Generations are seeded from the wall clock (UnixNano) so a briefly
+// lived writer's generations stay far above any previous incarnation
+// after a restart, instead of resetting to a small counter that
+// loses against records the earlier incarnation installed. Each bump
+// takes max(now, last+1) so rapid successive announces stay strictly
+// increasing even within one clock tick. The caller holds mu.
+func (b *Backend) nextDiscoveryGenerationLocked() uint64 {
+	now := uint64(time.Now().UnixNano())
+	if now > b.discSeq {
+		b.discSeq = now
+	} else if b.discSeq < ^uint64(0) {
+		b.discSeq++
+	}
+
+	return b.discSeq
 }
 
 // AnnounceEndpoint publishes one retained endpoint announcement.
@@ -151,16 +395,27 @@ func (b *Backend) noteDiscoveryMessage(wire ConnMessage) bool {
 // retained so late joiners observe it on subscribe without any query.
 // The record carries the next discovery sequence number so delayed
 // duplicates can never overwrite newer records. Requires a prior
-// JoinDiscovery; after Close it reports ErrBackendClosed.
+// JoinDiscovery; after Close it reports ErrBackendClosed. Concurrent
+// announces and retracts serialize on announceMu across generation
+// assignment, publish, and local install, so retained publishes land
+// in generation order. The local install result is visible: when the
+// retained publish succeeded but the local install was clamped to
+// the future-skew watermark or rejected as stale, AnnounceEndpoint
+// reports an error (and the clamp counted in Dropped) even though
+// the retained publish already landed on the broker.
 func (b *Backend) AnnounceEndpoint(ctx context.Context, participant string, kind Kind, rosTopic, typeName, typeHash string) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("mqtt: announce context: %w", err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return err
 	}
+
+	b.announceMu.Lock()
+	defer b.announceMu.Unlock()
 
 	b.mu.Lock()
 	closed := b.closed
@@ -179,8 +434,7 @@ func (b *Backend) AnnounceEndpoint(ctx context.Context, participant string, kind
 	prefix := b.prefix
 	domain := b.domain
 	qos := b.qos
-	b.discSeq++
-	generation := b.discSeq
+	generation := b.nextDiscoveryGenerationLocked()
 	b.mu.Unlock()
 
 	topic, err := EncodeDiscoveryTopic(prefix, domain, participant, kind, rosTopic)
@@ -198,7 +452,14 @@ func (b *Backend) AnnounceEndpoint(ctx context.Context, participant string, kind
 		return fmt.Errorf("mqtt: announce publish: %w", err)
 	}
 
-	b.discovery.install(endpointKey{participant: participant, kind: kind, rosTopic: rosTopic}, endpointRecord{Type: typeName, TypeHash: typeHash, Alive: true, Generation: generation})
+	installed, clamped := b.discovery.install(endpointKey{participant: participant, kind: kind, rosTopic: rosTopic}, endpointRecord{Type: typeName, TypeHash: typeHash, Alive: true, Generation: generation})
+	if clamped {
+		return fmt.Errorf("mqtt: announce generation %d clamped on local install", generation)
+	}
+
+	if !installed {
+		return fmt.Errorf("mqtt: announce generation %d rejected on local install", generation)
+	}
 
 	return nil
 }
@@ -206,15 +467,21 @@ func (b *Backend) AnnounceEndpoint(ctx context.Context, participant string, kind
 // RetractEndpoint publishes one retained dispose tombstone.
 //
 // Requires a prior JoinDiscovery; after Close it reports ErrBackendClosed.
+// It serializes with concurrent announces on announceMu and reports
+// a clamped or rejected local install like AnnounceEndpoint.
 func (b *Backend) RetractEndpoint(ctx context.Context, participant string, kind Kind, rosTopic string) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("mqtt: retract context: %w", err)
 	}
 
-	if err := b.checkReady(); err != nil {
+	err = b.checkReady()
+	if err != nil {
 		return err
 	}
+
+	b.announceMu.Lock()
+	defer b.announceMu.Unlock()
 
 	b.mu.Lock()
 	closed := b.closed
@@ -233,8 +500,7 @@ func (b *Backend) RetractEndpoint(ctx context.Context, participant string, kind 
 	prefix := b.prefix
 	domain := b.domain
 	qos := b.qos
-	b.discSeq++
-	generation := b.discSeq
+	generation := b.nextDiscoveryGenerationLocked()
 	b.mu.Unlock()
 
 	topic, err := EncodeDiscoveryTopic(prefix, domain, participant, kind, rosTopic)
@@ -252,7 +518,14 @@ func (b *Backend) RetractEndpoint(ctx context.Context, participant string, kind 
 		return fmt.Errorf("mqtt: retract publish: %w", err)
 	}
 
-	b.discovery.install(endpointKey{participant: participant, kind: kind, rosTopic: rosTopic}, endpointRecord{Alive: false, Generation: generation})
+	installed, clamped := b.discovery.install(endpointKey{participant: participant, kind: kind, rosTopic: rosTopic}, endpointRecord{Alive: false, Generation: generation})
+	if clamped {
+		return fmt.Errorf("mqtt: retract generation %d clamped on local install", generation)
+	}
+
+	if !installed {
+		return fmt.Errorf("mqtt: retract generation %d rejected on local install", generation)
+	}
 
 	return nil
 }
@@ -267,7 +540,7 @@ func (b *Backend) HasRemoteEndpoint(rosTopic string) bool {
 		return false
 	}
 
-	return b.discovery.hasLive(rosTopic, KindData)
+	return b.discovery.hasLive(rosTopic)
 }
 
 // DiscoveryGeneration returns the local effective-install count.
@@ -297,7 +570,8 @@ func (b *Backend) Reconnects() uint64 {
 	conn := b.conn
 	b.mu.Unlock()
 
-	if redialing, ok := conn.(redialer); ok {
+	redialing, ok := conn.(redialer)
+	if ok {
 		return redialing.Reconnects()
 	}
 

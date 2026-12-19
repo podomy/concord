@@ -524,7 +524,8 @@ func checkPooledClose(t *testing.T) {
 		defer close(closed)
 		g.Close()
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitPooledQueueDrained(t, lane)
+
 	close(release)
 	select {
 	case <-closed:
@@ -550,5 +551,65 @@ func checkPooledClose(t *testing.T) {
 	_, err = g.Attach("late", func(int) {})
 	if err == nil {
 		t.Fatalf("pooled: attach after close must fail")
+	}
+}
+
+// waitPooledQueueDrained polls until the lane queue empties or the
+// deadline passes. Polling the observable discard beats a fixed sleep.
+func waitPooledQueueDrained(t *testing.T, lane *PooledSubscription[int]) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for lane.Len() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("pooled: close never discarded pending queue, len=%d", lane.Len())
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestPooledCloseAsyncFromHandler proves a handler can shut the
+// group down via CloseAsync without deadlocking on itself, and an
+// owning goroutine Close afterwards joins cleanly.
+func TestPooledCloseAsyncFromHandler(t *testing.T) {
+	t.Parallel()
+
+	g, err := NewPooledGroup[int](1, 4)
+	if err != nil {
+		t.Fatalf("pooled: new group failed: %v", err)
+	}
+
+	done := make(chan struct{})
+
+	lane := mustAttachPooled(t, g, "a", func(int) {
+		g.CloseAsync()
+		close(done)
+	})
+
+	lane.Submit(1)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("pooled: handler calling CloseAsync deadlocked")
+	}
+
+	if lane.Submit(2) {
+		t.Fatalf("pooled: submit after CloseAsync must report no eviction")
+	}
+
+	joined := make(chan struct{})
+
+	go func() {
+		defer close(joined)
+		g.Close()
+	}()
+
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("pooled: owner Close after CloseAsync never joined")
 	}
 }
