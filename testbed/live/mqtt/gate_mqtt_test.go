@@ -4,8 +4,11 @@
 package mqtt_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -64,6 +67,24 @@ func brokerAuthAddr() string {
 	}
 
 	return "127.0.0.1:1884"
+}
+
+// brokerMTLSAddr returns the mutual TLS MQTT address.
+func brokerMTLSAddr() string {
+	if addr := gateEnv("CONCORD_MQTT_MTLS_BROKER", "WELD_MQTT_MTLS_BROKER"); addr != "" {
+		return addr
+	}
+
+	return "127.0.0.1:8884"
+}
+
+// brokerCappedAddr returns the QoS 1 capped plain MQTT address.
+func brokerCappedAddr() string {
+	if addr := gateEnv("CONCORD_MQTT_CAPPED_BROKER", "WELD_MQTT_CAPPED_BROKER"); addr != "" {
+		return addr
+	}
+
+	return "127.0.0.1:1885"
 }
 
 // certFile returns the path of one committed test certificate.
@@ -173,6 +194,277 @@ func waitForGate(t *testing.T, ctx context.Context, what string, timeout time.Du
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+// gateUniqueTopic returns a per test topic prefix under one leaf.
+//
+// The suffix carries the sanitized test name, so parallel runs of
+// other suites on the shared broker never collide on these topics.
+func gateUniqueTopic(t *testing.T, leaf string) string {
+	t.Helper()
+
+	return "concord-gate-" + leaf + "/" + gateClientID(t, leaf)
+}
+
+// closeGateConn closes one raw gate connection, logging any failure.
+func closeGateConn(t *testing.T, role string, conn interface{ Close() error }) {
+	t.Helper()
+
+	err := conn.Close()
+	if err != nil {
+		t.Logf("%s close: %v", role, err)
+	}
+}
+
+// receiveGateTopic receives until one message lands on topic.
+func receiveGateTopic(t *testing.T, ctx context.Context, topic string, receive func(context.Context) (mqtt.ConnMessage, error)) mqtt.ConnMessage {
+	t.Helper()
+
+	for {
+		msg, err := receive(ctx)
+		if err != nil {
+			t.Fatalf("receive on %s: %v", topic, err)
+		}
+
+		if msg.Topic == topic {
+			return msg
+		}
+	}
+}
+
+// drainGateTopic counts deliveries of one payload until the idle gap.
+//
+// Each receive gets a fresh two second window; the drain ends when a
+// window expires with nothing queued. Every counted payload must
+// match exactly: corruption fails here instead of inflating a count.
+func drainGateTopic(t *testing.T, topic string, payload []byte, receive func(context.Context) (mqtt.ConnMessage, error)) int {
+	t.Helper()
+
+	count := 0
+
+	for {
+		recvCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		msg, err := receive(recvCtx)
+		cancel()
+
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
+
+			t.Fatalf("drain receive on %s: %v", topic, err)
+		}
+
+		if msg.Topic != topic {
+			continue
+		}
+
+		if !bytes.Equal(msg.Payload, payload) {
+			t.Fatalf("drain payload corrupted: got %d bytes, want %d", len(msg.Payload), len(payload))
+		}
+
+		count++
+	}
+
+	return count
+}
+
+// publishGateSync publishes one QoS 2 raw sample or fails the test.
+func publishGateSync(t *testing.T, ctx context.Context, what, topic string, payload []byte, publish func(context.Context, string, byte, bool, []byte, mqtt.Properties) error) {
+	t.Helper()
+
+	err := publish(ctx, topic, 2, false, payload, mqtt.Properties{})
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+}
+
+// assertGateDelivery checks one received sample matches qos plus payload.
+func assertGateDelivery(t *testing.T, what string, msg mqtt.ConnMessage, wantQoS byte, wantPayload []byte) {
+	t.Helper()
+
+	if msg.QoS != wantQoS {
+		t.Fatalf("%s qos = %d, want %d", what, msg.QoS, wantQoS)
+	}
+
+	if !bytes.Equal(msg.Payload, wantPayload) {
+		t.Fatalf("%s payload corrupted: got %d bytes, want %d", what, len(msg.Payload), len(wantPayload))
+	}
+}
+
+// restartGateBroker restarts the mosquitto sidecar or fails the test.
+func restartGateBroker(t *testing.T, ctx context.Context) {
+	t.Helper()
+
+	restartCtx, restartCancel := context.WithTimeout(ctx, 60*time.Second)
+
+	restart := exec.CommandContext(restartCtx, "docker", "restart", mqttGateContainer)
+	out, err := restart.CombinedOutput()
+	restartCancel()
+
+	if err != nil {
+		t.Fatalf("docker restart: %v output %s", err, strings.TrimSpace(string(out)))
+	}
+}
+
+// appendRawString appends one length prefixed MQTT string to body.
+//
+// Gate topics and ids stay far below the two byte length cap; the
+// panic only guards a future caller handing in an oversized field.
+func appendRawString(body []byte, value string) []byte {
+	if len(value) > 65535 {
+		panic("raw string above mqtt maximum")
+	}
+
+	body = append(body, byte(len(value)>>8), byte(len(value))) //nolint:gosec // G115: length checked against the two byte maximum above
+
+	return append(body, value...)
+}
+
+// encodeRawVarint renders one MQTT remaining length varint.
+func encodeRawVarint(value int) []byte {
+	out := []byte{}
+
+	for {
+		digit := byte(value & 0x7F)
+		value >>= 7
+
+		if value > 0 {
+			digit |= 0x80
+		}
+
+		out = append(out, digit)
+
+		if value == 0 {
+			return out
+		}
+	}
+}
+
+// rawConnectPacket renders one MQTT v5 CONNECT by hand, stdlib only.
+//
+// The bytes are written from the specification instead of via the
+// concord encoder, so the will gate pins the wire independently: fixed
+// header 0x10, protocol name MQTT, level 5, flags with clean start
+// plus will flag plus will QoS in bits 4-3, keepalive 60, an empty v5
+// property section, the client id, an empty will property section,
+// then the will topic and payload as length prefixed fields.
+func rawConnectPacket(clientID, willTopic string, willPayload []byte, willQoS byte) []byte {
+	body := appendRawString(nil, "MQTT")
+	body = append(body, 0x05)
+	body = append(body, 0x02|0x04|(willQoS<<3), 0x00, 0x3C)
+	body = append(body, 0x00)
+	body = appendRawString(body, clientID)
+	body = append(body, 0x00)
+	body = appendRawString(body, willTopic)
+	body = appendRawString(body, string(willPayload))
+
+	packet := []byte{0x10}
+	packet = append(packet, encodeRawVarint(len(body))...)
+
+	return append(packet, body...)
+}
+
+// writeRawFull writes every byte or fails the test.
+func writeRawFull(t *testing.T, conn net.Conn, data []byte) {
+	t.Helper()
+
+	for len(data) > 0 {
+		n, err := conn.Write(data)
+		if err != nil {
+			t.Fatalf("raw write: %v", err)
+		}
+
+		data = data[n:]
+	}
+}
+
+// readRawPacket reads one MQTT packet and returns header plus body.
+func readRawPacket(t *testing.T, conn net.Conn) (byte, []byte) {
+	t.Helper()
+
+	header := make([]byte, 1)
+
+	_, err := io.ReadFull(conn, header)
+	if err != nil {
+		t.Fatalf("raw read header: %v", err)
+	}
+
+	remaining := 0
+	shift := uint(0)
+
+	for {
+		one := make([]byte, 1)
+
+		_, err = io.ReadFull(conn, one)
+		if err != nil {
+			t.Fatalf("raw read length: %v", err)
+		}
+
+		remaining |= int(one[0]&0x7F) << shift
+		shift += 7
+
+		if one[0]&0x80 == 0 {
+			break
+		}
+
+		if shift > 28 {
+			t.Fatalf("raw remaining length overflow")
+		}
+	}
+
+	body := make([]byte, remaining)
+
+	_, err = io.ReadFull(conn, body)
+	if err != nil {
+		t.Fatalf("raw read body: %v", err)
+	}
+
+	return header[0], body
+}
+
+// dialRawWillClient opens one raw TCP session carrying a last will.
+//
+// It hand rolls the CONNECT above, waits for the CONNACK, and leaves
+// deadline handling to the caller: killing the returned socket
+// without a DISCONNECT is the ungraceful drop the will test needs,
+// which no concord handle can do (Close always sends DISCONNECT).
+func dialRawWillClient(t *testing.T, addr, clientID, willTopic string, willPayload []byte, willQoS byte) net.Conn {
+	t.Helper()
+
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+
+	conn, err := dialer.DialContext(context.Background(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("raw dial %s: %v", addr, err)
+	}
+
+	err = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err != nil {
+		t.Fatalf("raw deadline: %v", err)
+	}
+
+	writeRawFull(t, conn, rawConnectPacket(clientID, willTopic, willPayload, willQoS))
+
+	header, body := readRawPacket(t, conn)
+	if header != 0x20 {
+		t.Fatalf("raw connack header = %#02x, want 0x20", header)
+	}
+
+	if len(body) < 2 {
+		t.Fatalf("raw connack body %d bytes, want at least 2", len(body))
+	}
+
+	if body[1] != 0x00 {
+		t.Fatalf("raw connack reason = %#02x, want accepted", body[1])
+	}
+
+	err = conn.SetDeadline(time.Time{})
+	if err != nil {
+		t.Fatalf("raw clear deadline: %v", err)
+	}
+
+	return conn
 }
 
 // TestMQTTGateDataRoundTrip proves data with hash against mosquitto.
@@ -639,5 +931,360 @@ func TestMQTTGateReconnect(t *testing.T) {
 
 	if msg.TopicName != "/gate/resilient" {
 		t.Fatalf("topic = %q, want /gate/resilient", msg.TopicName)
+	}
+}
+
+// TestMQTTGateWillDelivery proves the broker fires a will only on a drop.
+//
+// The will client is a raw TCP session (dialRawWillClient) because a
+// concord handle cannot drop ungracefully: its Close always sends
+// DISCONNECT, which tells the broker to discard the will. The raw
+// client instead kills its socket (linger zero, so a reset rather
+// than a polite close) after the broker accepted its CONNECT with a
+// QoS 1, non-retained will. A concord subscriber must then receive
+// exactly that will payload. A second raw client that says goodbye
+// with DISCONNECT must produce nothing within the quiet window.
+func TestMQTTGateWillDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), mqttGateTimeout)
+	defer cancel()
+
+	skipIfNoBroker(t, ctx)
+	gateDialTCP(t, brokerAddr())
+
+	prefix := gateUniqueTopic(t, "will")
+	abruptTopic := prefix + "/abrupt"
+	gracefulTopic := prefix + "/graceful"
+	filter := prefix + "/#"
+	willPayload := []byte("concord-gate-will-payload")
+
+	listener, err := mqtt.Dial(ctx, mqtt.MqttConfig{
+		BrokerURL: brokerAddr(),
+		ClientID:  gateClientID(t, "will-listen"),
+		DomainID:  mqttGateDomain,
+	})
+	if err != nil {
+		t.Fatalf("dial listener: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "will listener", listener)
+	})
+
+	err = listener.Subscribe(ctx, filter, 1)
+	if err != nil {
+		t.Fatalf("subscribe listener: %v", err)
+	}
+
+	raw := dialRawWillClient(t, brokerAddr(), gateClientID(t, "will-abrupt"), abruptTopic, willPayload, 1)
+
+	tcpConn, ok := raw.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("raw conn = %T, want *net.TCPConn", raw)
+	}
+
+	err = tcpConn.SetLinger(0)
+	if err != nil {
+		t.Fatalf("raw set linger: %v", err)
+	}
+
+	err = tcpConn.Close()
+	if err != nil {
+		t.Fatalf("raw abrupt close: %v", err)
+	}
+
+	recvCtx, recvCancel := context.WithTimeout(ctx, 15*time.Second)
+	msg := receiveGateTopic(t, recvCtx, abruptTopic, listener.Receive)
+	recvCancel()
+
+	if msg.QoS != 1 {
+		t.Fatalf("will qos = %d, want 1", msg.QoS)
+	}
+
+	if msg.Retained {
+		t.Fatalf("will retained = true, want false")
+	}
+
+	if !bytes.Equal(msg.Payload, willPayload) {
+		t.Fatalf("will payload = %q, want %q", msg.Payload, willPayload)
+	}
+
+	rawGoodbye := dialRawWillClient(t, brokerAddr(), gateClientID(t, "will-graceful"), gracefulTopic, willPayload, 1)
+	writeRawFull(t, rawGoodbye, []byte{0xE0, 0x01, 0x00})
+
+	err = rawGoodbye.Close()
+	if err != nil {
+		t.Fatalf("raw graceful close: %v", err)
+	}
+
+	quietCtx, quietCancel := context.WithTimeout(ctx, 2*time.Second)
+	quietMsg, quietErr := listener.Receive(quietCtx)
+	quietCancel()
+
+	if quietErr == nil {
+		t.Fatalf("will after DISCONNECT = %+v on %s, want silence", quietMsg, gracefulTopic)
+	}
+
+	if !errors.Is(quietErr, context.DeadlineExceeded) {
+		t.Fatalf("quiet receive error = %v, want deadline exceeded", quietErr)
+	}
+}
+
+// TestMQTTGateQoS2RestartMidFlow proves QoS 2 survives a broker restart.
+//
+// Exactly-once across this restart is not a spec guarantee and this
+// test does not assert it: concord always connects with clean start,
+// so no broker session resumes, and mosquitto.conf keeps persistence
+// false, so the broker loses its half of every in-flight exchange
+// when it dies. What must hold live: no hang, no corruption, the
+// pre-restart publish lands exactly once inside its session, the
+// mid-flow publish converges (the client retains QoS 2 in-flight
+// state and replays it on the new session, so a copy the broker
+// forwarded before dying plus the replayed copy can both arrive),
+// and a fresh publish after the restart lands. Deliveries of the
+// one payload therefore total between two and four.
+func TestMQTTGateQoS2RestartMidFlow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	skipIfNoBroker(t, ctx)
+	gateDialTCP(t, brokerAddr())
+
+	topic := gateUniqueTopic(t, "qos2restart")
+
+	payload := make([]byte, 128*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	talker, err := mqtt.Dial(ctx, mqtt.MqttConfig{
+		BrokerURL: brokerAddr(),
+		ClientID:  gateClientID(t, "qos2restart-talk"),
+		DomainID:  mqttGateDomain,
+		QoS:       2,
+	})
+	if err != nil {
+		t.Fatalf("dial talker: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "qos2 restart talker", talker)
+	})
+
+	listener, err := mqtt.Dial(ctx, mqtt.MqttConfig{
+		BrokerURL: brokerAddr(),
+		ClientID:  gateClientID(t, "qos2restart-listen"),
+		DomainID:  mqttGateDomain,
+		QoS:       2,
+	})
+	if err != nil {
+		t.Fatalf("dial listener: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "qos2 restart listener", listener)
+	})
+
+	err = listener.Subscribe(ctx, topic, 2)
+	if err != nil {
+		t.Fatalf("subscribe listener: %v", err)
+	}
+
+	publishGateSync(t, ctx, "publish before restart", topic, payload, talker.Publish)
+
+	recvCtx, recvCancel := context.WithTimeout(ctx, 15*time.Second)
+	first := receiveGateTopic(t, recvCtx, topic, listener.Receive)
+	recvCancel()
+
+	assertGateDelivery(t, "pre-restart", first, 2, payload)
+
+	total := 1
+
+	pubErr := make(chan error, 1)
+
+	go func() {
+		pubErr <- talker.Publish(ctx, topic, 2, false, payload, mqtt.Properties{})
+	}()
+
+	restartGateBroker(t, ctx)
+
+	select {
+	case midErr := <-pubErr:
+		// Logged, not fatal: the publish may have completed before
+		// the broker died, failed when its ack waiter was dropped
+		// (QoS 2 in-flight state still replays on resume), or
+		// completed through the replay. The drain below sees
+		// whichever copies actually arrived.
+		t.Logf("mid-flow publish across restart returned: %v", midErr)
+	case <-time.After(90 * time.Second):
+		t.Fatalf("mid-flow publish hung across broker restart")
+	}
+
+	waitForGate(t, ctx, "redial after broker restart", 90*time.Second, func() bool {
+		return talker.Reconnects() >= 1 && listener.Reconnects() >= 1
+	})
+
+	total += drainGateTopic(t, topic, payload, listener.Receive)
+
+	publishGateSync(t, ctx, "publish after restart", topic, payload, talker.Publish)
+
+	total += drainGateTopic(t, topic, payload, listener.Receive)
+
+	if total < 2 || total > 4 {
+		t.Fatalf("deliveries = %d, want between 2 and 4 (see test doc)", total)
+	}
+
+	t.Logf("qos2 restart deliveries of one payload = %d", total)
+}
+
+// TestMQTTGateMTLSRoundTrip proves client certificates gate the broker.
+//
+// The 8884 listener requires a certificate signed by the test CA. A
+// dial with the CA only must be refused; a dial presenting the
+// committed client certificate (see gen-certs.sh) must round trip.
+func TestMQTTGateMTLSRoundTrip(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), mqttGateTimeout)
+	defer cancel()
+
+	skipIfNoBroker(t, ctx)
+
+	for _, name := range []string{"ca.pem", "client.pem", "client-key.pem"} {
+		if _, err := os.Stat(certFile(name)); err != nil {
+			t.Skipf("test %s absent, skipping mTLS gate (run gen-certs.sh): %v", name, err)
+		}
+	}
+
+	gateDialTCP(t, brokerMTLSAddr())
+
+	topic := gateUniqueTopic(t, "mtls")
+
+	badCfg := mqtt.MqttConfig{
+		BrokerURL: "mqtts://" + brokerMTLSAddr(),
+		ClientID:  gateClientID(t, "mtls-nocert"),
+		DomainID:  mqttGateDomain,
+	}
+	badCfg.TLS.CAFile = certFile("ca.pem")
+
+	badConn, err := mqtt.Dial(ctx, badCfg)
+	if err == nil {
+		cerr := badConn.Close()
+
+		t.Fatalf("dial without client certificate succeeded, want refusal (close: %v)", cerr)
+	}
+
+	cfg := mqtt.MqttConfig{
+		BrokerURL: "mqtts://" + brokerMTLSAddr(),
+		ClientID:  gateClientID(t, "mtls-listen"),
+		DomainID:  mqttGateDomain,
+	}
+	cfg.TLS.CAFile = certFile("ca.pem")
+	cfg.TLS.CertFile = certFile("client.pem")
+	cfg.TLS.KeyFile = certFile("client-key.pem")
+
+	listener, err := mqtt.Dial(ctx, cfg)
+	if err != nil {
+		t.Fatalf("dial listener with client cert: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "mtls listener", listener)
+	})
+
+	err = listener.Subscribe(ctx, topic, 1)
+	if err != nil {
+		t.Fatalf("subscribe listener: %v", err)
+	}
+
+	cfg.ClientID = gateClientID(t, "mtls-talk")
+
+	talker, err := mqtt.Dial(ctx, cfg)
+	if err != nil {
+		t.Fatalf("dial talker with client cert: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "mtls talker", talker)
+	})
+
+	payload := []byte{0x16}
+
+	err = talker.Publish(ctx, topic, 1, false, payload, mqtt.Properties{})
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	recvCtx, recvCancel := context.WithTimeout(ctx, 15*time.Second)
+	msg := receiveGateTopic(t, recvCtx, topic, listener.Receive)
+	recvCancel()
+
+	if !bytes.Equal(msg.Payload, payload) {
+		t.Fatalf("payload = %v, want %v", msg.Payload, payload)
+	}
+}
+
+// TestMQTTGateQoSDowngradeCappedListener proves broker QoS capping live.
+//
+// The 1885 listener sets max_qos 1, so a QoS 2 subscription there is
+// granted QoS 1 and a QoS 2 publish arriving from the uncapped plain
+// listener must be delivered downgraded to QoS 1 with the payload
+// intact, per the min(publish, subscription) delivery rule.
+func TestMQTTGateQoSDowngradeCappedListener(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), mqttGateTimeout)
+	defer cancel()
+
+	skipIfNoBroker(t, ctx)
+	gateDialTCP(t, brokerAddr())
+	gateDialTCP(t, brokerCappedAddr())
+
+	topic := gateUniqueTopic(t, "qosdown")
+	payload := []byte("concord-gate-qos-downgrade-payload")
+
+	subscriber, err := mqtt.Dial(ctx, mqtt.MqttConfig{
+		BrokerURL: brokerCappedAddr(),
+		ClientID:  gateClientID(t, "qosdown-sub"),
+		DomainID:  mqttGateDomain,
+		QoS:       2,
+	})
+	if err != nil {
+		t.Fatalf("dial subscriber: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "capped subscriber", subscriber)
+	})
+
+	err = subscriber.Subscribe(ctx, topic, 2)
+	if err != nil {
+		t.Fatalf("subscribe subscriber: %v", err)
+	}
+
+	publisher, err := mqtt.Dial(ctx, mqtt.MqttConfig{
+		BrokerURL: brokerAddr(),
+		ClientID:  gateClientID(t, "qosdown-pub"),
+		DomainID:  mqttGateDomain,
+		QoS:       2,
+	})
+	if err != nil {
+		t.Fatalf("dial publisher: %v", err)
+	}
+
+	t.Cleanup(func() {
+		closeGateConn(t, "downgrade publisher", publisher)
+	})
+
+	err = publisher.Publish(ctx, topic, 2, false, payload, mqtt.Properties{})
+	if err != nil {
+		t.Fatalf("publish qos2: %v", err)
+	}
+
+	recvCtx, recvCancel := context.WithTimeout(ctx, 15*time.Second)
+	msg := receiveGateTopic(t, recvCtx, topic, subscriber.Receive)
+	recvCancel()
+
+	if msg.QoS != 1 {
+		t.Fatalf("delivered qos = %d, want downgraded 1", msg.QoS)
+	}
+
+	if !bytes.Equal(msg.Payload, payload) {
+		t.Fatalf("payload = %q, want %q", msg.Payload, payload)
 	}
 }
