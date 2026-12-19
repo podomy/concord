@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -27,7 +28,9 @@ type resumeFlakyRegistry struct {
 	store    *blob.Store
 	chunks   []string
 	failFrom int
-	calls    *int
+	// calls counts failed chunk requests. Windowed chunk fetch hits
+	// the registry concurrently, so handlers increment it atomically.
+	calls *atomic.Int64
 }
 
 // ServeHTTP routes one flaky registry request.
@@ -48,7 +51,7 @@ func (s *resumeFlakyRegistry) shouldFailChunk(digest string) bool {
 	for i, c := range s.chunks {
 		if c == digest && i >= s.failFrom {
 			if s.calls != nil {
-				*s.calls++
+				s.calls.Add(1)
 			}
 			return true
 		}
@@ -99,7 +102,7 @@ func (s *resumeFlakyRegistry) serveResumeTags(w http.ResponseWriter) {
 }
 
 // resumePeer serves store over HTTP with flaky chunk failures.
-func resumePeer(t *testing.T, store *blob.Store, chunks []string, failFrom int, calls *int) blobPeer {
+func resumePeer(t *testing.T, store *blob.Store, chunks []string, failFrom int, calls *atomic.Int64) blobPeer {
 	t.Helper()
 	srv := httptest.NewServer(&resumeFlakyRegistry{store: store, chunks: chunks, failFrom: failFrom, calls: calls})
 	t.Cleanup(srv.Close)
@@ -116,7 +119,7 @@ func TestBlobResumePartitionFailover(t *testing.T) {
 	data := testBlobData(600*1024 + 123)
 	root := publishChunked(t, storeA, data)
 	_, m := blob.Split(data)
-	var badCalls int
+	var badCalls atomic.Int64
 	bad := resumePeer(t, storeA, m.Chunks, 1, &badCalls)
 	good := testPeer(t, storeA)
 	syncer := New(storeB, nil, nil)
@@ -124,7 +127,7 @@ func TestBlobResumePartitionFailover(t *testing.T) {
 	if !ok {
 		t.Fatalf("fetchOneRoot failed with failover peers")
 	}
-	if badCalls == 0 {
+	if badCalls.Load() == 0 {
 		t.Fatalf("bad peer never hit, failover untested")
 	}
 	complete, err := syncer.isComplete(ctx, root)
