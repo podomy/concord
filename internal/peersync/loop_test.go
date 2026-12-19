@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +27,24 @@ import (
 func mustEvent() journal.Event {
 	return journal.NewEvent(uuid.New(), "test.event", json.RawMessage(`{}`))
 }
+
+// Fixed valid-UUID fake cursors: advance stores only UUID-shaped
+// cursors (the transport contract), so scripted NextCursors use
+// these constants instead of readable marks.
+const (
+	cursorMark2     = "22222222-2222-4222-8222-222222222222"
+	cursorFirst     = "33333333-3333-4333-8333-333333333333"
+	cursorW1        = "44444444-4444-4444-8444-444444444444"
+	cursorPage1     = "55555555-5555-4555-8555-555555555555"
+	cursorPage2     = "66666666-6666-4666-8666-666666666666"
+	cursorPage3     = "77777777-7777-4777-8777-777777777777"
+	cursorWA        = "88888888-8888-4888-8888-888888888888"
+	cursorWB        = "99999999-9999-4999-8999-999999999999"
+	cursorHere      = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	cursorRecover   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	cursorProgress  = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	cursorProgress2 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+)
 
 func dummyNode(id uuid.UUID) peerdiscovery.Node {
 	return keyedNode(id, "192.0.2.10:7946")
@@ -139,7 +158,7 @@ func TestSyncOneUsesTransportPortAndCursor(t *testing.T) {
 	member := dummyNode(peerID)
 	cursors := map[uuid.UUID]string{peerID: "mark-1"}
 	fake := &fakeSyncer{
-		resp: transport.SyncResponse{NextCursor: "mark-2", Events: nil},
+		resp: transport.SyncResponse{NextCursor: cursorMark2, Events: nil},
 	}
 
 	if !syncOne(context.Background(), logs.NewNop(), testPullState(fake, cursors), member) {
@@ -158,7 +177,7 @@ func TestSyncOneUsesTransportPortAndCursor(t *testing.T) {
 	if call.req.Limit != defaultSyncLimit {
 		t.Fatalf("limit = %d, want %d", call.req.Limit, defaultSyncLimit)
 	}
-	if cursors[peerID] != "mark-2" {
+	if cursors[peerID] != cursorMark2 {
 		t.Fatalf("cursor after = %q, want mark-2", cursors[peerID])
 	}
 }
@@ -224,13 +243,13 @@ func TestSyncOneMissingCursorSendsEmpty(t *testing.T) {
 	peerID := uuid.New()
 	member := dummyNode(peerID)
 	cursors := map[uuid.UUID]string{}
-	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: "first"}}
+	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: cursorFirst}}
 
 	syncOne(context.Background(), logs.NewNop(), testPullState(fake, cursors), member)
 	if fake.calls[0].req.Cursor != "" {
 		t.Fatalf("first pull cursor = %q, want empty", fake.calls[0].req.Cursor)
 	}
-	if cursors[peerID] != "first" {
+	if cursors[peerID] != cursorFirst {
 		t.Fatalf("stored = %q, want first", cursors[peerID])
 	}
 }
@@ -275,6 +294,32 @@ func TestSyncOnePullsFullPagesUntilShort(t *testing.T) {
 	}
 	if cursors[peerID] != tail[1].ID.String() {
 		t.Fatalf("cursor = %q", cursors[peerID])
+	}
+}
+
+// A peer echoing the request cursor in non-canonical (upper-case)
+// form still breaks pagination after one page: the echo compare
+// canonicalizes both sides instead of string equality.
+func TestSyncOneNonCanonicalCursorEchoStops(t *testing.T) {
+	t.Parallel()
+
+	peerID := uuid.New()
+	member := dummyNode(peerID)
+	full := make([]journal.Event, 0, defaultSyncLimit)
+	for range defaultSyncLimit {
+		full = append(full, mustEvent())
+	}
+	fake := &fakeSyncer{resp: transport.SyncResponse{
+		NextCursor: strings.ToUpper(cursorHere),
+		Events:     full,
+	}}
+	cursors := map[uuid.UUID]string{peerID: cursorHere}
+	syncOne(context.Background(), logs.NewNop(), testPullState(fake, cursors), member)
+	if len(fake.calls) != 1 {
+		t.Fatalf("calls = %d, want 1 (non-canonical echo must stop pagination)", len(fake.calls))
+	}
+	if cursors[peerID] != cursorHere {
+		t.Fatalf("cursor = %q, want canonical %q", cursors[peerID], cursorHere)
 	}
 }
 
@@ -354,7 +399,7 @@ func TestPullTickMeetThenPeriodicNoDoubleSync(t *testing.T) {
 		{ID: self, Address: mustAddrPort("127.0.0.1:7946"), State: peerdiscovery.NodeStateAlive},
 		peer,
 	}}
-	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: "w1"}}
+	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: cursorW1}}
 	cursors := map[uuid.UUID]string{}
 
 	previous := pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), nil)
@@ -368,7 +413,7 @@ func TestPullTickMeetThenPeriodicNoDoubleSync(t *testing.T) {
 	if len(fake.calls) != 1 {
 		t.Fatalf("periodic tick calls = %d, want 1", len(fake.calls))
 	}
-	if cursors[peerID] != "w1" {
+	if cursors[peerID] != cursorW1 {
 		t.Fatalf("cursor = %q", cursors[peerID])
 	}
 }
@@ -445,28 +490,28 @@ func TestPullTickPagingCursorsAcrossTicks(t *testing.T) {
 		keyedNode(peerID, "192.0.2.1:7946"),
 	}}
 	fake := &fakeSyncer{responses: []transport.SyncResponse{
-		{NextCursor: "page1"},
-		{NextCursor: "page2"},
-		{NextCursor: "page3"},
+		{NextCursor: cursorPage1},
+		{NextCursor: cursorPage2},
+		{NextCursor: cursorPage3},
 	}}
 	cursors := map[uuid.UUID]string{}
 
 	prev := pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), nil)
-	if cursors[peerID] != "page1" {
+	if cursors[peerID] != cursorPage1 {
 		t.Fatalf("after tick1: %q", cursors[peerID])
 	}
 	prev = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), prev)
-	if fake.calls[1].req.Cursor != "page1" {
+	if fake.calls[1].req.Cursor != cursorPage1 {
 		t.Fatalf("tick2 sent cursor %q, want page1", fake.calls[1].req.Cursor)
 	}
-	if cursors[peerID] != "page2" {
+	if cursors[peerID] != cursorPage2 {
 		t.Fatalf("after tick2: %q", cursors[peerID])
 	}
 	_ = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), prev)
-	if fake.calls[2].req.Cursor != "page2" {
+	if fake.calls[2].req.Cursor != cursorPage2 {
 		t.Fatalf("tick3 sent cursor %q, want page2", fake.calls[2].req.Cursor)
 	}
-	if cursors[peerID] != "page3" {
+	if cursors[peerID] != cursorPage3 {
 		t.Fatalf("after tick3: %q", cursors[peerID])
 	}
 }
@@ -484,14 +529,14 @@ func TestPullTickPerPeerCursorsIndependent(t *testing.T) {
 	}}
 	fake := &fakeSyncer{
 		byPeer: map[string]transport.SyncResponse{
-			"10.0.0.1:8443": {NextCursor: "wa"},
-			"10.0.0.2:8443": {NextCursor: "wb"},
+			"10.0.0.1:8443": {NextCursor: cursorWA},
+			"10.0.0.2:8443": {NextCursor: cursorWB},
 		},
 	}
 	cursors := map[uuid.UUID]string{}
 
 	_ = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), nil)
-	if cursors[a] != "wa" || cursors[b] != "wb" {
+	if cursors[a] != cursorWA || cursors[b] != cursorWB {
 		t.Fatalf("cursors = %v", cursors)
 	}
 }
@@ -507,13 +552,13 @@ func TestPullTickPeerDownThenUpResumesCursor(t *testing.T) {
 		keyedNode(peerID, "192.0.2.50:7946"),
 	}}
 	fake := &fakeSyncer{responses: []transport.SyncResponse{
-		{NextCursor: "got-to-here"},
+		{NextCursor: cursorHere},
 	}}
 	cursors := map[uuid.UUID]string{}
 
 	// Successful page while peer is up.
 	prev := pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), nil)
-	if cursors[peerID] != "got-to-here" {
+	if cursors[peerID] != cursorHere {
 		t.Fatalf("cursor after success: %q", cursors[peerID])
 	}
 
@@ -524,22 +569,22 @@ func TestPullTickPeerDownThenUpResumesCursor(t *testing.T) {
 	if len(fake.calls) != 1 {
 		t.Fatalf("expected a failed sync attempt, calls=%d", len(fake.calls))
 	}
-	if cursors[peerID] != "got-to-here" {
+	if cursors[peerID] != cursorHere {
 		t.Fatalf("cursor after failure: %q, want got-to-here", cursors[peerID])
 	}
 
 	// Peer back: next pull must send the same cursor (resume, not from scratch).
 	fake.err = nil
-	fake.resp = transport.SyncResponse{NextCursor: "after-recovery"}
+	fake.resp = transport.SyncResponse{NextCursor: cursorRecover}
 	fake.calls = nil
 	_ = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, cursors), prev)
 	if len(fake.calls) != 1 {
 		t.Fatalf("calls after recovery = %d", len(fake.calls))
 	}
-	if fake.calls[0].req.Cursor != "got-to-here" {
+	if fake.calls[0].req.Cursor != cursorHere {
 		t.Fatalf("resume cursor = %q, want got-to-here", fake.calls[0].req.Cursor)
 	}
-	if cursors[peerID] != "after-recovery" {
+	if cursors[peerID] != cursorRecover {
 		t.Fatalf("cursor after recovery: %q", cursors[peerID])
 	}
 }
@@ -556,18 +601,18 @@ func TestPullTickProcessRestartResyncsFromEmptyCursor(t *testing.T) {
 	src := &fakeMembers{list: []peerdiscovery.Node{
 		keyedNode(peerID, "192.0.2.60:7946"),
 	}}
-	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: "progress"}}
+	fake := &fakeSyncer{resp: transport.SyncResponse{NextCursor: cursorProgress}}
 
 	// "Old process" had advanced the cursor.
 	oldCursors := map[uuid.UUID]string{}
 	_ = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, oldCursors), nil)
-	if oldCursors[peerID] != "progress" {
+	if oldCursors[peerID] != cursorProgress {
 		t.Fatalf("old process cursor: %q", oldCursors[peerID])
 	}
 
 	// "New process" after restart: fresh cursor set (RunPullLoop starts empty).
 	fake.calls = nil
-	fake.resp = transport.SyncResponse{NextCursor: "progress-again"}
+	fake.resp = transport.SyncResponse{NextCursor: cursorProgress2}
 	newCursors := map[uuid.UUID]string{}
 	_ = pullTick(context.Background(), logs.NewNop(), self, src, testPullState(fake, newCursors), nil)
 
@@ -577,7 +622,7 @@ func TestPullTickProcessRestartResyncsFromEmptyCursor(t *testing.T) {
 	if fake.calls[0].req.Cursor != "" {
 		t.Fatalf("after restart sent cursor %q, want empty (full resync)", fake.calls[0].req.Cursor)
 	}
-	if newCursors[peerID] != "progress-again" {
+	if newCursors[peerID] != cursorProgress2 {
 		t.Fatalf("new process cursor: %q", newCursors[peerID])
 	}
 }
@@ -730,7 +775,10 @@ func TestHintKnownTipSkipsPull(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		RunPullLoop(ctx, logs.NewNop(), self, src, fake, j, nil, byID, nil, hintCh)
+		// Hour interval: the ticker must never fire during this
+		// hint-only test, so quiet-window assertions cannot race
+		// the real 5s cadence.
+		runPullLoop(ctx, logs.NewNop(), self, src, fake, j, nil, byID, nil, hintCh, time.Hour)
 		close(done)
 	}()
 	defer func() {
@@ -776,6 +824,64 @@ func TestHintKnownTipSkipsPull(t *testing.T) {
 	hintCh <- hints.Hint{Origin: peerID, Tip: known.ID}
 	waitSyncCalls(t, fake, before+1, "byID error hint did not fail open")
 	byID.setFail(false)
+}
+
+// A closed hint channel disables hints instead of spinning on
+// zero-value hints: no pulls happen from it, the ticker (hour here)
+// stays silent, and cancellation still stops the loop promptly.
+func TestRunPullLoopClosedHintChannel(t *testing.T) {
+	t.Parallel()
+
+	self := uuid.New()
+	peerID := uuid.New()
+	src := &fakeMembers{list: []peerdiscovery.Node{keyedNode(peerID, "192.0.2.10:7946")}}
+	fake := &fakeSyncer{}
+	hintCh := make(chan hints.Hint, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runPullLoop(ctx, logs.NewNop(), self, src, fake, &memJournal{}, nil, nil, nil, hintCh, time.Hour)
+		close(done)
+	}()
+
+	close(hintCh)
+	// Give a spinning loop ample time to (wrongly) pull.
+	assertSyncQuiet(t, fake, 0, 300*time.Millisecond, "closed hint channel pulled")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunPullLoop did not stop after hint channel close + cancel")
+	}
+}
+
+// A nil byID index must not panic the hint path: the hint fails
+// open to a pull of the origin peer.
+func TestHandleHintNilByIDPulls(t *testing.T) {
+	t.Parallel()
+
+	self := uuid.New()
+	peerID := uuid.New()
+	src := &fakeMembers{list: []peerdiscovery.Node{keyedNode(peerID, "192.0.2.10:7946")}}
+	fake := &fakeSyncer{}
+	state := pullState{
+		syncer:  fake,
+		journal: &memJournal{},
+		port:    8443,
+		cursors: newCursorSet(),
+	}
+	previous := handleHint(context.Background(), logs.NewNop(), self, src, state, map[uuid.UUID]peerdiscovery.Node{},
+		hints.Hint{Origin: peerID, Tip: uuid.New()})
+	if previous == nil {
+		t.Fatal("handleHint returned nil previous map")
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.calls) != 1 {
+		t.Fatalf("nil-byID hint calls = %d, want 1 (fail open pull)", len(fake.calls))
+	}
 }
 
 type syncCall struct {

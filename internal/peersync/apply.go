@@ -22,7 +22,9 @@ type EventByID interface {
 
 // ApplyEvents appends peer events into the local journal and views, skipping
 // any event whose id is already present (idempotent under pull replay).
-// Returns how many events were newly applied.
+// Returns how many events were newly applied. A nil byID index is a
+// caller bug (dedup would be impossible) and fails loudly instead
+// of panicking.
 func ApplyEvents(
 	ctx context.Context,
 	j journal.Journal,
@@ -30,6 +32,9 @@ func ApplyEvents(
 	byID EventByID,
 	events []journal.Event,
 ) (applied int, err error) {
+	if byID == nil {
+		return 0, fmt.Errorf("apply events with nil byID index") //nolint:perfsprint // plain error, no wrap target
+	}
 	var fresh []journal.Event
 	for _, event := range events {
 		existing, err := byID.Get(ctx, event.ID)
@@ -43,7 +48,8 @@ func ApplyEvents(
 		// cursor: the envelope filter checks identity only, so a
 		// well-formed envelope with a bad payload would otherwise abort
 		// every tick on the same page without advancing.
-		if err := journalview.ValidatePayload(event.Type, event.Payload); err != nil {
+		err = journalview.ValidatePayload(event.Type, event.Payload)
+		if err != nil {
 			continue
 		}
 		fresh = append(fresh, event)
@@ -51,7 +57,8 @@ func ApplyEvents(
 	if len(fresh) == 0 {
 		return 0, nil
 	}
-	if err := journalview.RecordEventsSilent(ctx, j, views, fresh); err != nil {
+	err = journalview.RecordEventsSilent(ctx, j, views, fresh)
+	if err != nil {
 		return 0, fmt.Errorf("record events: %w", err)
 	}
 	return len(fresh), nil
