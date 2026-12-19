@@ -8,7 +8,7 @@ Prerequisites
 
 - Operating System: Linux kernel 5.10+.
 - Architecture: amd64, arm64, armv7, armv6, or riscv64.
-- Runtime: runs as the daemon user; no root or CAP_SYS_ADMIN required.
+- Runtime: root or CAP_NET_ADMIN required for the daemon (bridge creation fails fatally without it); CAP_SYS_ADMIN is not needed for the sandbox, which uses user namespaces.
 
 ---
 
@@ -67,7 +67,7 @@ When Concord starts:
 2. It generates a long-term X25519 static keypair (~/.config/concord/noise/secret.key, created once and reused) and signs the binding of node ID, key generation, and public key with the shared CA.
 3. It gossips the public key and generation; the CA signature travels inside each Noise session.
 
-Because every binding is signed by the same Root CA, all nodes can mutually verify each other's identity across the mesh. Verification is by CA signature only; there are no certificates and no validity windows, so nodes need no wall-clock agreement.
+Because every binding is signed by the same Root CA, all nodes can mutually verify each other's identity across the mesh. Verification in the handshake is by CA signature only and ignores dates; boot validateCA still enforces the CA validity window (warns 30 days before expiry, fails closed outside it), so node clocks must sit inside the CA window.
 
 Key rotation means deleting secret.key, bumping noise/generation, and restarting so boot generates a fresh key and the new binding is signed and gossiped. concord node rotate-key performs the delete and the bump; restart the daemon to apply. The bump is the load-bearing step, a fresh key at the same generation trips the pin alarm instead of splitting the fleet. The highest generation seen for a node wins.
 
@@ -187,5 +187,6 @@ role from its next start. No memberlist addresses on the command
 line: off-LAN anchor addresses live in the file only, keeping swarm
 addressing out of process invocations. The MQTT broker URL is the one
 exception: provision it with concord --mqtt-broker, which persists
-mqtt_broker into the same file (empty clears it and turns the MQTT
-source off).
+mqtt_broker into the same file (empty is a no-op and does not clear
+an existing value; remove mqtt_broker from config.json and restart
+to clear it).

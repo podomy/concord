@@ -30,6 +30,12 @@ import (
 // kernel default applies (no explicit shares set), any other value is
 // passed through. Negative values cannot arrive typed; raw JSON
 // negatives fail decoding before they get here.
+// maxAssignmentEpoch bounds reassignment epochs far past any real
+// fleet lifetime. It is defense in depth against forged or corrupt
+// specs claiming an unbeatable epoch: legitimate epochs increment
+// once per reassignment and stay orders of magnitude below this.
+const maxAssignmentEpoch = 1 << 20
+
 func (s Spec) Validate() error {
 	if s.ID == uuid.Nil {
 		return fmt.Errorf("workload id is required") //nolint:perfsprint // plain error, no wrap target
@@ -40,7 +46,7 @@ func (s Spec) Validate() error {
 		return err
 	}
 
-	err = validateQuotas(s.Resources, s.Image, s.StopTimeoutSeconds)
+	err = validateQuotas(s.Resources, s.Image, s.StopTimeoutSeconds, s.AssignmentEpoch)
 	if err != nil {
 		return err
 	}
@@ -141,7 +147,10 @@ func validateHealth(action HealthAction, probe HealthProbe, command []string) er
 // their unlimited and kernel-default meanings; only negatives, absurd
 // shares, memory over 1TB, giant labels, and duration-overflowing
 // timeouts fail.
-func validateQuotas(res Resources, image string, stopTimeout int) error {
+func validateQuotas(res Resources, image string, stopTimeout int, assignmentEpoch uint64) error {
+	if assignmentEpoch > maxAssignmentEpoch {
+		return fmt.Errorf("assignment epoch %d exceeds maximum %d", assignmentEpoch, uint64(maxAssignmentEpoch))
+	}
 	if res.MemoryMB < 0 {
 		return fmt.Errorf("memory limit cannot be negative: %d", res.MemoryMB)
 	}

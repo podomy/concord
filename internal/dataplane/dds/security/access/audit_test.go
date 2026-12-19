@@ -895,3 +895,29 @@ func TestAuditTagMediationSingleRuleacc8(t *testing.T) {
 		t.Fatalf("deny-scoped tags must deny nil scope")
 	}
 }
+
+// TestAuditDERLengthMax pins the 32-bit overflow guard: a four-byte DER
+// length of all ones must never yield a negative length, and neither
+// split nor unwrap may accept the overrunning element on any word size.
+func TestAuditDERLengthMax(t *testing.T) {
+	t.Parallel()
+
+	lengthForm := []byte{0x84, 0xff, 0xff, 0xff, 0xff}
+
+	length, _, err := derLength(lengthForm)
+	if err == nil && length < 0 {
+		t.Fatalf("derLength = %d with nil error, want non-negative or error", length)
+	}
+
+	element := append([]byte{0x30}, lengthForm...)
+
+	if _, err := splitDERElements(element); !errors.Is(err, ErrSignatureUnverified) {
+		t.Fatalf("splitDERElements max length = %v, want ErrSignatureUnverified", err)
+	}
+
+	setForm := append([]byte{0x31}, lengthForm...)
+
+	if _, err := unwrapDERSet(setForm); !errors.Is(err, ErrSignatureUnverified) {
+		t.Fatalf("unwrapDERSet max length = %v, want ErrSignatureUnverified", err)
+	}
+}

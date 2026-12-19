@@ -3302,13 +3302,25 @@ func (b *Backend) storeAdvanceDisposeLocked(remotes *RemoteTable, ann Announceme
 // storeAdvanceAliveLocked advances one alive announcement and writes routes.
 //
 // Caller holds b.mu plus the table lock; this helper releases both and
-// notifies. Stale sequences install nothing beyond the table decision.
+// notifies. Stale sequences install nothing beyond the table decision. A
+// cap-dropped new install also reports unchanged but holds no entry, so it
+// must not masquerade as a same-sequence refresh: no route or route expiry
+// is written for it.
 func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement, ports []int, expiry time.Time) {
 	changed, gen, hook, herr := remotes.handleAliveLocked(ann, expiry)
 	if herr != nil {
 		remotes.mu.Unlock()
 		b.mu.Unlock()
 		return
+	}
+	if !changed {
+		if _, present := remotes.entries[ann.GUID.Prefix]; !present {
+			remotes.mu.Unlock()
+			b.mu.Unlock()
+			notifyChange(changed, gen, hook)
+
+			return
+		}
 	}
 	sameSeq := !changed
 	if len(ann.Ports) == 0 || len(ports) == 0 {

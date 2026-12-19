@@ -2,7 +2,7 @@
 
 Concord is built from source with Go. No binaries are shipped.
 
-Prerequisites: Go 1.26 or later, CGO off (pure Go, no C toolchain).
+Prerequisites: Go 1.26.3 or later, CGO off (pure Go, no C toolchain).
 
 From a checkout:
 

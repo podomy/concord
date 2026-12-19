@@ -37,7 +37,7 @@ fleet. Plan access accordingly.
 
 Python (standard library only):
 
-  import json, socket
+  import json, os, socket
 
   SOCK = f"{os.environ['HOME']}/.config/concord/concord.sock"
 
@@ -55,8 +55,8 @@ Python (standard library only):
       while chunk := s.recv(65536):
           resp += chunk
       s.close()
-      , , rest = resp.partition(b"\r\n\r\n")
-      return json.loads(rest)
+      _, _, rest = resp.partition(b"\r\n\r\n")
+      return json.loads(rest) if rest else None
 
   print(ipc("GET", "/v1/nodes"))
 

@@ -53,6 +53,13 @@ const busRelayBackoff = 50 * time.Millisecond
 // is a malformed or hostile blast and never reaches the peer table.
 const maxAnnouncementBytes = 4096
 
+// maxBusPeers caps the remembered peer table. Announcements are
+// unauthenticated bus traffic, so the table cannot grow without bound:
+// at cap a new UUID evicts the entry seen longest ago (the TTL already
+// drops unrefreshed peers, so the stalest entry is the best victim) and
+// updates to known UUIDs never evict.
+const maxBusPeers = 1024
+
 // busAnnouncement is the wire shape of one presence announcement. Addr is
 // the node's memberlist endpoint as text; Generation orders repeat
 // announcements from one node so a delayed duplicate never moves the
@@ -320,6 +327,26 @@ func (bd *BusDiscovery) runCollector(ctx context.Context) {
 	}
 }
 
+// evictOldestPeerLocked drops the least recently seen peer. The
+// caller must hold bd.mu and only calls this at capacity for a new ID.
+func (bd *BusDiscovery) evictOldestPeerLocked() {
+	var (
+		oldestID   uuid.UUID
+		oldestSeen time.Time
+		haveOldest bool
+	)
+	for peerID, peer := range bd.peers {
+		if !haveOldest || peer.lastSeen.Before(oldestSeen) {
+			oldestID = peerID
+			oldestSeen = peer.lastSeen
+			haveOldest = true
+		}
+	}
+	if haveOldest {
+		delete(bd.peers, oldestID)
+	}
+}
+
 // record files one announcement payload. It reports nothing: anything
 // off topic, malformed, self owned, stale, or undialable skips quietly,
 // and only a strictly newer generation moves a known peer.
@@ -350,13 +377,19 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 	// unspecified, multicast, overlay, zero-port, or self endpoints, so
 	// a hostile bus cannot plant join targets. Loopback stays allowed
 	// for a remote node ID so two nodes may share one host.
-	if !dialableAnnounced(addr, bd.selfAddr) {
+	bd.mu.Lock()
+	selfAddr := bd.selfAddr
+	bd.mu.Unlock()
+	if !dialableAnnounced(addr, selfAddr) {
 		return
 	}
 	bd.mu.Lock()
 	defer bd.mu.Unlock()
 	if cur, ok := bd.peers[id]; ok && wire.Generation <= cur.generation {
 		return
+	}
+	if _, ok := bd.peers[id]; !ok && len(bd.peers) >= maxBusPeers {
+		bd.evictOldestPeerLocked()
 	}
 	bd.peers[id] = busPeer{addr: addr, generation: wire.Generation, lastSeen: time.Now()}
 }

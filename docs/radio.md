@@ -177,10 +177,12 @@ has to stop pretending WLAN does 50 km.
 * Gossip is change-triggered, so a calm fleet is a quiet fleet. Busy
   airtime correlates with busy machines, exactly when fresh data
   matters.
-* The 5s pull bursts are the heaviest periodic traffic: N-1 short
-  sessions per node per tick. Size cells so a tick's burst fits the
-  airtime with margin; the handshake budget table is in
-  docs/scaling.md.
+* The 5s pull bursts are the heaviest periodic traffic: N-1 sync
+  requests per node per tick over pooled sessions (sessions are
+  reused per peer for up to 60s, so handshakes amortize; the per-tick
+  cost is the requests/applies, not new handshakes). Size cells so a
+  tick's burst fits the airtime with margin; the per-tick sync cost
+  is in docs/scaling.md.
 * mDNS browses every 5s on every node for first-contact discovery.
   That steady-state multicast is part of the airtime budget; the 5s
   pull bursts above stay the heaviest periodic traffic. Dataplane

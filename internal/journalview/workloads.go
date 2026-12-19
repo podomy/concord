@@ -106,9 +106,12 @@ func keepStored(stored []byte, storedSpec workload.Spec, serializedSpec []byte, 
 	if storedSpec.Removed && !spec.Removed {
 		return true
 	}
-	if storedSpec.Removed || spec.Removed {
+	if spec.Removed && !storedSpec.Removed {
 		return false
 	}
+	// Both live or both tombstones: epoch, then byte order. The
+	// tombstone-tombstone case must converge deterministically too,
+	// or the stored fields depend on sync arrival order.
 	if spec.AssignmentEpoch != storedSpec.AssignmentEpoch {
 		return spec.AssignmentEpoch < storedSpec.AssignmentEpoch
 	}

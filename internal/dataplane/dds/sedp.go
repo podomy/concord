@@ -4581,7 +4581,7 @@ func sedpDecodeOctetSequence(value []byte, littleEndian bool) (string, error) {
 		return "", fmt.Errorf("dds: sedp parse sequence length: %w", err)
 	}
 
-	if count > sedpMaxNameLen+4 {
+	if uint64(count) > uint64(sedpMaxNameLen+4) { //nolint:gosec // G115: a negative count from int(uint32) sign-extends above the cap and rejects on 32-bit
 		return "", fmt.Errorf("dds: sedp parse sequence length %d: %w", count, ErrSEDPInvalidDATA)
 	}
 

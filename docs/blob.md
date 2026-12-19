@@ -73,8 +73,11 @@ Closed durables and bind
 
 There are exactly four durable things: journal, kv store (bbolt views plus
 sync cursors), blob store (chunks, content-addressed), track file. Clients
-use 127.0.0.1 loopback on registry port 8444; the registry binds 0.0.0.0 on
-the same port so peers sync over the mesh with no second listener.
+use 127.0.0.1 loopback on registry port 8444; the registry binds 0.0.0.0
+unauthenticated on the same port, so peers fetch over plain HTTP to the
+member's underlay address with no second listener. Reachability is the
+only gate: digest checks protect integrity, not confidentiality or
+authorization.
 
 Caps
 

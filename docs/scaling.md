@@ -19,16 +19,18 @@ in a way that matters:
   every 1s:      probe ONE random peer ──► ack? ──► suspect? ──► dead?
                  (O(1) per node, always: one ping out, one ack back)
 
-  every 100ms:   gossip to 3 random peers ──► piggyback queued updates
+  every 200ms:   gossip to 3 random peers ──► piggyback queued updates
                  (metas, pressure, joins, suspects; each update sent
-                 ~2 x log10(N) times per node, then dropped)
+                 ~4 x ceil(log10(N+1)) times per node, then dropped)
 
-  every 15s:     push/pull ONE random peer ──► full state both ways
+  every 15s up to 32 nodes, scaling with N (45s at N=100, 90s at N=1000):
+                 push/pull ONE random peer ──► full state both ways
                  (the backstop: heals anything gossip lost)
 
 Picture 30 trucks. Each truck pings one random truck per second,
-gossips to three trucks five times a second, and swaps full notebooks
-with one truck every 15 seconds. Nobody ever broadcasts to everybody:
+gossips to three trucks every 200ms (five times a second), and swaps
+full notebooks with one truck every 15 seconds - at this size the
+push/pull interval is still 15s. Nobody ever broadcasts to everybody:
 that is the whole trick, and it is why this scales.
 
 Measured on this tree (loopback)
@@ -42,59 +44,67 @@ Measured on this tree (loopback)
 
 The 25s stall deserves one paragraph because it looks like a scaling
 wall and is not. A lost alive-message heals only at push/pull cadence,
-and the first push/pull fires after a random 0-15s stagger, with a 15s
-retry on failure, so a single lost message can hide one node from one
-viewer for 15-30s. The scratch test never rejoined, so it sat out the
-full cycle. Production re-joins candidates every discovery round (5s),
-bounding the same event to ~7s as measured. No correctness impact
-either way: the scheduler places from a slightly stale set for a few
-seconds, the journal loses nothing.
+and the first push/pull fires after a random stagger within the
+interval, with a retry one interval later on failure. At the test's
+small size the interval is 15s (15s holds up to 32 nodes, then scales:
+45s at N=100, 90s at N=1000), so a single lost message can hide one
+node from one viewer for 15-30s. The scratch test never rejoined, so
+it sat out the full cycle. Production re-joins candidates every
+discovery round (5s), bounding the same event to ~7s as measured. No
+correctness impact either way: the scheduler places from a slightly
+stale set for a few seconds, the journal loses nothing.
 
 The math (memberlist v0.5.4, our DefaultLocalConfig)
 
-Per update, each node transmits it about 2 x log10(N+1) times:
+Per update, each node transmits it about 4 x ceil(log10(N+1)) times
+(memberlist RetransmitMult=4):
 
 | N | sends per node per update | gossip send BW at 1 update/s/node |
-| 30 | ~4 | ~1.6 KB/s |
-| 100 | ~6 | ~2.4 KB/s |
-| 500 | ~6 | ~2.4 KB/s |
-| 1000 | ~8 | ~3.2 KB/s |
+| 30 | 8 | ~3.2 KB/s |
+| 100 | 12 | ~4.8 KB/s |
+| 500 | 12 | ~4.8 KB/s |
+| 1000 | 16 | ~6.4 KB/s |
 
 Assumes ~400B compound packets (292B meta plus envelope, compression
 and AES-GCM on). Note what is missing from the table: N. Per-node
 gossip bandwidth is nearly flat with fleet size; only the log factor
-moves. Dissemination takes gossip rounds of 100ms times ~log3(N):
-under a second at any realistic size. Failure detection runs
+moves. Dissemination takes gossip rounds of 200ms times ~log3(N):
+about 1.3s at N=1000. Failure detection runs
 3 x log10(N) x 1s plus probe timeouts, roughly 4s at N=10 stretching
 to 9s at N=1000, so orphan failover degrades gracefully, not
-suddenly. Push/pull full-state at 15s costs each node one transfer of
-~150B x N per round: ~10 KB/s at N=1000. Trivial.
+suddenly. Push/pull full-state runs every 15s up to 32 nodes, then
+scales (45s at N=100, 90s at N=1000); at N=1000 each round is one
+transfer of ~150B x N per 90s, about 1.7 KB/s. Trivial.
 
 Where the real wall is
 
 Not gossip. Journal sync: every node pulls every alive peer every 5s
-tick, one Noise handshake per peer per tick, O(N^2) cluster-wide:
+tick, O(N^2) cluster-wide sync requests and applies per tick. The
+handshakes are not per tick in steady state: Noise sessions are
+pooled and reused per peer for up to 60s (transport/client.go
+maxSessionAge), so one handshake carries about twelve ticks of pulls
+and the per-tick cost is N-1 sync requests/applies over existing
+sessions, not N-1 new handshakes. A cold join still pays N-1
+handshakes once, when the sessions are first established:
 
   tick (5s) on ONE node, N=100:          tick on ONE node, N=500:
-    dial peer 1 .... handshake, pull        dial peer 1 .... handshake, pull
-    dial peer 2 .... handshake, pull        ...
-    ...                                     dial peer 499 .. handshake, pull
-    dial peer 99 ... handshake, pull      x N nodes = 250,000 handshakes
-  x N nodes = 10,000 handshakes              per 5 seconds, cluster-wide
+    pull peer 1 .... sync request          pull peer 1 .... sync request
+    pull peer 2 .... sync request          ...
+    ...                                     pull peer 499 .. sync request
+    pull peer 99 ... sync request         x N nodes = 250,000 sync requests
+  x N nodes = 10,000 sync requests           per 5 seconds, cluster-wide
     per 5 seconds, cluster-wide
 
-Handshake budget per node per tick, at ~3ms loopback / ~15ms LAN:
+Per node per tick that is N-1 sync requests/applies (199 at N=200);
+steady-state handshakes amortize to roughly (N-1)/12 per tick per
+node over the 60s reuse window. The tick wall past ~200 nodes is the
+request/apply and membership-scan load in every subsystem that reads
+membership, several full metadata unmarshallings per tick per node.
 
-| N | loopback | LAN |
-| 50 | 0.15 s | 0.7 s |
-| 100 | 0.3 s | 1.5 s |
-| 200 | 0.6 s | 3 s, saturating |
-| 500 | over tick | over tick |
-
-Practical single-segment ceiling: low hundreds of nodes. Behind it,
-secondary O(N) costs: one WireGuard tunnel per peer per node, and
-Members() unmarshalling the full metadata set several times per tick
-in every subsystem that reads membership.
+Practical single-segment ceiling: low hundreds of nodes, around 200
+with margin. Behind it, those O(N) costs: one WireGuard tunnel per
+peer per node, and Members() unmarshalling the full metadata set
+several times per tick in every subsystem that reads membership.
 
 Decision log
 

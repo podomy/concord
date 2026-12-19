@@ -333,6 +333,34 @@ func TestBusDiscoveryExpiry(t *testing.T) {
 	}
 }
 
+// TestBusDiscoveryPeersCap keeps the peer table at its cap: a new UUID
+// past the cap evicts one existing entry and still lands.
+func TestBusDiscoveryPeersCap(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+
+	for range maxBusPeers + 4 {
+		announcePeer(t, bd, uuid.New(), "10.1.2.3:7946", 1)
+	}
+
+	newest := uuid.New()
+	announcePeer(t, bd, newest, "10.1.2.4:7946", 1)
+
+	bd.mu.Lock()
+	n := len(bd.peers)
+	_, newestPresent := bd.peers[newest]
+	bd.mu.Unlock()
+
+	if n != maxBusPeers {
+		t.Fatalf("peers = %d, want %d", n, maxBusPeers)
+	}
+
+	if !newestPresent {
+		t.Fatalf("newest peer evicted, want present at cap")
+	}
+}
+
 // TestBusDiscoveryUpdateSelfAddr moves the next announcement to the new
 // endpoint without a restart.
 func TestBusDiscoveryUpdateSelfAddr(t *testing.T) {

@@ -4,12 +4,14 @@
 package reconciler
 
 import (
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/clock"
+	"github.com/podomy/concord/internal/logs"
 	"github.com/podomy/concord/internal/proc"
 	"github.com/podomy/concord/internal/workload"
 )
@@ -55,8 +57,11 @@ func TestDriftRestartAfterCooldown(t *testing.T) {
 	if !handleExitedEntry(entry, updated, running, nil) {
 		t.Fatal("drifted entry did not restart past its cooldown")
 	}
-	if _, ok := running[old.ID]; ok {
-		t.Fatal("restarted drifted entry left in running map")
+	// The exited entry stays until launchWithConfig overwrites it,
+	// so the restart streak carries into the next entry.
+	retained, ok := running[old.ID]
+	if !ok || retained.ExitStatus == nil {
+		t.Fatal("restarted drifted entry dropped before relaunch")
 	}
 }
 
@@ -76,6 +81,57 @@ func TestImageLabelOnlyDriftRestarts(t *testing.T) {
 
 	if !handleExitedEntry(entry, updated, running, nil) {
 		t.Fatal("image-label-only drift did not restart through the normal path")
+	}
+}
+
+// backOff escalates exponentially across a crash-loop streak and
+// caps at 60s.
+func TestBackOffExponential(t *testing.T) {
+	cases := []struct {
+		count int
+		want  time.Duration
+	}{
+		{count: 0, want: 2 * time.Second},
+		{count: 1, want: 2 * time.Second},
+		{count: 2, want: 4 * time.Second},
+		{count: 3, want: 8 * time.Second},
+		{count: 4, want: 16 * time.Second},
+		{count: 5, want: 32 * time.Second},
+		{count: 6, want: 60 * time.Second},
+		{count: 30, want: 60 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := backOff(tc.count); got != tc.want {
+			t.Errorf("backOff(%d) = %v, want %v", tc.count, got, tc.want)
+		}
+	}
+}
+
+// A tombstone retains the deleter's AssignedNodeID copy, which may
+// name another node after a reassignment. The local duplicate must
+// still stop: Removed is reconciled before the assignment guard.
+func TestRemovedSpecStopsLocalEntryAssignedElsewhere(t *testing.T) {
+	nodeID := uuid.New()
+	other := uuid.New()
+	id := uuid.New()
+	handle := &mockHandle{exited: make(chan proc.ExitStatus, 1)}
+	entry := &WorkloadEntry{Handle: handle, Spec: workload.Spec{ID: id, AssignedNodeID: nodeID}}
+	running := map[uuid.UUID]*WorkloadEntry{id: entry}
+	spec := workload.Spec{ID: id, Removed: true, AssignedNodeID: other}
+
+	reconcileWorkloadSpec(t.Context(), logs.NewTest(t), nodeID, &proc.FakeLauncher{}, &mockJournal{}, spec, running, nil, nil, nil, nil, nil, nil)
+
+	if !entry.Stopping {
+		t.Fatal("local entry not stopping after tombstone from another assignment")
+	}
+	found := false
+	for _, sig := range handle.signals {
+		if sig == syscall.SIGTERM {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("handle signals = %v, want SIGTERM", handle.signals)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"mime"
 	"strings"
@@ -778,7 +779,7 @@ func unwrapDERSet(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	if 1+size+length != len(raw) {
+	if length < 0 || length > len(raw) || 1+size+length != len(raw) {
 		return nil, fmt.Errorf("security: DER set bounds mismatch: %w", ErrSignatureUnverified)
 	}
 
@@ -799,6 +800,10 @@ func splitDERElements(raw []byte) ([][]byte, error) {
 		length, size, derr := derLength(rest[1:])
 		if derr != nil {
 			return nil, derr
+		}
+
+		if length < 0 || length > len(rest) {
+			return nil, fmt.Errorf("security: DER element overruns: %w", ErrSignatureUnverified)
 		}
 
 		total := 1 + size + length
@@ -829,13 +834,17 @@ func derLength(raw []byte) (length, size int, err error) {
 		return 0, 0, fmt.Errorf("security: bad DER length form: %w", ErrSignatureUnverified)
 	}
 
-	total := 0
+	total := uint64(0)
 
 	for i := range count {
-		total = total*256 + int(raw[1+i])
+		total = total*256 + uint64(raw[1+i])
 	}
 
-	return total, 1 + count, nil
+	if total > uint64(math.MaxInt) {
+		return 0, 0, fmt.Errorf("security: DER length overflow: %w", ErrSignatureUnverified)
+	}
+
+	return int(total), 1 + count, nil
 }
 
 // verifyAttrsSignature verifies the DER SET with the signer key.

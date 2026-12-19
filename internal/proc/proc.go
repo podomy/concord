@@ -115,7 +115,15 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 	if cfg.BinPath == "" {
 		return nil, fmt.Errorf("start workload %s: empty binary path", cfg.ID)
 	}
-	cmd := exec.CommandContext(ctx, cfg.BinPath, cfg.Args...) //nolint:gosec // BinPath is the staged workload binary from a content-addressed digest, argv from the workload spec
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("start workload %s: %w", cfg.ID, err)
+	}
+	// Deliberately not CommandContext: the reconciler owns graceful
+	// shutdown (SIGTERM drain with SIGKILL escalation through the
+	// handle), so cancelling the loop context must not SIGKILL
+	// workloads out from under the drain. The ctx check above still
+	// aborts a start that was already cancelled before launch.
+	cmd := exec.Command(cfg.BinPath, cfg.Args...) //nolint:gosec,noctx // BinPath is the staged workload binary from a content-addressed digest, argv from the workload spec; ctx must not kill it (see above)
 	cmd.SysProcAttr = hostProcAttr()
 	cmd.Dir = cfg.Dir
 	cmd.Env = append(os.Environ(), cfg.Env...)
