@@ -33,7 +33,8 @@ func Start(
 	index *offsetIndex,
 	bg *sync.WaitGroup,
 ) error {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return fmt.Errorf("context cancelled: %w", err)
 	}
 
@@ -78,7 +79,8 @@ func Start(
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		err := srv.Shutdown(shutdownCtx)
+		if err != nil {
 			logger.Error("transport shutdown", logs.Error(err))
 		}
 	}()
@@ -88,7 +90,8 @@ func Start(
 	// shutdown watcher above stays untracked because it is what ends
 	// this loop.
 	bg.Go(func() {
-		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		err := srv.Serve(listener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			logger.Error("serve noise", logs.Error(err))
 		}
 	})
@@ -297,7 +300,8 @@ func (c *deferredNoiseConn) ensure() error {
 
 // Read handshakes on first use, then returns decrypted stream bytes.
 func (c *deferredNoiseConn) Read(p []byte) (int, error) {
-	if err := c.ensure(); err != nil {
+	err := c.ensure()
+	if err != nil {
 		return 0, err
 	}
 
@@ -311,7 +315,8 @@ func (c *deferredNoiseConn) Read(p []byte) (int, error) {
 
 // Write handshakes on first use, then sends encrypted stream bytes.
 func (c *deferredNoiseConn) Write(p []byte) (int, error) {
-	if err := c.ensure(); err != nil {
+	err := c.ensure()
+	if err != nil {
 		return 0, err
 	}
 
@@ -323,7 +328,6 @@ func (c *deferredNoiseConn) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Close closes the underlying connection.
 // releaseSem returns the handshake semaphore slot exactly once.
 func (c *deferredNoiseConn) releaseSem() {
 	if c.semRelease == nil {
@@ -332,6 +336,7 @@ func (c *deferredNoiseConn) releaseSem() {
 	c.releaseOnce.Do(c.semRelease)
 }
 
+// Close closes the underlying connection.
 func (c *deferredNoiseConn) Close() error {
 	c.releaseSem()
 	err := c.raw.Close()

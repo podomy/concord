@@ -88,7 +88,8 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	var req SyncRequest
-	if derr := dec.Decode(&req); derr != nil {
+	derr := dec.Decode(&req)
+	if derr != nil {
 		http.Error(w, "sync failed", http.StatusBadRequest)
 		return
 	}
@@ -96,17 +97,23 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 	// body, no concatenation. A clean body decodes to EOF here; any extra
 	// value or syntax error fails closed.
 	var extra json.RawMessage
-	if terr := dec.Decode(&extra); terr != io.EOF {
+	terr := dec.Decode(&extra)
+	if terr != io.EOF {
 		http.Error(w, "sync failed", http.StatusBadRequest)
 		return
 	}
 
-	// Cursor shape is checked early: a non-UUID cursor can never name an
-	// event, so normalize to from-start now for a single-pass serve in
-	// loadSyncPage instead of a miss-discovery scan plus a second scan.
+	// Cursor shape is rejected early: a non-UUID, non-empty cursor can
+	// never name an event. Normalizing it to from-start would let a peer
+	// force an unthrottled full scan per request by minting a fresh bogus
+	// cursor each time, bypassing the scan gate that only sees the
+	// normalized empty cursor. Fail closed with 400 instead; honest
+	// clients send empty or a UUID, so nothing legitimate breaks.
 	if req.Cursor != "" {
-		if _, cerr := uuid.Parse(req.Cursor); cerr != nil {
-			req.Cursor = ""
+		_, cerr := uuid.Parse(req.Cursor)
+		if cerr != nil {
+			http.Error(w, "bad cursor", http.StatusBadRequest)
+			return
 		}
 	}
 
@@ -139,7 +146,7 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 		)
 	}
 
-	out := req.Cursor
+	out := normalizeCursor(req.Cursor)
 	if len(filtered) > 0 {
 		// Survivors keep order, so the tail is the resume point. When
 		// nothing dropped this equals nextCursor; after drops it moves
@@ -160,17 +167,22 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 	}
 }
 
-// normalizeCursor maps a non-UUID cursor to from-start. A cursor that is
-// not a UUID can never match an event id, so serving from the start in one
-// pass avoids a miss-discovery scan plus a second scan.
+// normalizeCursor maps a non-UUID cursor to from-start and canonicalizes
+// a valid one to parsed.String() form (lowercase, unbraced). A cursor that
+// is not a UUID can never match an event id, so serving from the start in
+// one pass avoids a miss-discovery scan plus a second scan. Canonical form
+// matters because index lookups and skip comparisons use event.ID.String():
+// an uppercase or braced cursor that kept its raw spelling would miss the
+// index and force a gated full scan (or worse, read as unknown).
 func normalizeCursor(cursor string) string {
 	if cursor == "" {
 		return ""
 	}
-	if _, cerr := uuid.Parse(cursor); cerr != nil {
+	parsed, err := uuid.Parse(cursor)
+	if err != nil {
 		return ""
 	}
-	return cursor
+	return parsed.String()
 }
 
 // openJournalReader opens the local journal for serving. It is a variable
@@ -274,8 +286,15 @@ func checkOutboundPage(events []journal.Event, next string) (filtered []journal.
 // Cursor shape is validated first: a non-UUID cursor can never match an
 // event id, so it serves from the start in a single pass with no
 // miss-discovery scan. Repeat full scans for one cursor are throttled by
-// fullScanGate; a denied scan serves an empty echo of the cursor.
+// fullScanGate; a denied scan serves an empty echo in canonical
+// (normalizeCursor) form, so a non-canonical valid UUID echoes its
+// lowercase unbraced spelling. The
+// gate sees the raw cursor before normalization, so a stream of fresh
+// bogus cursors cannot bypass the throttle by collapsing to the empty
+// cursor that always passes. The HTTP layer rejects such cursors with
+// 400 outright; this gate is defense in depth for internal callers.
 func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
+	rawCursor := cursor
 	cursor = normalizeCursor(cursor)
 
 	reader, err := openJournalReader()
@@ -303,8 +322,8 @@ func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit 
 		}
 	}
 
-	if !fullScanGate.allow(cursor) {
-		return []journal.Event{}, cursor, nil
+	if !fullScanGate.allow(rawCursor) {
+		return []journal.Event{}, normalizeCursor(rawCursor), nil
 	}
 
 	events, next, found, observed, err := readJournalPage(ctx, reader, cursor, limit)
@@ -325,8 +344,9 @@ func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit 
 // after a miss-discovery scan proved the cursor unknown. It shares the
 // handle instead of opening the journal twice.
 func serveUnknownFromStart(ctx context.Context, reader *journalreader.JSONLReader, index *offsetIndex, limit int) ([]journal.Event, string, error) {
-	if serr := reader.SeekTo(0); serr != nil {
-		return nil, "", fmt.Errorf("seek journal: %w", serr)
+	err := reader.SeekTo(0)
+	if err != nil {
+		return nil, "", fmt.Errorf("seek journal: %w", err)
 	}
 
 	events, next, _, observed, err := readJournalPage(ctx, reader, "", limit)
@@ -354,8 +374,9 @@ func probeIndex(ctx context.Context, reader *journalreader.JSONLReader, index *o
 	}
 	// Miss: the reader sits mid-file after the probe, so rewind for the
 	// full scan below on this same handle.
-	if rerr := reader.SeekTo(0); rerr != nil {
-		return nil, "", false, fmt.Errorf("seek journal: %w", rerr)
+	err = reader.SeekTo(0)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("seek journal: %w", err)
 	}
 	return nil, "", false, nil
 }

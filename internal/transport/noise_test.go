@@ -8,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -171,6 +172,51 @@ func TestRotateKeyBumpsGenerationAndDeletesKey(t *testing.T) {
 	}
 }
 
+// Rotation at the exhausted counter fails before touching the key:
+// the old code deleted secret.key first, stranding a keyless node
+// whose generation could never bump.
+func TestRotateKeyOverflowPreservesKey(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+
+	if _, err := EnsureStaticKey(); err != nil {
+		t.Fatalf("ensure static key: %v", err)
+	}
+	keyPath := filepath.Join(tmpDir, "concord", "noise", "secret.key")
+	before, err := os.ReadFile(keyPath) //nolint:gosec // path is inside the test temp dir
+	if err != nil {
+		t.Fatalf("read key file: %v", err)
+	}
+
+	genPath := filepath.Join(tmpDir, "concord", "noise", "generation")
+	full := bytes.Repeat([]byte{0xff}, 8)
+	err = os.WriteFile(genPath, full, 0o600)
+	if err != nil {
+		t.Fatalf("write max generation: %v", err)
+	}
+
+	_, err = RotateKey(context.Background())
+	if err == nil {
+		t.Fatal("rotation at max generation accepted")
+	}
+
+	// Key and generation both untouched by the refused rotation.
+	after, err := os.ReadFile(keyPath) //nolint:gosec // path is inside the test temp dir
+	if err != nil {
+		t.Fatalf("read key file after refused rotation: %v", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatal("refused rotation modified or deleted the static key")
+	}
+	stored, err := os.ReadFile(genPath) //nolint:gosec // path is inside the test temp dir
+	if err != nil {
+		t.Fatalf("read generation after refused rotation: %v", err)
+	}
+	if !bytes.Equal(stored, full) {
+		t.Fatal("refused rotation modified the generation counter")
+	}
+}
+
 func TestRotateKeyRefusesExhaustedCounter(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
@@ -190,5 +236,54 @@ func TestRotateKeyRefusesExhaustedCounter(t *testing.T) {
 
 	if _, err := RotateKey(context.Background()); err == nil {
 		t.Fatal("rotation at max generation accepted")
+	}
+}
+
+// writeNoiseFileAtomic fails cleanly when the temp file cannot be created:
+// nothing is installed and no temp file is left behind.
+func TestWriteNoiseFileAtomicReadOnlyDirFailsClean(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("read-only dir does not block root")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "key")
+
+	err := os.WriteFile(target, []byte("old"), 0o600)
+	if err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	err = os.Chmod(dir, 0o500) // #nosec G302: read-only dir is the fault under test
+	if err != nil {
+		t.Fatalf("chmod dir read-only: %v", err)
+	}
+	t.Cleanup(func() {
+		// #nosec G302: restore traversable dir so TempDir cleanup can remove files.
+		_ = os.Chmod(dir, 0o700) //nolint:errcheck // best-effort restore so TempDir cleanup can remove files
+	})
+
+	err = writeNoiseFileAtomic(target, []byte("new"))
+	if err == nil {
+		t.Fatal("atomic write into read-only dir accepted")
+	}
+
+	err = os.Chmod(dir, 0o700) // #nosec G302: restore traversable dir after read-only phase
+	if err != nil {
+		t.Fatalf("restore dir perms: %v", err)
+	}
+	stored, err := os.ReadFile(target) //nolint:gosec // target is inside the test temp dir
+	if err != nil {
+		t.Fatalf("read target after failed write: %v", err)
+	}
+	if string(stored) != "old" {
+		t.Fatalf("target after failed write = %q, want untouched old content", stored)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
 	}
 }
