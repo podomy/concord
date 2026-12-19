@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/journal"
+	"github.com/podomy/concord/internal/journalreader"
 	"github.com/podomy/concord/internal/workload"
 )
 
@@ -73,6 +74,89 @@ func TestWorkloadsIgnoreNonWorkloadEvents(t *testing.T) {
 	if len(specs) != 0 {
 		t.Fatalf("expected 0 specs, got %d", len(specs))
 	}
+}
+
+// ApplyBatch must skip non-spec events exactly like Apply and
+// Rebuild: a workload.instance.* payload unmarshals into a Spec
+// keyed by the instance ID and would otherwise pass Validate as a
+// phantom spec that Rebuild never creates.
+func TestWorkloadsApplyBatchSkipsInstanceEvents(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	specID := uuid.New()
+	instanceID := uuid.New()
+	spec := workload.Spec{ID: specID, Image: "app:v1"}
+	instance := workload.Instance{
+		State:  workload.StateRunning,
+		ID:     instanceID,
+		SpecID: specID,
+		NodeID: uuid.New(),
+		PID:    4242,
+	}
+	events := []journal.Event{
+		journal.NewEvent(uuid.New(), EventTypeWorkloadInstancePrefix+"running", marshalPayloadOrFail(t, instance)),
+		journal.NewEvent(uuid.New(), EventTypeWorkloadSpec, marshalPayloadOrFail(t, spec)),
+	}
+
+	view := NewWorkloads(testKVStore(t))
+	if err := view.ApplyBatch(ctx, events); err != nil {
+		t.Fatalf("apply batch: %v", err)
+	}
+	specs := listWorkloadsOrFail(t, view)
+	if len(specs) != 1 || specs[0].ID != specID {
+		t.Fatalf("batch list = %+v, want only the spec %s", specs, specID)
+	}
+	if got, err := view.Get(ctx, instanceID); err != nil || got != nil {
+		t.Fatalf("phantom spec for instance %s: got %+v err %v, want nil", instanceID, got, err)
+	}
+
+	// Rebuild parity: replaying the same events from a journal
+	// produces the same single-spec list.
+	rebuilt := NewWorkloads(testKVStore(t))
+	if err := rebuilt.Rebuild(ctx, openEventsReaderOrFail(t, events)); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	rebuiltSpecs := listWorkloadsOrFail(t, rebuilt)
+	if !reflect.DeepEqual(specs, rebuiltSpecs) {
+		t.Fatalf("rebuilt list %+v diverges from batch list %+v", rebuiltSpecs, specs)
+	}
+}
+
+// marshalPayloadOrFail marshals v as a journal payload or fails the test.
+func marshalPayloadOrFail(t *testing.T, v any) []byte {
+	t.Helper()
+	payload, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return payload
+}
+
+// listWorkloadsOrFail lists workload specs or fails the test.
+func listWorkloadsOrFail(t *testing.T, view *Workloads) []workload.Spec {
+	t.Helper()
+	specs, err := view.List(context.Background())
+	if err != nil {
+		t.Fatalf("list specs: %v", err)
+	}
+	return specs
+}
+
+// openEventsReaderOrFail builds a journal reader over events and
+// registers its close with the test cleanup.
+func openEventsReaderOrFail(t *testing.T, events []journal.Event) journalreader.Reader {
+	t.Helper()
+	jr, err := journalreader.OpenJSONLReaderPath(writeEventsJournal(t, events))
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := jr.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	})
+	return jr
 }
 
 func TestWorkloadsUpdateAndTombstone(t *testing.T) {

@@ -33,9 +33,10 @@ func RecordNodeStarted(
 	}
 
 	event := journal.NewEvent(nodeID, EventTypeNodeStarted, payload)
-	if err := RecordEventAndLog(ctx, logger, j, views, event, "node runtime started",
+	err = RecordEventAndLog(ctx, logger, j, views, event, "node runtime started",
 		logs.String("memberlist_address", memberlistAddress.String()),
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("append startup event: %w", err)
 	}
 
@@ -89,13 +90,16 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 	if event.ID == uuid.Nil {
 		return fmt.Errorf("record event with nil id") //nolint:perfsprint // plain error, no wrap target
 	}
-	if event.Type == "" {
-		return fmt.Errorf("record event with empty type") //nolint:perfsprint // plain error, no wrap target
+	err := ValidateEventType(event.Type)
+	if err != nil {
+		return err
 	}
-	if err := ValidatePayload(event.Type, event.Payload); err != nil {
+	err = ValidatePayload(event.Type, event.Payload)
+	if err != nil {
 		return fmt.Errorf("validate event payload: %w", err)
 	}
-	if err := j.Append(ctx, event); err != nil {
+	err = j.Append(ctx, event)
+	if err != nil {
 		return fmt.Errorf("append event: %w", err)
 	}
 
@@ -129,7 +133,8 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 func byIDViews(views []View) []View {
 	var out []View
 	for _, view := range views {
-		if _, ok := view.(*EventsByID); ok {
+		_, ok := view.(*EventsByID)
+		if ok {
 			out = append(out, view)
 		}
 	}
@@ -140,7 +145,8 @@ func byIDViews(views []View) []View {
 func nonByIDViews(views []View) []View {
 	var out []View
 	for _, view := range views {
-		if _, ok := view.(*EventsByID); !ok {
+		_, ok := view.(*EventsByID)
+		if !ok {
 			out = append(out, view)
 		}
 	}
@@ -166,20 +172,25 @@ type batchView interface {
 // On a view failure the journal already holds the batch, but the
 // EventsByID index is only recorded once every other view succeeds,
 // so a caller retry (which dedups through that index) re-applies the
-// whole batch instead of skipping past the failed view.
+// whole batch instead of skipping past the failed view. The retry's
+// append is idempotent by event ID at the journal layer (see
+// journal.JSONL), so re-applying never duplicates journal lines.
 func RecordEventsSilent(ctx context.Context, j journal.Journal, views []View, events []journal.Event) error {
 	if len(events) == 0 {
 		return nil
 	}
 	for _, event := range events {
-		if err := validateRecordable(event); err != nil {
+		err := validateRecordable(event)
+		if err != nil {
 			return err
 		}
 	}
-	if err := appendEvents(ctx, j, events); err != nil {
+	err := appendEvents(ctx, j, events)
+	if err != nil {
 		return err
 	}
-	if err := applyEvents(ctx, views, events); err != nil {
+	err = applyEvents(ctx, views, events)
+	if err != nil {
 		return fmt.Errorf("apply events to views: %w", err)
 	}
 	return nil
@@ -190,10 +201,12 @@ func validateRecordable(event journal.Event) error {
 	if event.ID == uuid.Nil {
 		return fmt.Errorf("record event with nil id") //nolint:perfsprint // plain error, no wrap target
 	}
-	if event.Type == "" {
-		return fmt.Errorf("record event with empty type") //nolint:perfsprint // plain error, no wrap target
+	err := ValidateEventType(event.Type)
+	if err != nil {
+		return err
 	}
-	if err := ValidatePayload(event.Type, event.Payload); err != nil {
+	err = ValidatePayload(event.Type, event.Payload)
+	if err != nil {
 		return fmt.Errorf("validate event payload: %w", err)
 	}
 	return nil
@@ -202,14 +215,17 @@ func validateRecordable(event journal.Event) error {
 // appendEvents appends the batch through the journal's batch path
 // when available, else one Append per event.
 func appendEvents(ctx context.Context, j journal.Journal, events []journal.Event) error {
-	if appender, ok := j.(batchAppender); ok {
-		if err := appender.AppendBatch(ctx, events); err != nil {
+	appender, ok := j.(batchAppender)
+	if ok {
+		err := appender.AppendBatch(ctx, events)
+		if err != nil {
 			return fmt.Errorf("append events: %w", err)
 		}
 		return nil
 	}
 	for _, event := range events {
-		if err := j.Append(ctx, event); err != nil {
+		err := j.Append(ctx, event)
+		if err != nil {
 			return fmt.Errorf("append event: %w", err)
 		}
 	}
@@ -246,15 +262,18 @@ func applyEvents(ctx context.Context, views []View, events []journal.Event) erro
 
 // applyBatchToView applies one batch to one view.
 func applyBatchToView(ctx context.Context, view View, events []journal.Event) error {
-	if batcher, ok := view.(batchView); ok {
-		if err := batcher.ApplyBatch(ctx, events); err != nil {
+	batcher, ok := view.(batchView)
+	if ok {
+		err := batcher.ApplyBatch(ctx, events)
+		if err != nil {
 			return fmt.Errorf("apply batch: %w", err)
 		}
 		return nil
 	}
 	var err error
 	for _, event := range events {
-		if aerr := view.Apply(ctx, event); aerr != nil {
+		aerr := view.Apply(ctx, event)
+		if aerr != nil {
 			err = errors.Join(err, aerr)
 		}
 	}

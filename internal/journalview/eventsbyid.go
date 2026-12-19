@@ -60,13 +60,14 @@ func (e *EventsByID) putEvent(b *bolt.Bucket, event journal.Event) error {
 //
 //nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByID) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 
 	kv := e.kvStore.DB()
 
-	err := kv.Update(func(tx *bolt.Tx) error {
+	err = kv.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByID))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
@@ -81,23 +82,23 @@ func (e *EventsByID) Apply(ctx context.Context, event journal.Event) error {
 }
 
 // ApplyBatch applies many events in one write transaction.
-//
-//nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByID) ApplyBatch(ctx context.Context, events []journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 	if len(events) == 0 {
 		return nil
 	}
 
-	err := e.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	err = e.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByID))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
 		}
 		for _, event := range events {
-			if err := e.putEvent(b, event); err != nil {
+			err := e.putEvent(b, event)
+			if err != nil {
 				return err
 			}
 		}
@@ -111,7 +112,8 @@ func (e *EventsByID) ApplyBatch(ctx context.Context, events []journal.Event) err
 
 // resetBucket deletes the existing eventsbyid bucket if present and creates a fresh one.
 func (e *EventsByID) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
-	if err := tx.DeleteBucket([]byte(bucketNameEventsByID)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
+	err := tx.DeleteBucket([]byte(bucketNameEventsByID))
+	if err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
 		return nil, fmt.Errorf("kv bucket deletion: %w", err)
 	}
 
@@ -134,7 +136,8 @@ func (e *EventsByID) replayEvents(ctx context.Context, jr journalreader.Reader, 
 			return nil
 		}
 
-		if err = e.putEvent(b, *event); err != nil {
+		err = e.putEvent(b, *event)
+		if err != nil {
 			return fmt.Errorf("put event: %w", err)
 		}
 	}
@@ -142,7 +145,8 @@ func (e *EventsByID) replayEvents(ctx context.Context, jr journalreader.Reader, 
 
 // readEvent reads the next event from the journal reader while respecting context cancellation.
 func readEvent(ctx context.Context, jr journalreader.Reader) (*journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation during rebuild"); err != nil {
+	err := checkContext(ctx, "context cancellation during rebuild")
+	if err != nil {
 		return nil, err
 	}
 
@@ -161,13 +165,14 @@ func readEvent(ctx context.Context, jr journalreader.Reader) (*journal.Event, er
 //
 //nolint:dupl // Projection methods intentionally keep rebuild flow local to each view.
 func (e *EventsByID) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 
 	kv := e.kvStore.DB()
 
-	err := kv.Update(func(tx *bolt.Tx) error {
+	err = kv.Update(func(tx *bolt.Tx) error {
 		b, err := e.resetBucket(tx)
 		if err != nil {
 			return err
@@ -184,7 +189,8 @@ func (e *EventsByID) Rebuild(ctx context.Context, jr journalreader.Reader) error
 
 // Get retrieves a single journal event by its unique ID.
 func (e *EventsByID) Get(ctx context.Context, id uuid.UUID) (*journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -229,14 +235,15 @@ func (e *EventsByID) Get(ctx context.Context, id uuid.UUID) (*journal.Event, err
 
 // List retrieves all stored journal events from the view.
 func (e *EventsByID) List(ctx context.Context) ([]journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
 	kv := e.kvStore.DB()
 
 	events := []journal.Event{}
-	err := kv.View(func(tx *bolt.Tx) error {
+	err = kv.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(bucketNameEventsByID))
 		if b == nil {
 			return nil
@@ -245,7 +252,8 @@ func (e *EventsByID) List(ctx context.Context) ([]journal.Event, error) {
 		c := b.Cursor()
 
 		for _, v := c.First(); v != nil; _, v = c.Next() {
-			if cerr := ctx.Err(); cerr != nil {
+			cerr := ctx.Err()
+			if cerr != nil {
 				return fmt.Errorf("list cancelled: %w", cerr)
 			}
 			var event journal.Event

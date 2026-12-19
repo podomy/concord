@@ -40,7 +40,24 @@ func NewEventsByType(kv *kvstore.KVStore) *EventsByType {
 }
 
 // putEvent marshals an event and stores it in the bucket keyed by event Type and ID.
+// Types with NUL or control characters are rejected: the key is
+// type + NUL + ID, so an embedded NUL would forge prefix matches
+// for shorter types in List. This validating path serves
+// Apply/ApplyBatch (the record path); replay uses putEventUnchecked
+// and skips invalid-type rows instead, so one poison line already
+// in the journal cannot brick every rebuild.
 func (e *EventsByType) putEvent(b *bolt.Bucket, event journal.Event) error {
+	err := ValidateEventType(event.Type)
+	if err != nil {
+		return err
+	}
+	return e.putEventUnchecked(b, event)
+}
+
+// putEventUnchecked stores event without type validation. The
+// caller must have validated event.Type (record path) or must
+// have deliberately skipped invalid types (replay path).
+func (e *EventsByType) putEventUnchecked(b *bolt.Bucket, event journal.Event) error {
 	serializedEventType := []byte(event.Type)
 
 	serializedID, err := event.ID.MarshalBinary()
@@ -73,13 +90,14 @@ func (e *EventsByType) putEvent(b *bolt.Bucket, event journal.Event) error {
 //
 //nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByType) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancelled"); err != nil {
+	err := checkContext(ctx, "context cancelled")
+	if err != nil {
 		return err
 	}
 
 	kv := e.kv.DB()
 
-	err := kv.Update(func(tx *bolt.Tx) error {
+	err = kv.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByType))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
@@ -95,23 +113,23 @@ func (e *EventsByType) Apply(ctx context.Context, event journal.Event) error {
 }
 
 // ApplyBatch applies many events in one write transaction.
-//
-//nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *EventsByType) ApplyBatch(ctx context.Context, events []journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 	if len(events) == 0 {
 		return nil
 	}
 
-	err := e.kv.DB().Update(func(tx *bolt.Tx) error {
+	err = e.kv.DB().Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameEventsByType))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
 		}
 		for _, event := range events {
-			if err := e.putEvent(b, event); err != nil {
+			err := e.putEvent(b, event)
+			if err != nil {
 				return err
 			}
 		}
@@ -125,7 +143,8 @@ func (e *EventsByType) ApplyBatch(ctx context.Context, events []journal.Event) e
 
 // resetBucket deletes the existing eventsbytype bucket if present and creates a fresh one.
 func (e *EventsByType) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
-	if err := tx.DeleteBucket([]byte(bucketNameEventsByType)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
+	err := tx.DeleteBucket([]byte(bucketNameEventsByType))
+	if err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
 		return nil, fmt.Errorf("kv delete bucket: %w", err)
 	}
 
@@ -138,6 +157,12 @@ func (e *EventsByType) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
 }
 
 // replayEvents reads events sequentially from the journal reader and puts them into the bucket.
+// Rows with an invalid (empty, NUL, or control) type are skipped,
+// not fatal: a pre-validation poison line in an existing journal
+// must not brick rebuild forever. The view holds no logger, so the
+// skip is silent here; List's exact-type filter also keeps any
+// such row out of results. The record path (Apply) still rejects
+// invalid types loudly.
 func (e *EventsByType) replayEvents(ctx context.Context, jr journalreader.Reader, b *bolt.Bucket) error {
 	for {
 		event, err := readEvent(ctx, jr)
@@ -147,8 +172,13 @@ func (e *EventsByType) replayEvents(ctx context.Context, jr journalreader.Reader
 		if event == nil {
 			return nil
 		}
+		err = ValidateEventType(event.Type)
+		if err != nil {
+			continue
+		}
 
-		if err = e.putEvent(b, *event); err != nil {
+		err = e.putEventUnchecked(b, *event)
+		if err != nil {
 			return fmt.Errorf("put event: %w", err)
 		}
 	}
@@ -158,13 +188,14 @@ func (e *EventsByType) replayEvents(ctx context.Context, jr journalreader.Reader
 //
 //nolint:dupl // Projection methods intentionally keep rebuild flow local to each view.
 func (e *EventsByType) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancelled"); err != nil {
+	err := checkContext(ctx, "context cancelled")
+	if err != nil {
 		return err
 	}
 
 	kv := e.kv.DB()
 
-	err := kv.Update(func(tx *bolt.Tx) error {
+	err = kv.Update(func(tx *bolt.Tx) error {
 		b, err := e.resetBucket(tx)
 		if err != nil {
 			return err
@@ -181,7 +212,8 @@ func (e *EventsByType) Rebuild(ctx context.Context, jr journalreader.Reader) err
 
 // Get retrieves a single journal event matching the specified event type and ID.
 func (e *EventsByType) Get(ctx context.Context, eventType string, id uuid.UUID) (*journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -229,11 +261,24 @@ func (e *EventsByType) Get(ctx context.Context, eventType string, id uuid.UUID) 
 	return event, nil
 }
 
+// listedEvent decodes one stored row for List. It reports keep
+// false for rows whose stored type merely shares the requested
+// prefix (defense in depth against pre-validation poison rows
+// with an embedded NUL): those are not this type and must not
+// leak into the result.
+func listedEvent(raw []byte, eventType string) (journal.Event, bool, error) {
+	var event journal.Event
+	err := json.Unmarshal(raw, &event)
+	if err != nil {
+		return journal.Event{}, false, fmt.Errorf("deserialization: %w", err)
+	}
+	return event, event.Type == eventType, nil
+}
+
 // List retrieves all stored journal events of a given event type.
-//
-//nolint:dupl // Projection list methods intentionally keep bucket-specific cursor logic local.
 func (e *EventsByType) List(ctx context.Context, eventType string) ([]journal.Event, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -248,32 +293,43 @@ func (e *EventsByType) List(ctx context.Context, eventType string) ([]journal.Ev
 	kv := e.kv.DB()
 
 	events := []journal.Event{}
-	err := kv.View(func(tx *bolt.Tx) error {
+	err = kv.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(bucketNameEventsByType))
 		if b == nil {
 			return nil
 		}
-
-		c := b.Cursor()
-
-		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			if cerr := ctx.Err(); cerr != nil {
-				return fmt.Errorf("list cancelled: %w", cerr)
-			}
-			var event journal.Event
-			err := json.Unmarshal(v, &event)
-			if err != nil {
-				return fmt.Errorf("deserialization: %w", err)
-			}
-
-			events = append(events, event)
+		collected, cerr := e.collectListed(ctx, b, prefix, eventType)
+		if cerr != nil {
+			return cerr
 		}
-
+		events = append(events, collected...)
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kv view: %w", err)
 	}
 
+	return events, nil
+}
+
+// collectListed walks bucket b under prefix, decoding rows of
+// exactly eventType. It stops at the first decode failure or
+// context cancellation.
+func (e *EventsByType) collectListed(ctx context.Context, b *bolt.Bucket, prefix []byte, eventType string) ([]journal.Event, error) {
+	events := []journal.Event{}
+	c := b.Cursor()
+	for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+		cerr := ctx.Err()
+		if cerr != nil {
+			return nil, fmt.Errorf("list cancelled: %w", cerr)
+		}
+		event, keep, err := listedEvent(v, eventType)
+		if err != nil {
+			return nil, err
+		}
+		if keep {
+			events = append(events, event)
+		}
+	}
 	return events, nil
 }

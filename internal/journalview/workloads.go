@@ -132,7 +132,8 @@ func putSpec(b *bolt.Bucket, key, serializedSpec []byte) error {
 // Invalid specs are skipped, never stored and never an error, so replay
 // of remote or hand-written lines converges instead of aborting.
 func (e *Workloads) Apply(ctx context.Context, event journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 
@@ -144,7 +145,7 @@ func (e *Workloads) Apply(ctx context.Context, event journal.Event) error {
 
 	kv := e.kvStore.DB()
 
-	err := kv.Update(func(tx *bolt.Tx) error {
+	err = kv.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameWorkloads))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
@@ -159,23 +160,26 @@ func (e *Workloads) Apply(ctx context.Context, event journal.Event) error {
 }
 
 // ApplyBatch applies many events in one write transaction.
-//
-//nolint:dupl // Projection methods intentionally keep bucket-specific logic local.
 func (e *Workloads) ApplyBatch(ctx context.Context, events []journal.Event) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 	if len(events) == 0 {
 		return nil
 	}
 
-	err := e.kvStore.DB().Update(func(tx *bolt.Tx) error {
+	err = e.kvStore.DB().Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucketNameWorkloads))
 		if err != nil {
 			return fmt.Errorf("kv bucket creation: %w", err)
 		}
 		for _, event := range events {
-			if err := e.putEvent(b, event); err != nil {
+			if event.Type != EventTypeWorkloadSpec {
+				continue
+			}
+			err := e.putEvent(b, event)
+			if err != nil {
 				return err
 			}
 		}
@@ -189,7 +193,8 @@ func (e *Workloads) ApplyBatch(ctx context.Context, events []journal.Event) erro
 
 // resetBucket deletes the existing workloads bucket if present and creates a fresh one.
 func (e *Workloads) resetBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
-	if err := tx.DeleteBucket([]byte(bucketNameWorkloads)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
+	err := tx.DeleteBucket([]byte(bucketNameWorkloads))
+	if err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
 		return nil, fmt.Errorf("kv bucket deletion: %w", err)
 	}
 
@@ -216,7 +221,8 @@ func (e *Workloads) replayEvents(ctx context.Context, jr journalreader.Reader, b
 			continue
 		}
 
-		if err = e.putEvent(b, *event); err != nil {
+		err = e.putEvent(b, *event)
+		if err != nil {
 			return fmt.Errorf("put event: %w", err)
 		}
 	}
@@ -226,13 +232,14 @@ func (e *Workloads) replayEvents(ctx context.Context, jr journalreader.Reader, b
 //
 //nolint:dupl // Projection methods intentionally keep rebuild flow local to each view.
 func (e *Workloads) Rebuild(ctx context.Context, jr journalreader.Reader) error {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return err
 	}
 
 	kv := e.kvStore.DB()
 
-	err := kv.Update(func(tx *bolt.Tx) error {
+	err = kv.Update(func(tx *bolt.Tx) error {
 		b, err := e.resetBucket(tx)
 		if err != nil {
 			return err
@@ -249,7 +256,8 @@ func (e *Workloads) Rebuild(ctx context.Context, jr journalreader.Reader) error 
 
 // Get retrieves a workload spec by its unique ID.
 func (e *Workloads) Get(ctx context.Context, id uuid.UUID) (*workload.Spec, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
@@ -294,14 +302,15 @@ func (e *Workloads) Get(ctx context.Context, id uuid.UUID) (*workload.Spec, erro
 
 // List retrieves all stored workload specs.
 func (e *Workloads) List(ctx context.Context) ([]workload.Spec, error) {
-	if err := checkContext(ctx, "context cancellation"); err != nil {
+	err := checkContext(ctx, "context cancellation")
+	if err != nil {
 		return nil, err
 	}
 
 	kv := e.kvStore.DB()
 
 	specs := []workload.Spec{}
-	err := kv.View(func(tx *bolt.Tx) error {
+	err = kv.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(bucketNameWorkloads))
 		if b == nil {
 			return nil
@@ -310,7 +319,8 @@ func (e *Workloads) List(ctx context.Context) ([]workload.Spec, error) {
 		c := b.Cursor()
 
 		for _, v := c.First(); v != nil; _, v = c.Next() {
-			if cerr := ctx.Err(); cerr != nil {
+			cerr := ctx.Err()
+			if cerr != nil {
 				return fmt.Errorf("list cancelled: %w", cerr)
 			}
 			var spec workload.Spec

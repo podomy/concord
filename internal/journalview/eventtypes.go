@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -74,37 +75,68 @@ func Known(eventType string) bool {
 	return strings.HasPrefix(eventType, EventTypeWorkloadInstancePrefix)
 }
 
+// ValidateEventType rejects empty types and types carrying NUL or
+// other control characters. EventsByType keys on type + NUL +
+// ID, so a NUL inside a type forges prefix matches for shorter
+// types (List("a") returning an "a\x00junk" event); control
+// characters have no legitimate place in a type name either.
+func ValidateEventType(eventType string) error {
+	if eventType == "" {
+		return fmt.Errorf("record event with empty type") //nolint:perfsprint // plain sentinel, no wrap target
+	}
+	for _, r := range eventType {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("record event with control character in type %q", eventType)
+		}
+	}
+	return nil
+}
+
 // ValidatePayload checks a payload against its type's shape by decoding
 // into the payload struct. Unknown types always validate: recordability
 // must never depend on the reader's version. Malformed JSON fails for
 // every type, including unknown ones.
 func ValidatePayload(eventType string, payload json.RawMessage) error {
+	err := ValidateEventType(eventType)
+	if err != nil {
+		return err
+	}
 	if !json.Valid(payload) {
 		return fmt.Errorf("malformed payload for %q", eventType)
 	}
-	var target any
-	switch {
-	case eventType == EventTypeWorkloadSpec:
-		target = &workload.Spec{}
-	case eventType == EventTypeWorkloadUnhealthy:
-		target = &workload.Unhealthy{}
-	case strings.HasPrefix(eventType, EventTypeWorkloadInstancePrefix):
-		target = &workload.Instance{}
-	case eventType == EventTypeNodeStarted:
-		target = &NodeStarted{}
-	case eventType == EventTypePeerSeen ||
-		eventType == EventTypePeerUpdated ||
-		eventType == EventTypePeerLost:
-		target = &PeerEvent{}
-	case eventType == EventTypePeerKeyPinned:
-		target = &KeyPin{}
-	default:
+	target, known := payloadTarget(eventType)
+	if !known {
 		return nil
 	}
-	if err := json.Unmarshal(payload, target); err != nil {
+	err = json.Unmarshal(payload, target)
+	if err != nil {
 		return fmt.Errorf("payload shape for %q: %w", eventType, err)
 	}
 	return validateDecoded(eventType, target)
+}
+
+// payloadTarget returns the decode target for a known event type.
+// Unknown types report known=false so ValidatePayload passes them
+// through untouched.
+func payloadTarget(eventType string) (any, bool) {
+	switch {
+	case eventType == EventTypeWorkloadSpec:
+		return &workload.Spec{}, true
+	case eventType == EventTypeWorkloadUnhealthy:
+		return &workload.Unhealthy{}, true
+	case strings.HasPrefix(eventType, EventTypeWorkloadInstancePrefix):
+		return &workload.Instance{}, true
+	case eventType == EventTypeNodeStarted:
+		return &NodeStarted{}, true
+	case eventType == EventTypePeerSeen ||
+		eventType == EventTypePeerUpdated ||
+		eventType == EventTypePeerLost:
+		return &PeerEvent{}, true
+	case eventType == EventTypePeerKeyPinned:
+		return &KeyPin{}, true
+	default:
+		return nil, false
+	}
 }
 
 // validateDecoded enforces the semantic properties honest producers
@@ -120,6 +152,9 @@ func validateDecoded(eventType string, target any) error {
 		}
 		if len(typed.PublicKey) != 32 {
 			return fmt.Errorf("key pin must be 32 bytes, got %d: %q", len(typed.PublicKey), eventType)
+		}
+		if typed.Generation > MaxPinGeneration {
+			return fmt.Errorf("key pin generation %d over maximum %d: %q", typed.Generation, uint64(MaxPinGeneration), eventType)
 		}
 	case *PeerEvent:
 		if typed.PeerID == uuid.Nil {
