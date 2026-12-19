@@ -689,7 +689,10 @@ func (b *BlobSyncer) tickBlobs(ctx context.Context) {
 		return
 	}
 	b.sweepDepartedCursors(peers)
-	discovered := b.discoverRoots(ctx, peers)
+	var discovered []string
+	if !b.allWantedComplete(ctx, wanted) {
+		discovered = b.discoverRoots(ctx, peers)
+	}
 	work := b.selectTickWork(wanted, discovered)
 	if len(work) == 0 {
 		return
@@ -712,6 +715,23 @@ func (b *BlobSyncer) tickOffset() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.ticks
+}
+
+// allWantedComplete reports whether every wanted root is already
+// complete locally. With the verified cache this is presence checks
+// in steady state, so tag discovery (a full peer scan) can skip
+// ticks where anti-entropy has nothing left to find.
+func (b *BlobSyncer) allWantedComplete(ctx context.Context, wanted []string) bool {
+	if len(wanted) == 0 {
+		return false
+	}
+	for _, root := range wanted {
+		complete, err := b.isComplete(ctx, root)
+		if err != nil || !complete {
+			return false
+		}
+	}
+	return true
 }
 
 // selectTickWork picks this tick's fetch list: all wanted digests

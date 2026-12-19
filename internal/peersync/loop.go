@@ -141,7 +141,21 @@ func handleHint(
 		logs.String("origin", h.Origin.String()),
 		logs.String("tip", h.Tip.String()),
 	)
-	return pullTick(ctx, logger, selfID, members, state, previous)
+	// Pull only the origin peer: the hint proves new state there,
+	// and the periodic tick sweeps everyone else on cadence. A full
+	// sweep per hint saturates the loop in a busy fleet.
+	list, err := members.Members()
+	if err != nil {
+		logger.Error("list members", logs.Error(err))
+		return previous
+	}
+	for _, member := range list {
+		if member.ID == h.Origin && member.State == peerdiscovery.NodeStateAlive {
+			syncOne(ctx, logger, state, member)
+			break
+		}
+	}
+	return previous
 }
 
 // pullState is the per-loop dependencies shared by meet/periodic/syncOne.
@@ -292,7 +306,7 @@ func syncOne(
 		}
 	}
 
-	logger.Info("peer sync ok",
+	logger.Debug("peer sync ok",
 		logs.String("peer_id", member.ID.String()),
 		logs.String("addr", addr.String()),
 		logs.Int("events", events),
