@@ -113,10 +113,10 @@ func StageFiles(ctx context.Context, fetch func(ctx context.Context, digest, des
 // unbounded staging fills the disk one fetch at a time.
 const maxStageFiles = 64
 
-// maxStageBytes caps total staged bytes per workload, counting each
-// distinct digest once. It aligns with the blob/image byte budget
-// (32 GiB) so file staging cannot amplify one stored blob into many
-// copies past the same bound the image path enforces.
+// maxStageBytes caps total staged bytes per workload, counting
+// every written copy (dedup saves fetches, not disk). It aligns
+// with the blob/image byte budget (32 GiB) so file staging cannot
+// amplify one stored blob past the bound the image path enforces.
 const maxStageBytes int64 = 32 << 30
 
 // stageTargetPath maps one file ref to its path under staging with
@@ -217,14 +217,27 @@ func copyStagedFile(src string, f workload.FileRef, staging string, isBin bool) 
 	return nil
 }
 
+// stagedDigest remembers where one digest was first staged and how
+// many bytes it occupies, for within-spec dedup copies.
+type stagedDigest struct {
+	path string
+	size int64
+}
+
 // stageAllFiles stages every file ref. Separated so StageFiles stays a
 // linear setup/publish flow while the per-file loop lives on its own.
 func stageAllFiles(ctx context.Context, fetch func(ctx context.Context, digest, dest string) error, spec workload.Spec, bin workload.FileRef, staging string) error {
-	seen := make(map[string]string, len(spec.Files))
+	seen := make(map[string]stagedDigest, len(spec.Files))
 	var total int64
 	for _, f := range spec.Files {
-		if src, ok := seen[f.Digest]; ok {
-			if err := copyStagedFile(src, f, staging, f == bin); err != nil {
+		if first, ok := seen[f.Digest]; ok {
+			// Copies count toward the budget too: it bounds
+			// staged disk bytes, not fetches.
+			if total+first.size > maxStageBytes {
+				return fmt.Errorf("stage files exceed %d bytes", maxStageBytes)
+			}
+			total += first.size
+			if err := copyStagedFile(first.path, f, staging, f == bin); err != nil {
 				return err
 			}
 			continue
@@ -238,7 +251,7 @@ func stageAllFiles(ctx context.Context, fetch func(ctx context.Context, digest, 
 			return fmt.Errorf("stage files exceed %d bytes", maxStageBytes)
 		}
 		rel := strings.TrimPrefix(filepath.Clean(f.Path), string(filepath.Separator))
-		seen[f.Digest] = filepath.Join(staging, rel)
+		seen[f.Digest] = stagedDigest{path: filepath.Join(staging, rel), size: size}
 	}
 	return nil
 }
