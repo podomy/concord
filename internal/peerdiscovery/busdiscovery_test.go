@@ -5,10 +5,13 @@ package peerdiscovery
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,15 +145,28 @@ func openTestDiscovery(t *testing.T, hub *testHub, id uuid.UUID, addr string) *B
 	return bd
 }
 
+// announcementWireForTest marshals one announcement, signing it
+// with bd's auth key when bd holds one (NewBusDiscovery installs
+// the test gossip key, so unsigned fixtures would now drop).
+func announcementWireForTest(t *testing.T, bd *BusDiscovery, id uuid.UUID, addr string, gen uint64) []byte {
+	t.Helper()
+	ann := busAnnouncement{NodeID: id.String(), Addr: addr, Generation: gen}
+	if len(bd.authKey) > 0 {
+		parsed := netip.MustParseAddrPort(addr)
+		ann.Mac = hex.EncodeToString(busAnnouncementMAC(bd.authKey, id, parsed, gen))
+	}
+	wire, err := json.Marshal(ann) //nolint:errchkjson // fixed wire shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
 // announcePeer records one announcement for id and fails the test on
 // marshal error, so round-trip and ordering tests share one helper.
 func announcePeer(t *testing.T, bd *BusDiscovery, id uuid.UUID, addr string, gen uint64) {
 	t.Helper()
-	wire, err := json.Marshal(busAnnouncement{NodeID: id.String(), Addr: addr, Generation: gen}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
-	if err != nil {
-		t.Fatal(err)
-	}
-	bd.record(DiscoveryTopic, wire)
+	bd.record(DiscoveryTopic, announcementWireForTest(t, bd, id, addr, gen))
 }
 
 // TestBusDiscoveryRoundTrip records one well formed announcement and
@@ -225,11 +241,7 @@ func TestBusDiscoveryGenerationOrdering(t *testing.T) {
 	peer := uuid.New()
 	announce := func(addr string, gen uint64) {
 		t.Helper()
-		wire, err := json.Marshal(busAnnouncement{NodeID: peer.String(), Addr: addr, Generation: gen}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
-		if err != nil {
-			t.Fatal(err)
-		}
-		bd.record(DiscoveryTopic, wire)
+		bd.record(DiscoveryTopic, announcementWireForTest(t, bd, peer, addr, gen))
 	}
 	announce("10.1.2.3:7946", 5)
 	announce("10.9.9.9:7946", 3)
@@ -252,11 +264,7 @@ func TestBusDiscoverySnapshotSorted(t *testing.T) {
 
 	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
 	for i, addr := range []string{"192.168.0.9:7946", "192.168.0.2:7946", "192.168.0.5:7946"} {
-		wire, err := json.Marshal(busAnnouncement{NodeID: uuid.New().String(), Addr: addr, Generation: uint64(i + 1)}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
-		if err != nil {
-			t.Fatal(err)
-		}
-		bd.record(DiscoveryTopic, wire)
+		bd.record(DiscoveryTopic, announcementWireForTest(t, bd, uuid.New(), addr, uint64(i+1)))
 	}
 	addrs, err := bd.Resolve(context.Background())
 	if err != nil {
@@ -304,11 +312,7 @@ func TestBusDiscoveryExpiry(t *testing.T) {
 	stale := uuid.New()
 	announce := func(id uuid.UUID, gen uint64) {
 		t.Helper()
-		wire, err := json.Marshal(busAnnouncement{NodeID: id.String(), Addr: "10.1.2.3:7946", Generation: gen}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
-		if err != nil {
-			t.Fatal(err)
-		}
-		bd.record(DiscoveryTopic, wire)
+		bd.record(DiscoveryTopic, announcementWireForTest(t, bd, id, "10.1.2.3:7946", gen))
 	}
 	announce(stale, 1)
 	announce(fluent, 1)
@@ -627,11 +631,7 @@ func TestBusDiscoveryAnnounceFailureDropsQuietly(t *testing.T) {
 	backend.fail.Store(false)
 	bd.announce(context.Background())
 	peer := uuid.New()
-	wire, err := json.Marshal(busAnnouncement{NodeID: peer.String(), Addr: "10.1.2.3:7946", Generation: 1}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
-	if err != nil {
-		t.Fatal(err)
-	}
-	bd.record(DiscoveryTopic, wire)
+	bd.record(DiscoveryTopic, announcementWireForTest(t, bd, peer, "10.1.2.3:7946", 1))
 	addrs, err := bd.Resolve(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -655,12 +655,7 @@ func TestBusDiscoveryConcurrentAccess(t *testing.T) {
 			for j := range 25 {
 				bd.UpdateSelfAddr(addr)
 				bd.announce(context.Background())
-				wire, err := json.Marshal(busAnnouncement{NodeID: uuid.New().String(), Addr: "10.9.0.1:7946", Generation: uint64(j + 1)})
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				bd.record(DiscoveryTopic, wire)
+				bd.record(DiscoveryTopic, announcementWireForTest(t, bd, uuid.New(), "10.9.0.1:7946", uint64(j+1)))
 				if _, err := bd.Resolve(context.Background()); err != nil {
 					t.Error(err)
 					return
@@ -675,5 +670,391 @@ func TestBusDiscoveryConcurrentAccess(t *testing.T) {
 	}
 	if len(addrs) == 0 {
 		t.Fatal("no peers recorded under concurrency")
+	}
+}
+
+// TestBusDiscoveryRejectsFutureGeneration pins the poisoning
+// bound: a MaxUint64 (or otherwise absurdly future) generation
+// never enters the table, so it cannot pin a victim ID against
+// every honest announcement. A plausible now-generation lands.
+func TestBusDiscoveryRejectsFutureGeneration(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	peer := uuid.New()
+	announcePeer(t, bd, peer, "10.1.2.3:7946", math.MaxUint64)
+	farFuture := uint64(time.Now().Add(2 * time.Hour).UnixNano())
+	announcePeer(t, bd, peer, "10.1.2.3:7946", farFuture)
+	announcePeer(t, bd, peer, "10.1.2.3:7946", 0)
+
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty (future/zero generations rejected)", addrs)
+	}
+	bd.mu.Lock()
+	n := len(bd.peers)
+	bd.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("peers = %d, want 0 (poisoned generations not pinned)", n)
+	}
+
+	// The honest announcement still lands afterwards (not pinned).
+	announcePeer(t, bd, peer, "10.4.5.6:7947", uint64(time.Now().UnixNano()))
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddrPort("10.4.5.6:7947") {
+		t.Fatalf("addrs = %v, want the honest peer", addrs)
+	}
+}
+
+// TestBusDiscoverySameGenerationDoesNotRefresh: a same-generation
+// repeat never refreshes freshness or moves the entry, whether the
+// address matches or not. Honest announcers increment generation
+// every announce; a replay must not extend TTL.
+func TestBusDiscoverySameGenerationDoesNotRefresh(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.EntryTTL = time.Minute
+	peer := uuid.New()
+	announcePeer(t, bd, peer, "10.1.2.3:7946", 5)
+
+	bd.mu.Lock()
+	entry := bd.peers[peer]
+	entry.lastSeen = time.Now().Add(-50 * time.Second)
+	bd.peers[peer] = entry
+	bd.mu.Unlock()
+
+	announcePeer(t, bd, peer, "10.9.9.9:7946", 5)
+	announcePeer(t, bd, peer, "10.1.2.3:7946", 5)
+	bd.mu.Lock()
+	entry = bd.peers[peer]
+	bd.mu.Unlock()
+	if entry.addr != netip.MustParseAddrPort("10.1.2.3:7946") {
+		t.Fatalf("addr moved on same-gen announcement: %v", entry.addr)
+	}
+	if time.Since(entry.lastSeen) < 40*time.Second {
+		t.Fatal("lastSeen refreshed by same-gen replay")
+	}
+}
+
+// TestBusDiscoveryLoopbackRequiresLoopbackSelf: on a non-loopback
+// deployment a loopback announcement for a remote ID is rejected;
+// same-host (loopback self) deployments still accept it (covered
+// by TestBusDiscoveryAcceptsLoopbackPeers).
+func TestBusDiscoveryLoopbackRequiresLoopbackSelf(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("192.0.2.1:7946"), logs.NewNop())
+	peer := uuid.New()
+	announcePeer(t, bd, peer, "127.0.0.1:19447", uint64(time.Now().UnixNano()))
+
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty (loopback announcement on LAN self)", addrs)
+	}
+}
+
+// TestBusDiscoveryMACVerification: with a bus token configured, a
+// correctly signed announcement lands, and a tampered, malformed,
+// or absent MAC drops (security over compat: honest keyed senders
+// always sign).
+func TestBusDiscoveryMACVerification(t *testing.T) {
+	t.Parallel()
+
+	token := deriveBusDiscoveryToken([]byte("0123456789abcdef0123456789abcdef"))
+	peer := uuid.New()
+	addr := netip.MustParseAddrPort("10.1.2.3:7946")
+	gen := uint64(time.Now().UnixNano())
+	validMAC := hex.EncodeToString(busAnnouncementMAC(token, peer, addr, gen))
+	// MAC over a different address: well-formed hex, wrong MAC.
+	tamperedMAC := hex.EncodeToString(busAnnouncementMAC(token, peer, netip.MustParseAddrPort("10.9.9.9:7946"), gen))
+
+	cases := []struct {
+		name    string
+		mac     string
+		wantHit bool
+	}{
+		{"valid mac", validMAC, true},
+		{"tampered mac", tamperedMAC, false},
+		{"garbage hex mac", "not-hex!", false},
+		{"unsigned with key present", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+			bd.authKey = token
+			wire, err := json.Marshal(busAnnouncement{NodeID: peer.String(), Addr: addr.String(), Generation: gen, Mac: tc.mac})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bd.record(DiscoveryTopic, wire)
+			addrs, err := bd.Resolve(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantHit && len(addrs) != 1 {
+				t.Fatalf("addrs = %v, want the signed peer", addrs)
+			}
+			if !tc.wantHit && len(addrs) != 0 {
+				t.Fatalf("addrs = %v, want empty (bad MAC dropped)", addrs)
+			}
+		})
+	}
+}
+
+// TestBusDiscoverySameGenerationReplayDoesNotExtendTTL: replaying a
+// captured announcement at the same generation must not refresh the
+// peer's freshness, signed or not. Honest announcers increment the
+// generation each announce; a replay that extended TTL would let one
+// captured packet pin a peer forever.
+func TestBusDiscoverySameGenerationReplayDoesNotExtendTTL(t *testing.T) {
+	t.Parallel()
+
+	token := deriveBusDiscoveryToken([]byte("0123456789abcdef0123456789abcdef"))
+	peer := uuid.New()
+	addr := netip.MustParseAddrPort("10.1.2.3:7946")
+	gen := uint64(time.Now().UnixNano())
+	mac := hex.EncodeToString(busAnnouncementMAC(token, peer, addr, gen))
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.authKey = token
+	bd.EntryTTL = 5 * time.Second
+	wire, err := json.Marshal(busAnnouncement{NodeID: peer.String(), Addr: addr.String(), Generation: gen, Mac: mac}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd.record(DiscoveryTopic, wire)
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 {
+		t.Fatalf("signed announce = %v, want the peer", addrs)
+	}
+
+	// Backdate the entry past TTL, then replay the identical signed
+	// announcement. Resolve must drop the peer: the replay did not
+	// extend freshness.
+	bd.mu.Lock()
+	cur := bd.peers[peer]
+	cur.lastSeen = time.Now().Add(-10 * time.Second)
+	bd.peers[peer] = cur
+	bd.mu.Unlock()
+	bd.record(DiscoveryTopic, wire)
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("after same-gen replay addrs = %v, want empty (replay extended TTL)", addrs)
+	}
+}
+
+// TestNewBusDiscoveryInstallsAuthKey: construction directly through
+// NewBusDiscovery (not only the Open* wrappers) derives the bus
+// token from the provisioned gossip key file.
+func TestNewBusDiscoveryInstallsAuthKey(t *testing.T) {
+	// Not parallel: t.Setenv mutates process-global config lookup.
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	keyDir := dir + "/concord/memberservice"
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	if err := os.WriteFile(keyDir+"/secret.key", key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	want := deriveBusDiscoveryToken(key)
+	if len(bd.authKey) == 0 {
+		t.Fatal("NewBusDiscovery left authKey empty with a readable gossip key")
+	}
+	if hex.EncodeToString(bd.authKey) != hex.EncodeToString(want) {
+		t.Fatal("NewBusDiscovery authKey does not match the gossip-key-derived token")
+	}
+}
+
+// TestBusDiscoveryTombstoneRejectsReplayAfterExpiry: a captured
+// announcement replayed after its peer expired must not re-insert
+// the peer (the tombstone bars generations at or below the expired
+// one), while an honest higher-generation announcement lands. Uses
+// the existing seams: EntryTTL plus directly backdated lastSeen.
+func TestBusDiscoveryTombstoneRejectsReplayAfterExpiry(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.EntryTTL = time.Minute
+	peer := uuid.New()
+	captured := announcementWireForTest(t, bd, peer, "10.1.2.3:7946", 5)
+	bd.record(DiscoveryTopic, captured)
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 {
+		t.Fatalf("addrs = %v, want the announced peer", addrs)
+	}
+
+	bd.mu.Lock()
+	entry := bd.peers[peer]
+	entry.lastSeen = time.Now().Add(-2 * time.Minute)
+	bd.peers[peer] = entry
+	bd.mu.Unlock()
+
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty after expiry", addrs)
+	}
+	bd.mu.Lock()
+	tombstone, tombstoned := bd.tombstones[peer]
+	bd.mu.Unlock()
+	if !tombstoned || tombstone.generation != 5 {
+		t.Fatalf("tombstone = %+v present=%v, want generation 5", tombstone, tombstoned)
+	}
+
+	// Replay the identical captured announcement: rejected.
+	bd.record(DiscoveryTopic, captured)
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty (replay after expiry re-inserted)", addrs)
+	}
+
+	// Honest re-announce at a higher generation is accepted.
+	announcePeer(t, bd, peer, "10.4.5.6:7947", 6)
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddrPort("10.4.5.6:7947") {
+		t.Fatalf("addrs = %v, want the honest higher-generation peer", addrs)
+	}
+}
+
+// TestBusDiscoveryTombstonePrunesAfterTTL: once a tombstone's TTL
+// lapses it prunes on access and no longer bars the old generation.
+func TestBusDiscoveryTombstonePrunesAfterTTL(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.EntryTTL = time.Minute
+	peer := uuid.New()
+	captured := announcementWireForTest(t, bd, peer, "10.1.2.3:7946", 5)
+	bd.record(DiscoveryTopic, captured)
+
+	bd.mu.Lock()
+	entry := bd.peers[peer]
+	entry.lastSeen = time.Now().Add(-2 * time.Minute)
+	bd.peers[peer] = entry
+	bd.mu.Unlock()
+	addrs, err := bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty after expiry", addrs)
+	}
+
+	bd.record(DiscoveryTopic, captured)
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 0 {
+		t.Fatalf("addrs = %v, want empty while tombstone fresh", addrs)
+	}
+
+	bd.mu.Lock()
+	tombstone := bd.tombstones[peer]
+	tombstone.expiresAt = time.Now().Add(-time.Second)
+	bd.tombstones[peer] = tombstone
+	bd.mu.Unlock()
+
+	bd.record(DiscoveryTopic, captured)
+	addrs, err = bd.Resolve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddrPort("10.1.2.3:7946") {
+		t.Fatalf("addrs = %v, want peer accepted after tombstone pruned", addrs)
+	}
+}
+
+// TestBusDiscoveryTombstoneRejectsReplayAfterEviction: cap
+// eviction tombstones the victim, so replaying its captured
+// announcement cannot re-insert it (nor evict anyone else), while
+// an honest higher generation lands.
+func TestBusDiscoveryTombstoneRejectsReplayAfterEviction(t *testing.T) {
+	t.Parallel()
+
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	victim := uuid.New()
+	captured := announcementWireForTest(t, bd, victim, "10.1.2.3:7946", 5)
+	bd.record(DiscoveryTopic, captured)
+	for range maxBusPeers - 1 {
+		announcePeer(t, bd, uuid.New(), "10.2.0.1:7946", 1)
+	}
+
+	// Make the victim deterministically the oldest entry, then a
+	// newcomer at cap evicts it.
+	bd.mu.Lock()
+	entry := bd.peers[victim]
+	entry.lastSeen = time.Now().Add(-time.Hour)
+	bd.peers[victim] = entry
+	bd.mu.Unlock()
+	newcomer := uuid.New()
+	announcePeer(t, bd, newcomer, "10.9.9.9:7946", 1)
+
+	bd.mu.Lock()
+	_, victimPresent := bd.peers[victim]
+	_, newcomerPresent := bd.peers[newcomer]
+	nPeers := len(bd.peers)
+	tombstone, tombstoned := bd.tombstones[victim]
+	bd.mu.Unlock()
+	if victimPresent || !newcomerPresent {
+		t.Fatalf("after eviction victim present=%v newcomer present=%v, want evicted/inserted", victimPresent, newcomerPresent)
+	}
+	if nPeers != maxBusPeers {
+		t.Fatalf("peers = %d, want %d", nPeers, maxBusPeers)
+	}
+	if !tombstoned || tombstone.generation != 5 {
+		t.Fatalf("tombstone = %+v present=%v, want generation 5", tombstone, tombstoned)
+	}
+
+	bd.record(DiscoveryTopic, captured)
+	bd.mu.Lock()
+	_, victimPresent = bd.peers[victim]
+	_, newcomerPresent = bd.peers[newcomer]
+	nPeers = len(bd.peers)
+	bd.mu.Unlock()
+	if victimPresent {
+		t.Fatal("replay after eviction re-inserted the victim")
+	}
+	if !newcomerPresent || nPeers != maxBusPeers {
+		t.Fatalf("replay disturbed table: newcomer present=%v peers=%d, want present/%d", newcomerPresent, nPeers, maxBusPeers)
+	}
+
+	announcePeer(t, bd, victim, "10.4.5.6:7947", 6)
+	bd.mu.Lock()
+	_, victimPresent = bd.peers[victim]
+	bd.mu.Unlock()
+	if !victimPresent {
+		t.Fatal("honest higher-generation announcement rejected after eviction")
 	}
 }

@@ -45,9 +45,13 @@ func dialableAddr(ip net.IP, port int, self netip.AddrPort) (netip.AddrPort, boo
 // mDNS predicate except for loopback: two Concord nodes may share one
 // host (and do in every loopback test), so a loopback address naming a
 // *remote* node ID is dialable here while mDNS still rejects it.
-// Link-local, unspecified, multicast, overlay, zero-port, and self
-// endpoints never enter the table, so a hostile bus cannot plant join
-// targets.
+// Loopback is only plausible when this node itself runs on loopback
+// (the same-host deployment signal): on a LAN deployment a bus peer
+// announcing 127.0.0.1 for a remote ID would point every node's
+// memberlist join at its own loopback services, so it is rejected
+// unless self is loopback too. Link-local, unspecified, multicast,
+// overlay, zero-port, and self endpoints never enter the table, so a
+// hostile bus cannot plant join targets.
 func dialableAnnounced(addr, self netip.AddrPort) bool {
 	if !addr.IsValid() {
 		return false
@@ -55,6 +59,11 @@ func dialableAnnounced(addr, self netip.AddrPort) bool {
 	ip := addr.Addr().Unmap()
 	if !ip.IsValid() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
 		return false
+	}
+	if ip.IsLoopback() {
+		if !self.IsValid() || !self.Addr().Unmap().IsLoopback() {
+			return false
+		}
 	}
 	if OverlayPrefix.Contains(ip) {
 		return false

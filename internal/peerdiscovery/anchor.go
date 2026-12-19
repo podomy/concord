@@ -44,7 +44,8 @@ func anchorKnown(p geo.Point) bool {
 // Resolve returns anchor addresses without any I/O: anchors are
 // provisioned, not discovered.
 func (a AnchorResolver) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return nil, fmt.Errorf("context cancellation: %w", err)
 	}
 
