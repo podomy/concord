@@ -262,13 +262,16 @@ func ValidateTypeName(name string) error {
 // with base FieldTypeNestedType (identifiers 1, 49, 97, 145) require a
 // nested type name; all other kinds forbid one.
 func (t FieldType) Validate() error {
-	if err := t.validateID(); err != nil {
+	err := t.validateID()
+	if err != nil {
 		return err
 	}
-	if err := t.validateNestedName(); err != nil {
+	err = t.validateNestedName()
+	if err != nil {
 		return err
 	}
-	if err := t.validateStringCapacity(); err != nil {
+	err = t.validateStringCapacity()
+	if err != nil {
 		return err
 	}
 	return t.validateCapacity()
@@ -486,7 +489,8 @@ func (d IndividualTypeDescription) Validate() error {
 		}
 		seen[d.Fields[i].Name] = true
 		if memberIDSet(d.Fields[i]) {
-			if prev, ok := seenIDs[d.Fields[i].MemberID]; ok {
+			prev, ok := seenIDs[d.Fields[i].MemberID]
+			if ok {
 				return fmt.Errorf("types: individual %q duplicate member id %d on %q and %q", d.TypeName, d.Fields[i].MemberID, prev, d.Fields[i].Name)
 			}
 			seenIDs[d.Fields[i].MemberID] = d.Fields[i].Name

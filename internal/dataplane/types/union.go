@@ -64,7 +64,8 @@ func (u *UnionDescriptor) SelectBranch(discriminator int64) (uint, error) {
 		return 0, fmt.Errorf("types: nil union descriptor: %w", ErrInvalid)
 	}
 	if u.Labels != nil {
-		if index, ok := u.Labels[discriminator]; ok {
+		index, ok := u.Labels[discriminator]
+		if ok {
 			return index, nil
 		}
 	}
@@ -245,7 +246,8 @@ func IsUnionxt6aAssignable(t1, t2 Unionxt6aShape, ignoreMemberNames bool) error 
 	if err != nil {
 		return err
 	}
-	if err := checkxt6aUnionMustUnderstand(t1, t2); err != nil {
+	err = checkxt6aUnionMustUnderstand(t1, t2)
+	if err != nil {
 		return err
 	}
 	return checkxt6aUnionMemberTypes(t1, t2, ignoreMemberNames)
@@ -273,7 +275,8 @@ func checkxt6aUnionMemberTypes(t1, t2 Unionxt6aShape, ignoreMemberNames bool) er
 		if !ok1 || !ok2 {
 			return fmt.Errorf("types: union label %d misses member type detail: %w", label, ErrInvalid)
 		}
-		if err := IsAssignablext6aFrom(r1, r2, policy); err != nil {
+		err := IsAssignablext6aFrom(r1, r2, policy)
+		if err != nil {
 			return fmt.Errorf("types: union label %d member not assignable: %w", label, err)
 		}
 	}
@@ -309,7 +312,8 @@ func checkxt6aUnionFinalLabels(t1, t2 Unionxt6aShape, ignoreMemberNames bool) er
 		return fmt.Errorf("types: final union label count %d vs %d: %w", len(t1.Labels), len(t2.Labels), ErrInvalid)
 	}
 	for label := range t1.Labels {
-		if _, ok := t2.Labels[label]; !ok {
+		_, ok := t2.Labels[label]
+		if !ok {
 			return fmt.Errorf("types: final union misses label %d: %w", label, ErrInvalid)
 		}
 	}
@@ -355,7 +359,8 @@ func checkxt6aUnionMustUnderstand(t1, t2 Unionxt6aShape) error {
 		if !t2.MustUnderstand[m2] {
 			continue
 		}
-		if _, ok := t1.Labels[label]; !ok {
+		_, ok := t1.Labels[label]
+		if !ok {
 			return fmt.Errorf("types: union must-understand label %d missing in T1: %w", label, ErrInvalid)
 		}
 	}

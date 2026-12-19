@@ -1994,7 +1994,8 @@ func (e *Encoder) WriteFixedDecimal(s string) error {
 		body = body[1:]
 	}
 	scale := 0
-	if idx := indexByte(body, '.'); idx >= 0 {
+	idx := indexByte(body, '.')
+	if idx >= 0 {
 		scale = len(body) - idx - 1
 		body = body[:idx] + body[idx+1:]
 	}
@@ -2036,7 +2037,8 @@ func (e *Encoder) WriteFixedDecimalChecked(s string, digits, scale int) error {
 		body = body[1:]
 	}
 	inferScale := 0
-	if idx := indexByte(body, '.'); idx >= 0 {
+	idx := indexByte(body, '.')
+	if idx >= 0 {
 		inferScale = len(body) - idx - 1
 		body = body[:idx] + body[idx+1:]
 	}
@@ -2144,7 +2146,8 @@ func decodeFixedBCD(raw []byte, nDigits, scale int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := validateBCDDigits(digits); err != nil {
+	err = validateBCDDigits(digits)
+	if err != nil {
 		return "", err
 	}
 	return formatFixedDigits(digits, nDigits, scale, negative), nil
@@ -2256,7 +2259,8 @@ func (e *Encoder) WriteEnum(bitBound uint32, value int32) error {
 
 // writeEnum1 writes one byte enum value with range checks.
 func (e *Encoder) writeEnum1(value int32) error {
-	if err := checkEnum1Byte(value); err != nil {
+	err := checkEnum1Byte(value)
+	if err != nil {
 		return err
 	}
 	e.putByte(byte(value)) //nolint:gosec // G115: range checked above
@@ -2265,10 +2269,11 @@ func (e *Encoder) writeEnum1(value int32) error {
 
 // writeEnum2 writes two byte enum value with range checks.
 func (e *Encoder) writeEnum2(value int32) error {
-	if err := checkEnum2Byte(value); err != nil {
+	err := checkEnum2Byte(value)
+	if err != nil {
 		return err
 	}
-	err := e.putUint16(uint16(value)) //nolint:gosec // G115: range checked above
+	err = e.putUint16(uint16(value)) //nolint:gosec // G115: range checked above
 	if err != nil {
 		return fmt.Errorf("cdr: encode enum: %w", err)
 	}
@@ -2522,7 +2527,8 @@ func ParseTypeObjectSeqCDR(wire []byte) ([][]byte, error) {
 	// Cap the allocation, not just the count: each element carries at
 	// least its 4 byte DHEADER, so a huge count on a short buffer
 	// fails here instead of allocating hundreds of megabytes.
-	if err := dec.CheckSequenceAllocation(n, 4); err != nil {
+	err = dec.CheckSequenceAllocation(n, 4)
+	if err != nil {
 		return nil, err
 	}
 	out := make([][]byte, 0, n)

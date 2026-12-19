@@ -4,6 +4,7 @@
 package types
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,174 @@ func registerTimeHeader(t *testing.T, r *Registry) {
 	err = r.RegisterType(headerDesc)
 	if err != nil {
 		t.Fatalf("RegisterType Header failed: %v", err)
+	}
+}
+
+// A wire-cache failure must commit nothing: no type, source, or wire
+// entry, and a later valid registration of the same description
+// succeeds. Before the fix the type was stored without a wire index
+// (silently undiscoverable) and RegisterType returned nil.
+func TestRegisterTypeCacheFailureCommitsNothing(t *testing.T) {
+	r := NewRegistry()
+	desc := IndividualTypeDescription{
+		TypeName: "pkg/msg/CacheFail",
+		Fields:   []Field{{Name: "x", Type: FieldType{TypeID: FieldTypeInt32}}},
+	}
+	boom := errors.New("induced cache failure")
+	failing := func(IndividualTypeDescription) (cachedWireType, error) {
+		return cachedWireType{}, boom //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	err := r.registerType(desc, failing)
+	if err == nil {
+		t.Fatal("cache failure accepted, want rejection")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("cache error not wrapped: %v", err)
+	}
+	if _, ok := r.LookupType(desc.TypeName); ok {
+		t.Fatal("type stored despite cache failure")
+	}
+	if _, ok := r.LookupSource(desc.TypeName); ok {
+		t.Fatal("source stored despite cache failure")
+	}
+	if r.Len() != 0 {
+		t.Fatalf("len = %d, want 0 after cache failure", r.Len())
+	}
+	if len(r.wireByHash) != 0 {
+		t.Fatalf("wire index entries = %d, want 0", len(r.wireByHash))
+	}
+	err = r.RegisterType(desc)
+	if err != nil {
+		t.Fatalf("valid re-register after cache failure: %v", err)
+	}
+	if _, ok := r.LookupType(desc.TypeName); !ok {
+		t.Fatal("type missing after valid re-register")
+	}
+}
+
+// A storeFull cache or EQ failure must commit nothing across every
+// index (types, sources, full, wire, EQ, dep), with no partial state
+// from the failing entry. Before the fix, EQ failure returned after
+// types/sources/full/dep were already stored.
+func TestStoreFullFailureCommitsNothing(t *testing.T) {
+	full := headerDescription()
+	sources := []TypeSource{
+		{TypeName: "std_msgs/msg/Header", Encoding: EncodingMsg, RawFileContents: "stamp frame_id"},
+	}
+	sorted, h, err := normalizeFull(full, sources)
+	if err != nil {
+		t.Fatalf("normalizeFull: %v", err)
+	}
+	boom := errors.New("induced failure")
+	failingCache := func(IndividualTypeDescription) (cachedWireType, error) { //nolint:unparam // signature must match the cache builder; failure path returns zero value
+		return cachedWireType{}, boom //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	failingEQ := func(TypeDescription) (Equivalencext6aHash, error) { //nolint:unparam // signature must match the EQ computer; failure path returns zero value
+		return Equivalencext6aHash{}, boom //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	cases := []struct {
+		name string
+		run  func(r *Registry) error
+	}{
+		{
+			name: "cache failure",
+			run: func(r *Registry) error {
+				return r.storeFullWith(sorted, h, sources, failingCache, ComputeEquivalencext6aHash)
+			},
+		},
+		{
+			name: "equivalence failure",
+			run: func(r *Registry) error {
+				return r.storeFullWith(sorted, h, sources, buildCachedWireType, failingEQ)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRegistry()
+			err := tc.run(r)
+			if err == nil {
+				t.Fatal("induced failure accepted, want rejection")
+			}
+			if !errors.Is(err, boom) {
+				t.Fatalf("induced error not wrapped: %v", err)
+			}
+			assertStoreFullUnchanged(t, r, sorted, h)
+			requireValidStoreAfterFailure(t, r, sorted, h, sources)
+		})
+	}
+}
+
+// assertStoreFullUnchanged requires every registry index empty after
+// a failed storeFull.
+func assertStoreFullUnchanged(t *testing.T, r *Registry, sorted TypeDescription, h TypeHash) {
+	t.Helper()
+	if r.Len() != 0 {
+		t.Fatalf("types committed on failure: len = %d", r.Len())
+	}
+	if _, ok := r.LookupFull(sorted.Description.TypeName, h); ok {
+		t.Fatal("full description committed on failure")
+	}
+	if _, ok := r.LookupSource(sorted.Description.TypeName); ok {
+		t.Fatal("source committed on failure")
+	}
+	if len(r.wireByHash) != 0 || len(r.fullByNameHash) != 0 || len(r.equivalencext6a) != 0 || len(r.depByHash) != 0 {
+		t.Fatalf("partial commit: wire=%d full=%d eq=%d dep=%d",
+			len(r.wireByHash), len(r.fullByNameHash), len(r.equivalencext6a), len(r.depByHash))
+	}
+}
+
+// requireValidStoreAfterFailure requires a valid store to succeed on
+// a registry that just rejected an induced failure.
+func requireValidStoreAfterFailure(t *testing.T, r *Registry, sorted TypeDescription, h TypeHash, sources []TypeSource) {
+	t.Helper()
+	err := r.storeFull(sorted, h, sources)
+	if err != nil {
+		t.Fatalf("valid store after failure: %v", err)
+	}
+	if _, ok := r.LookupFull(sorted.Description.TypeName, h); !ok {
+		t.Fatal("full description missing after valid store")
+	}
+}
+
+// A genuinely invalid object constructible through the public API:
+// field x carries explicit member id 1 while field y leaves its id
+// unset (positional id 1), so the wire objects collide and cache
+// canonicalization fails. RegisterType/RegisterFull must reject it
+// pre-commit and store nothing. (Validation alone passes: unset ids
+// skip the uniqueness check.)
+func TestRegisterCollidingMemberIDCommitsNothing(t *testing.T) {
+	desc := IndividualTypeDescription{
+		TypeName: "pkg/msg/Collide",
+		Fields: []Field{
+			{Name: "x", Type: FieldType{TypeID: FieldTypeInt32}, MemberID: 1, HasMemberID: true},
+			{Name: "y", Type: FieldType{TypeID: FieldTypeInt32}},
+		},
+	}
+	err := desc.Validate()
+	if err != nil {
+		t.Fatalf("collision fixture must pass model validation: %v", err)
+	}
+	r := NewRegistry()
+	err = r.RegisterType(desc)
+	if err == nil {
+		t.Fatal("colliding member ids accepted by RegisterType, want cache rejection")
+	}
+	if _, ok := r.LookupType(desc.TypeName); ok {
+		t.Fatal("colliding type stored despite cache failure")
+	}
+	if _, ok := r.LookupSource(desc.TypeName); ok {
+		t.Fatal("colliding source stored despite cache failure")
+	}
+	if r.Len() != 0 || len(r.wireByHash) != 0 {
+		t.Fatalf("partial commit after cache failure: len=%d wire=%d", r.Len(), len(r.wireByHash))
+	}
+	_, err = r.RegisterFull(TypeDescription{Description: desc, Referenced: []IndividualTypeDescription{}}, nil)
+	if err == nil {
+		t.Fatal("colliding member ids accepted by RegisterFull, want cache rejection")
+	}
+	if r.Len() != 0 || len(r.fullByNameHash) != 0 || len(r.equivalencext6a) != 0 {
+		t.Fatalf("partial full commit after cache failure: len=%d full=%d eq=%d", r.Len(), len(r.fullByNameHash), len(r.equivalencext6a))
 	}
 }
 

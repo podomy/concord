@@ -72,7 +72,8 @@ var rosTypeIDNames = map[RosTypeID]string{
 
 // String returns the symbolic name of the type id.
 func (t RosTypeID) String() string {
-	if name, ok := rosTypeIDNames[t]; ok {
+	name, ok := rosTypeIDNames[t]
+	if ok {
 		return name
 	}
 	return "ROS_TYPE_UNKNOWN"
@@ -364,16 +365,20 @@ func (m *MessageMember) Resize(base any, size uint) error {
 
 // Validate checks names, types, bounds, keys, buffers, and function wiring.
 func (m *MessageMember) Validate() error {
-	if err := m.validateIdentity(); err != nil {
+	err := m.validateIdentity()
+	if err != nil {
 		return err
 	}
-	if err := m.validateBufferKind(); err != nil {
+	err = m.validateBufferKind()
+	if err != nil {
 		return err
 	}
-	if err := m.validateKeyRule(); err != nil {
+	err = m.validateKeyRule()
+	if err != nil {
 		return err
 	}
-	if err := m.validateNestedReference(); err != nil {
+	err = m.validateNestedReference()
+	if err != nil {
 		return err
 	}
 	return m.validateArrayWiring()
@@ -620,13 +625,16 @@ func (m *MessageMembers) Validate() error {
 	if m.SizeOf == 0 {
 		return fmt.Errorf("types: message %s/%s has zero size", m.Namespace, m.Name)
 	}
-	if err := m.validateMembers(); err != nil {
+	err := m.validateMembers()
+	if err != nil {
 		return err
 	}
-	if err := m.validateOffsets(); err != nil {
+	err = m.validateOffsets()
+	if err != nil {
 		return err
 	}
-	if err := m.validateKeys(); err != nil {
+	err = m.validateKeys()
+	if err != nil {
 		return err
 	}
 	if m.InitFunc == nil || m.FiniFunc == nil {
@@ -739,7 +747,8 @@ func RegisterMessageMembers(m *MessageMembers) error {
 	introspectionMu.Lock()
 	defer introspectionMu.Unlock()
 	key := registryKey(m.Namespace, m.Name)
-	if existing, ok := messageRegistry[key]; ok && existing != m {
+	existing, ok := messageRegistry[key]
+	if ok && existing != m {
 		return fmt.Errorf("types: message %s already registered", key)
 	}
 	messageRegistry[key] = m
@@ -1617,16 +1626,18 @@ func IsEnumxt6aAssignable(t1, t2 Enumxt6aType, t1Ext, t2Ext Extensibility, ignor
 	if t1Ext != t2Ext {
 		return fmt.Errorf("types: enum extensibility %s vs %s: %w", t1Ext.String(), t2Ext.String(), ErrInvalid)
 	}
-	if err := t1.Validate(); err != nil {
+	err := t1.Validate()
+	if err != nil {
 		return fmt.Errorf("types: enum T1: %w", err)
 	}
-	if err := t2.Validate(); err != nil {
+	err = t2.Validate()
+	if err != nil {
 		return fmt.Errorf("types: enum T2: %w", err)
 	}
 	if enumxt6aBoundSet(t1.BitBound) != enumxt6aBoundSet(t2.BitBound) {
 		return fmt.Errorf("types: enum bit bounds %d vs %d differ in set: %w", t1.BitBound, t2.BitBound, ErrInvalid)
 	}
-	err := checkxt6aEnumNames(t1, t2, ignoreLiteralNames)
+	err = checkxt6aEnumNames(t1, t2, ignoreLiteralNames)
 	if err != nil {
 		return err
 	}
@@ -1689,10 +1700,12 @@ func IsBitmaskxt6aAssignable(t1, t2 Bitmaskxt6aType, t1Ext, t2Ext Extensibility)
 	if t1Ext != t2Ext {
 		return fmt.Errorf("types: bitmask extensibility %s vs %s: %w", t1Ext.String(), t2Ext.String(), ErrInvalid)
 	}
-	if err := t1.Validate(); err != nil {
+	err := t1.Validate()
+	if err != nil {
 		return fmt.Errorf("types: bitmask T1: %w", err)
 	}
-	if err := t2.Validate(); err != nil {
+	err = t2.Validate()
+	if err != nil {
 		return fmt.Errorf("types: bitmask T2: %w", err)
 	}
 	if t1.BitBound != t2.BitBound {
@@ -1738,7 +1751,8 @@ func unitsxt6aSet(s string) map[string]bool {
 	start := 0
 	for i := 0; i <= len(s); i++ {
 		if i == len(s) || s[i] == ';' {
-			if name := trimxt6aSpaces(s[start:i]); name != "" {
+			name := trimxt6aSpaces(s[start:i])
+			if name != "" {
 				out[name] = true
 			}
 			start = i + 1
@@ -1824,7 +1838,8 @@ func checkStructCommonMembers(byID1, byID2 map[uint32]Structxt6aMember, policy T
 			continue
 		}
 		common++
-		if err := checkStructMemberPair(id, m1, m2, policy, memberAssignable); err != nil {
+		err := checkStructMemberPair(id, m1, m2, policy, memberAssignable)
+		if err != nil {
 			return 0, err
 		}
 	}
@@ -1839,10 +1854,12 @@ func checkStructMemberPair(id uint32, m1, m2 Structxt6aMember, policy TypeConsis
 	if memberAssignable != nil && !memberAssignable(m1.Type, m2.Type) {
 		return fmt.Errorf("types: struct member %d types %d vs %d: %w", id, uint8(m1.Type), uint8(m2.Type), ErrInvalid)
 	}
-	if err := checkxt6aStructMemberBound(m1, m2, policy); err != nil {
+	err := checkxt6aStructMemberBound(m1, m2, policy)
+	if err != nil {
 		return fmt.Errorf("types: struct member %d: %w", id, err)
 	}
-	if err := checkxt6aStructMemberNested(m1, m2, policy); err != nil {
+	err = checkxt6aStructMemberNested(m1, m2, policy)
+	if err != nil {
 		return fmt.Errorf("types: struct member %d: %w", id, err)
 	}
 	if !AreUnitsxt6aCompatible(m1.Units, m2.Units, policy) {
@@ -1896,7 +1913,8 @@ func checkxt6aStructMemberNested(m1, m2 Structxt6aMember, policy TypeConsistency
 	if m1.Elem == nil || m2.Elem == nil {
 		return fmt.Errorf("types: nested detail missing on one side: %w", ErrInvalid)
 	}
-	if err := IsAssignablext6aFrom(*m1.Elem, *m2.Elem, policy); err != nil {
+	err := IsAssignablext6aFrom(*m1.Elem, *m2.Elem, policy)
+	if err != nil {
 		return fmt.Errorf("types: nested not assignable: %w", err)
 	}
 	return nil

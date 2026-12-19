@@ -3,6 +3,9 @@
 package types
 
 import (
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -331,5 +334,195 @@ func checkObjectForVerify(t *testing.T) {
 	}
 	if recomputed.Digest != wire.Digest {
 		t.Fatal("BE transport recomputed hash mismatch")
+	}
+}
+
+// Repeated identifiers resolve once but repeat in the reply:
+// multiplicity is preserved for both lookup operations.
+func TestLookupDedupePreservesMultiplicity(t *testing.T) {
+	r := NewRegistry()
+	h := registerLookupFixture(t, r)
+	srv := NewTypeLookupServer(r)
+	cli := NewTypeLookupClient(func(req []byte) ([]byte, error) {
+		return srv.HandleTypes(req)
+	})
+	ind, ok := r.LookupType("pkg/msg/A")
+	if !ok {
+		t.Fatalf("lookup A missed")
+	}
+	wire, err := wireHashForIndividual(ind, true, true)
+	if err != nil {
+		t.Fatalf("wire hash failed: %v", err)
+	}
+	id := TypeIdentifier{Kind: EKMinimal, Hash: wire.Digest}
+	objects, err := cli.GetTypes([]TypeIdentifier{id, id, id}, true)
+	if err != nil {
+		t.Fatalf("deduped get types failed: %v", err)
+	}
+	if len(objects) != 3 {
+		t.Fatalf("objects = %d, want 3 (multiplicity preserved)", len(objects))
+	}
+	if string(objects[0]) != string(objects[1]) || string(objects[1]) != string(objects[2]) {
+		t.Fatal("repeated objects differ")
+	}
+
+	depCli := NewTypeLookupClient(func(req []byte) ([]byte, error) {
+		return srv.HandleDependencies(req)
+	})
+	ids, err := depCli.GetTypeDependencies([]TypeHash{h, h}, true)
+	if err != nil {
+		t.Fatalf("deduped dependencies failed: %v", err)
+	}
+	if len(ids) != 2 || ids[0].Kind != ids[1].Kind || ids[0].Hash != ids[1].Hash {
+		t.Fatalf("dependency ids = %+v, want the same SCC twice", ids)
+	}
+}
+
+// Distinct, total, and reply-byte caps fail oversized requests before
+// resolution, with the cap named in the error.
+func TestLookupCaps(t *testing.T) {
+	r := NewRegistry()
+	registerLookupFixture(t, r)
+	srv := NewTypeLookupServer(r)
+	cli := NewTypeLookupClient(func(req []byte) ([]byte, error) {
+		return srv.HandleTypes(req)
+	})
+	ind, ok := r.LookupType("pkg/msg/A")
+	if !ok {
+		t.Fatalf("lookup A missed")
+	}
+	wire, err := wireHashForIndividual(ind, true, true)
+	if err != nil {
+		t.Fatalf("wire hash failed: %v", err)
+	}
+	id := TypeIdentifier{Kind: EKMinimal, Hash: wire.Digest}
+	var bogusID TypeIdentifier
+	bogusID.Kind = EKMinimal
+	bogusID.Hash[0] = 0xFF
+
+	oldDistinct, oldTotal, oldBytes := maxLookupDistinct, maxLookupTotal, maxLookupReplyBytes
+	t.Cleanup(func() {
+		maxLookupDistinct, maxLookupTotal, maxLookupReplyBytes = oldDistinct, oldTotal, oldBytes
+	})
+
+	maxLookupDistinct = 1
+	_, err = cli.GetTypes([]TypeIdentifier{id, bogusID}, true)
+	if err == nil || !strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("distinct cap error = %v, want distinct rejection", err)
+	}
+
+	maxLookupDistinct = oldDistinct
+	maxLookupTotal = 2
+	_, err = cli.GetTypes([]TypeIdentifier{id, id, id}, true)
+	if err == nil || !strings.Contains(err.Error(), "exceeds cap") {
+		t.Fatalf("total cap error = %v, want cap rejection", err)
+	}
+
+	maxLookupTotal = oldTotal
+	maxLookupReplyBytes = 1
+	_, err = cli.GetTypes([]TypeIdentifier{id}, true)
+	if err == nil || !strings.Contains(err.Error(), "bytes exceeds cap") {
+		t.Fatalf("reply byte cap error = %v, want byte rejection", err)
+	}
+}
+
+// A type registered via RegisterType alone (no RegisterFull) serves
+// from the registration-time cache.
+func TestLookupServesRegisterTypeCache(t *testing.T) {
+	r := NewRegistry()
+	ind := IndividualTypeDescription{
+		TypeName: "pkg/msg/A",
+		Fields:   []Field{{Name: "v", Type: FieldType{TypeID: FieldTypeInt32}, MemberID: 1}},
+	}
+	err := r.RegisterType(ind)
+	if err != nil {
+		t.Fatalf("register type failed: %v", err)
+	}
+	srv := NewTypeLookupServer(r)
+	cli := NewTypeLookupClient(func(req []byte) ([]byte, error) {
+		return srv.HandleTypes(req)
+	})
+	wire, err := wireHashForIndividual(ind, true, false)
+	if err != nil {
+		t.Fatalf("wire hash failed: %v", err)
+	}
+	objects, err := cli.GetTypes([]TypeIdentifier{{Kind: EKMinimal, Hash: wire.Digest}}, false)
+	if err != nil {
+		t.Fatalf("get types from RegisterType cache failed: %v", err)
+	}
+	if len(objects) != 1 {
+		t.Fatalf("objects = %d, want 1", len(objects))
+	}
+	obj, err := UnmarshalTypeObject(objects[0], false)
+	if err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if obj.Minimal == nil || obj.Minimal.TypeName != "pkg/msg/A" {
+		t.Fatalf("object %+v want minimal A", obj)
+	}
+}
+
+// Concurrent lookups racing registrations exercise the cache-in-lock
+// discipline under -race: clones under lock, marshal/hash outside.
+func TestLookupConcurrentWithRegistration(t *testing.T) {
+	r := NewRegistry()
+	registerLookupFixture(t, r)
+	srv := NewTypeLookupServer(r)
+	cli := NewTypeLookupClient(func(req []byte) ([]byte, error) {
+		return srv.HandleTypes(req)
+	})
+	ind, ok := r.LookupType("pkg/msg/A")
+	if !ok {
+		t.Fatalf("lookup A missed")
+	}
+	wire, err := wireHashForIndividual(ind, true, true)
+	if err != nil {
+		t.Fatalf("wire hash failed: %v", err)
+	}
+	id := TypeIdentifier{Kind: EKMinimal, Hash: wire.Digest}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go lookupWorker(&wg, t, cli, id, g)
+	}
+	for i := range 4 {
+		wg.Add(1)
+		go registerWorker(&wg, t, r, i)
+	}
+	wg.Wait()
+}
+
+// lookupWorker runs repeated cached lookups for the concurrency test.
+func lookupWorker(wg *sync.WaitGroup, t *testing.T, cli *TypeLookupClient, id TypeIdentifier, g int) {
+	t.Helper()
+	defer wg.Done()
+	for range 10 {
+		objects, err := cli.GetTypes([]TypeIdentifier{id}, true)
+		if err != nil {
+			t.Errorf("goroutine %d lookup failed: %v", g, err)
+			return
+		}
+		if len(objects) != 1 {
+			t.Errorf("goroutine %d objects = %d, want 1", g, len(objects))
+			return
+		}
+	}
+}
+
+// registerWorker registers one fresh type for the concurrency test.
+func registerWorker(wg *sync.WaitGroup, t *testing.T, r *Registry, i int) {
+	t.Helper()
+	defer wg.Done()
+	name := fmt.Sprintf("pkg/msg/T%d", i)
+	full := TypeDescription{
+		Description: IndividualTypeDescription{
+			TypeName: name,
+			Fields:   []Field{{Name: "v", Type: FieldType{TypeID: FieldTypeInt32}, MemberID: 1}},
+		},
+	}
+	_, err := r.RegisterFull(full, nil)
+	if err != nil {
+		t.Errorf("register %s failed: %v", name, err)
 	}
 }
