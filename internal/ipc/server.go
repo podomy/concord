@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -134,14 +135,25 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 	if err := os.MkdirAll(socketDir, 0o700); err != nil {
 		return fmt.Errorf("create socket directory %s: %w", socketDir, err)
 	}
+	// Tighten a pre-existing lax socket directory: MkdirAll does
+	// not chmod an existing dir, and the socket is the control
+	// plane's only credential.
+	if err := os.Chmod(socketDir, 0o700); err != nil { //nolint:gosec // directory needs owner rwx; 0700 grants no group/other access
+		s.logger.Debug("chmod socket directory", logs.Error(err))
+	}
 
 	// Clean up any stale socket file left from previous process termination.
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		s.logger.Debug("cleaning up old socket file", logs.Error(err))
 	}
 
+	// Bind under a restrictive umask so the socket file is born
+	// 0600 instead of relying on the post-listen chmod in
+	// restrictSocket (which leaves a connectable window).
+	oldUmask := syscall.Umask(0o077)
 	var lc net.ListenConfig
 	l, err := lc.Listen(ctx, "unix", socketPath)
+	syscall.Umask(oldUmask)
 	if err != nil {
 		return fmt.Errorf("listen on unix socket %s: %w", socketPath, err)
 	}

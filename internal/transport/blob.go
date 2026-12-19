@@ -137,12 +137,23 @@ func PeerRegistryBase(addr netip.Addr, port int) string {
 // No fixed timeout is added on purpose: one value cannot fit a 1 KiB
 // manifest and a 32 GiB fetch at once.
 type BlobClient struct {
-	http *http.Client
+	http      *http.Client
+	authToken string
 }
 
 // NewBlobClient creates a blob client with a default HTTP client.
 func NewBlobClient() *BlobClient {
 	return &BlobClient{http: &http.Client{}}
+}
+
+// SetAuthToken sets the registry credential sent to non-loopback
+// peers. Loopback registries ignore it. Empty leaves requests
+// unauthenticated, matching a registry started without a token.
+func (c *BlobClient) SetAuthToken(token []byte) {
+	if len(token) == 0 {
+		return
+	}
+	c.authToken = hex.EncodeToString(token)
 }
 
 // FetchManifestTag returns the raw manifest JSON stored under tag in
@@ -191,6 +202,7 @@ func (c *BlobClient) FetchBlob(ctx context.Context, base, repo, digest string, w
 	if err != nil {
 		return 0, fmt.Errorf("create request: %w", err)
 	}
+	c.setAuthHeader(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("get blob: %w", err)
@@ -379,6 +391,7 @@ func (c *BlobClient) getCapped(ctx context.Context, url, accept string, maxBytes
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Accept", accept)
+	c.setAuthHeader(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("get %s: %w", url, err)
@@ -401,6 +414,13 @@ func (c *BlobClient) getCapped(ctx context.Context, url, accept string, maxBytes
 		return nil, fmt.Errorf("response from %s exceeds max %d bytes", url, maxBytes)
 	}
 	return raw, nil
+}
+
+// setAuthHeader attaches the registry credential when configured.
+func (c *BlobClient) setAuthHeader(req *http.Request) {
+	if c != nil && c.authToken != "" {
+		req.Header.Set("X-Concord-Registry-Token", c.authToken)
+	}
 }
 
 // validateBlobRepo rejects empty, absolute, or traversing repo names.

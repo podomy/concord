@@ -311,6 +311,13 @@ func teardownNetworking(logger *logs.Logger) {
 			logs.Error(err),
 		)
 	}
+	err = cn.DeleteBridge()
+	if err != nil {
+		logger.Warn(
+			"delete cn bridge failed",
+			logs.Error(err),
+		)
+	}
 	// Clean up the masquerade.
 	err = cn.TeardownMasquerade()
 	if err != nil {
@@ -373,7 +380,9 @@ type syncerIface interface {
 // newBlobSyncer builds the production blob syncer. A var so the startup
 // leak test substitutes a fake and asserts it stops on failure.
 var newBlobSyncer = func(store *blob.Store, members *peerdiscovery.MemberService, logger *logs.Logger) syncerIface {
-	return peersync.New(store, members, logger)
+	syncer := peersync.New(store, members, logger)
+	syncer.SetAuthToken(members.RegistryToken())
+	return syncer
 }
 
 // startWorkloadInfrastructure starts the local blob store before the
@@ -1009,6 +1018,9 @@ func startOCIRegistry(
 	if err != nil {
 		return nil, fmt.Errorf("oci registry new: %w", err)
 	}
+	if token := peerService.RegistryToken(); len(token) > 0 {
+		ocireg.SetAuthToken(token)
+	}
 	err = ocireg.Start(ctx, peerService, logger, bg)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1052,6 +1064,7 @@ func startPeerService(
 	}
 	localAddr, err := peerService.LocalAddr()
 	if err != nil {
+		_ = peerService.Shutdown() //nolint:errcheck // startup failure path; memberlist must not outlive the error
 		return nil, fmt.Errorf("get local address: %w", err)
 	}
 	logger.Info(

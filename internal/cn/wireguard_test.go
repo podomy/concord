@@ -69,8 +69,8 @@ func TestWGInterfaceName(t *testing.T) {
 		t.Fatalf("interface name %s exceeds IFNAMSIZ length limit of 15 chars", name)
 	}
 
-	if name != "wg-a1b2c3d4" {
-		t.Fatalf("expected wg-a1b2c3d4, got %s", name)
+	if name != "wg-a1b2c3d4e5f6" {
+		t.Fatalf("expected wg-a1b2c3d4e5f6, got %s", name)
 	}
 }
 

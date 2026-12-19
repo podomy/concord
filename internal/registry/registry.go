@@ -27,6 +27,7 @@ package registry
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -64,6 +65,22 @@ const maxManifestBytes = 10 << 20
 // and never sit fully in RAM.
 const maxBlobBytes = 32 << 30
 
+// maxConcurrentDownloads bounds simultaneous blob downloads. Excess
+// downloads fail fast with 503 instead of consuming goroutines and
+// file descriptors behind slow readers.
+const maxConcurrentDownloads = 8
+
+// registryAuthHeader is the credential header non-loopback peer
+// sync presents. It is derived from the fleet gossip key (see
+// peerdiscovery.RegistryToken), so only provisioned nodes hold it.
+const registryAuthHeader = "X-Concord-Registry-Token"
+
+// transferProgressWindow bounds how long a blob transfer may stall
+// between chunks before its connection deadline fires. Each chunk
+// read or write refreshes it, so slow-but-progressing transfers of
+// any total size survive while trickling peers time out.
+const transferProgressWindow = 30 * time.Second
+
 // maxConcurrentUploads bounds simultaneous monolithic blob uploads.
 // The semaphore keeps large temp files and rename churn flat under
 // burst push load. Excess uploads fail fast with 503.
@@ -89,6 +106,12 @@ type Registry struct {
 	nodeID   uuid.UUID
 	storeDir string
 	stopOnce sync.Once
+	// authToken, when set, is required from non-loopback callers.
+	// Loopback clients (local SDK and CLI) are the operator's own
+	// machine and stay unauthenticated.
+	authToken string
+	// downloadSem bounds concurrent blob downloads.
+	downloadSem chan struct{}
 }
 
 // rootDirPath returns the on-disk storage directory for the local registry.
@@ -117,13 +140,97 @@ func New(nodeID uuid.UUID) (*Registry, error) {
 		return nil, fmt.Errorf("open blob store: %w", err)
 	}
 	return &Registry{
-		store:    store,
-		nodeID:   nodeID,
-		storeDir: storeDir,
+		store:       store,
+		nodeID:      nodeID,
+		storeDir:    storeDir,
+		downloadSem: make(chan struct{}, maxConcurrentDownloads),
 	}, nil
 }
 
 // Store exposes the underlying content store for peer sync.
+// SetAuthToken sets the credential required from non-loopback
+// callers. Loopback requests stay unauthenticated: they are the
+// operator's own machine. Empty disables the check (tests and
+// loopback-only deployments).
+func (r *Registry) SetAuthToken(token []byte) {
+	if len(token) == 0 {
+		return
+	}
+	r.authToken = hex.EncodeToString(token)
+}
+
+// wrapAuth rejects non-loopback requests that do not present the
+// registry token. Digest verification protects integrity either
+// way; this gate protects push authorization and blob confidentiality
+// from anyone who can merely route to the port.
+func (r *Registry) wrapAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if isLoopbackRemote(req.RemoteAddr) {
+			next.ServeHTTP(w, req)
+			return
+		}
+		got := req.Header.Get(registryAuthHeader)
+		if subtle.ConstantTimeCompare([]byte(got), []byte(r.authToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "registry token required")
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+// isLoopbackRemote reports whether a request remote address is loopback.
+func isLoopbackRemote(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// deadlineReader refreshes the connection read deadline on every
+// chunk so trickling uploads time out while progressing ones do not.
+type deadlineReader struct {
+	r  io.Reader
+	rc *http.ResponseController
+}
+
+// Read refreshes the read deadline, then reads one chunk.
+func (d *deadlineReader) Read(p []byte) (int, error) {
+	_ = d.rc.SetReadDeadline(timeNowPlus(transferProgressWindow)) //nolint:errcheck // best-effort deadline refresh on non-TCP conns
+	n, err := d.r.Read(p)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return n, io.EOF
+		}
+		return n, fmt.Errorf("registry read: %w", err)
+	}
+	return n, nil
+}
+
+// deadlineWriter refreshes the connection write deadline on every
+// chunk so slow-reader downloads time out while progressing ones do not.
+type deadlineWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+// Write refreshes the write deadline, then writes one chunk.
+func (d *deadlineWriter) Write(p []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(timeNowPlus(transferProgressWindow)) //nolint:errcheck // best-effort deadline refresh on non-TCP conns
+	n, err := d.w.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("registry write: %w", err)
+	}
+	return n, nil
+}
+
+// timeNowPlus returns now plus d, split out so deadline refreshers
+// stay one-liners.
+func timeNowPlus(d time.Duration) time.Time {
+	return time.Now().Add(d)
+}
+
 func (r *Registry) Store() *blob.Store {
 	return r.store
 }
@@ -147,9 +254,13 @@ func (r *Registry) Start(ctx context.Context, memberService *peerdiscovery.Membe
 	// bounds the transfer instead. WriteTimeout is unset so GB blob
 	// downloads over slow links are not cut. IdleTimeout reaps idle
 	// keep-alives.
+	handler := http.Handler(mux)
+	if r.authToken != "" {
+		handler = r.wrapAuth(mux)
+	}
 	r.srv = &http.Server{
 		Addr:              "0.0.0.0:" + strconv.Itoa(Port),
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       0,
 		WriteTimeout:      0,
@@ -838,7 +949,9 @@ func checkTempSpace(tmpName string) error {
 func copyUploadBody(w http.ResponseWriter, req *http.Request, tmp *os.File, digest string) bool {
 	sum := sha256.New()
 	pw := &progressWriter{dst: tmp, nextCheck: uploadProgressInterval, check: checkTempSpace}
-	n, err := io.Copy(pw, io.TeeReader(io.LimitReader(req.Body, maxBlobBytes+1), sum))
+	body := &deadlineReader{r: req.Body, rc: http.NewResponseController(w)}
+	_ = body.rc.SetReadDeadline(timeNowPlus(transferProgressWindow)) //nolint:errcheck // best-effort on non-TCP conns (tests)
+	n, err := io.Copy(pw, io.TeeReader(io.LimitReader(body, maxBlobBytes+1), sum))
 	if err != nil {
 		_ = tmp.Close() //nolint:errcheck // close error folded into read error
 		if errors.Is(err, errUploadNoSpace) {
@@ -1010,6 +1123,14 @@ func (r *Registry) serveBlob(w http.ResponseWriter, req *http.Request, repo, rem
 		r.serveBlobHead(w, digest)
 		return
 	}
+	if r.downloadSem != nil {
+		select {
+		case r.downloadSem <- struct{}{}:
+			defer func() { <-r.downloadSem }()
+		case <-req.Context().Done():
+			return
+		}
+	}
 	rc, size, err := r.store.OpenBlob(digest)
 	if err == nil {
 		r.writeChunkedBlob(w, rc, digest, size)
@@ -1028,7 +1149,8 @@ func (r *Registry) writeChunkedBlob(w http.ResponseWriter, rc io.ReadCloser, dig
 	w.Header().Set("Docker-Content-Digest", digest)
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
-	_, err := io.Copy(w, rc)
+	dw := &deadlineWriter{w: w, rc: http.NewResponseController(w)}
+	_, err := io.Copy(dw, rc)
 	_ = rc.Close() //nolint:errcheck // close chunk reader
 	if err != nil {
 		r.logger.Error("registry serve chunked", logs.String("digest", digest), logs.Error(err))
@@ -1188,7 +1310,8 @@ func (r *Registry) serveRawLarge(w http.ResponseWriter, digest, dest string) {
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
 	sum := sha256.New()
-	_, err = io.Copy(w, io.TeeReader(f, sum))
+	dw := &deadlineWriter{w: w, rc: http.NewResponseController(w)}
+	_, err = io.Copy(dw, io.TeeReader(f, sum))
 	if err != nil {
 		r.logger.Error("registry serve raw", logs.String("digest", digest), logs.Error(err))
 		abortRawStream(w)

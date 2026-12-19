@@ -4,6 +4,7 @@
 package peerdiscovery
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -49,6 +50,9 @@ type MemberService struct {
 	// fingerprints across nodes: a key mismatch looks exactly like a
 	// network partition.
 	gossipFP string
+	// registryToken is the HMAC of the gossip key for the registry
+	// listener, derived at Start and handed to the runtime wiring.
+	registryToken []byte
 	// joinMu guards joinMisses only.
 	joinMu sync.Mutex
 	// joinMisses counts consecutive Join failures per candidate and gates
@@ -296,14 +300,38 @@ func Start(
 	}
 
 	memberService := MemberService{
-		list:     list,
-		delegate: delegate,
-		logger:   logger,
-		gossipFP: gossipFP,
+		list:          list,
+		delegate:      delegate,
+		logger:        logger,
+		gossipFP:      gossipFP,
+		registryToken: deriveRegistryToken(gossipKey),
 	}
 	joinInitial(&memberService, join)
 
 	return &memberService, nil
+}
+
+// deriveRegistryToken binds the registry listener credential to the
+// cluster gossip key without exposing the key itself: nodes holding
+// the gossip key derive the same token, outsiders cannot.
+func deriveRegistryToken(gossipKey []byte) []byte {
+	mac := hmac.New(sha256.New, gossipKey)
+	_, err := mac.Write([]byte("concord-registry-v1"))
+	if err != nil {
+		return nil
+	}
+	return mac.Sum(nil)
+}
+
+// RegistryToken returns the registry listener credential derived
+// from the gossip key at Start, or nil when unset (tests).
+func (m *MemberService) RegistryToken() []byte {
+	if m == nil || len(m.registryToken) == 0 {
+		return nil
+	}
+	out := make([]byte, len(m.registryToken))
+	copy(out, m.registryToken)
+	return out
 }
 
 // gossipConfig loads the provisioned cluster key and its log fingerprint.
