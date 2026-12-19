@@ -1203,29 +1203,57 @@ func (b *BlobSyncer) publishFetchedManifest(ctx context.Context, peer blobPeer, 
 	return nil
 }
 
+// chunkFetchWindow bounds concurrent chunk fetches within one root.
+// A window is the unit of cursor progress: the cursor saves once per
+// completed window, never per chunk.
+const chunkFetchWindow = 4
+
 // fetchMissingChunks stores every chunk from chunks that is not already
-// local, advancing the persisted cursor past each stored chunk. The
-// cursor only moves after the store accepts the bytes, so a crash
-// resumes at the first uncertain chunk and idempotent restores fill
-// exactly the gap. HasRaw skips are existence only for the already
-// stored prefix; the caller still hash verifies alias content before
-// publishing, and isComplete hash verifies all roots before reporting
-// complete. Cursor access goes through cursorStore so Attach cannot
-// race the pointer swap.
+// local, in windows of chunkFetchWindow concurrent fetches. The
+// persisted cursor advances only after a whole window is stored, so a
+// crash or failure resumes at the first uncertain window and HasRaw
+// skips the chunks that window already landed. HasRaw skips are
+// existence only for the already stored prefix; the caller still hash
+// verifies alias content before publishing, and isComplete hash
+// verifies all roots before reporting complete. Cursor access goes
+// through cursorStore so Attach cannot race the pointer swap.
 func (b *BlobSyncer) fetchMissingChunks(ctx context.Context, peer blobPeer, chunks []string, start uint64, root string) error {
 	store := b.cursorStore()
-	for i, chunk := range chunks {
+	for base := 0; base < len(chunks); base += chunkFetchWindow {
 		cerr := ctx.Err()
 		if cerr != nil {
 			return fmt.Errorf("context cancelled: %w", cerr)
 		}
-		serr := b.ensureOneChunk(ctx, peer, chunk)
+		end := min(base+chunkFetchWindow, len(chunks))
+		ferr := b.fetchChunkWindow(ctx, peer, chunks[base:end])
+		if ferr != nil {
+			return ferr
+		}
+		serr := store.save(peer.id, root, start+uint64(end))
 		if serr != nil {
 			return serr
 		}
-		serr = store.save(peer.id, root, start+uint64(i)+1)
-		if serr != nil {
-			return serr
+	}
+	return nil
+}
+
+// fetchChunkWindow ensures every chunk in one window, concurrently.
+// It returns the first failure in window order; chunks that landed
+// despite a sibling failure stay stored for the resume skip.
+func (b *BlobSyncer) fetchChunkWindow(ctx context.Context, peer blobPeer, window []string) error {
+	errs := make([]error, len(window))
+	var wg sync.WaitGroup
+	for i, chunk := range window {
+		wg.Add(1)
+		go func(slot int, digest string) {
+			defer wg.Done()
+			errs[slot] = b.ensureOneChunk(ctx, peer, digest)
+		}(i, chunk)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 	return nil

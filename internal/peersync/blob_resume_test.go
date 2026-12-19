@@ -375,6 +375,61 @@ func TestBlobDigestMismatchNoPublish(t *testing.T) {
 	assertFetchFails(t, ctx, storeB, root, bad)
 }
 
+// Windowed fetch: the cursor saves once per completed window of
+// chunkFetchWindow chunks. A failure inside the second window leaves
+// the cursor at the first window boundary even though later chunks
+// of the failed window landed; resume skips them by existence.
+func TestBlobFetchMissingChunksWindowedResume(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	data := testBlobData(8*blob.ChunkSize + 123)
+	root := publishChunked(t, storeA, data)
+	_, m := blob.Split(data)
+	if len(m.Chunks) != 9 {
+		t.Fatalf("chunks = %d, want 9", len(m.Chunks))
+	}
+	bad := resumePeer(t, storeA, m.Chunks, 6, nil)
+	syncer := New(storeB, nil, nil)
+
+	err := syncer.fetchMissingChunks(ctx, bad, m.Chunks, 0, root)
+	if err == nil {
+		t.Fatal("expected fetch error from flaky peer at chunk 6")
+	}
+	next, err := syncer.cursors.load(bad.id, root)
+	if err != nil {
+		t.Fatalf("cursor load: %v", err)
+	}
+	if next != uint64(chunkFetchWindow) {
+		t.Fatalf("cursor = %d, want %d (one completed window)", next, chunkFetchWindow)
+	}
+	if !storeB.HasRaw(m.Chunks[4]) {
+		t.Fatal("chunk 4 should be stored despite sibling failure in its window")
+	}
+	if storeB.HasRaw(m.Chunks[6]) {
+		t.Fatal("chunk 6 stored despite peer failure")
+	}
+
+	good := testPeer(t, storeA)
+	ferr := syncer.fetchMissingChunks(ctx, good, m.Chunks[next:], next, root)
+	if ferr != nil {
+		t.Fatalf("resume fetch: %v", ferr)
+	}
+	next, err = syncer.cursors.load(good.id, root)
+	if err != nil {
+		t.Fatalf("cursor load after resume: %v", err)
+	}
+	if next != uint64(len(m.Chunks)) {
+		t.Fatalf("cursor = %d, want %d after resume", next, len(m.Chunks))
+	}
+	for _, c := range m.Chunks {
+		if !storeB.HasRaw(c) {
+			t.Fatalf("chunk %s missing after resume", c)
+		}
+	}
+}
+
 // assertFetchFails fails when a forged fetch succeeds or publishes.
 func assertFetchFails(t *testing.T, ctx context.Context, store *blob.Store, root string, bad blobPeer) {
 	t.Helper()

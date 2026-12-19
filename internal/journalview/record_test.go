@@ -6,12 +6,14 @@ package journalview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/journal"
+	"github.com/podomy/concord/internal/journalreader"
 	"github.com/podomy/concord/internal/kvstore"
 )
 
@@ -95,6 +97,92 @@ func TestRecordEventCancelledContext(t *testing.T) {
 
 	if err := RecordEvent(ctx, j, nil, journal.NewEvent(uuid.New(), "node.started", json.RawMessage(`{}`))); err == nil {
 		t.Fatalf("expected record event cancellation error")
+	}
+}
+
+// errFlakyView is the flaky test view's one-shot failure.
+var errFlakyView = errors.New("flaky view failure")
+
+// flakyView fails its first Apply, then succeeds.
+type flakyView struct {
+	calls     int
+	failFirst bool
+}
+
+// Apply records the call and fails once when armed.
+func (v *flakyView) Apply(_ context.Context, _ journal.Event) error {
+	v.calls++
+	if v.failFirst {
+		v.failFirst = false
+		return errFlakyView //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	return nil
+}
+
+// Rebuild is a no-op: the fake holds no projected state.
+func (v *flakyView) Rebuild(_ context.Context, _ journalreader.Reader) error {
+	return nil
+}
+
+// A view failure must not record the EventsByID index: peersync
+// dedups retries through that index, so recording it while another
+// view failed would skip the batch on retry and wedge the failed
+// view permanently. ByID applies last, after every other view.
+func TestRecordEventsSilentByIDLastOnViewFailure(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	j, err := journal.OpenJSONLPath(filepath.Join(t.TempDir(), "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("open jsonl: %v", err)
+	}
+	t.Cleanup(func() {
+		if err = j.Close(); err != nil {
+			t.Fatalf("close journal: %v", err)
+		}
+	})
+
+	kv, err := kvstore.OpenDBPath(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open kv: %v", err)
+	}
+	t.Cleanup(func() {
+		if err = kv.Close(); err != nil {
+			t.Fatalf("close kv: %v", err)
+		}
+	})
+
+	byID := NewEventsByID(kv)
+	flaky := &flakyView{failFirst: true}
+	// ByID first in the slice proves ordering, not slice position,
+	// decides when it is recorded.
+	views := []View{byID, flaky}
+	event := journal.NewEvent(uuid.New(), "test.event", json.RawMessage(`{}`))
+
+	err = RecordEventsSilent(ctx, j, views, []journal.Event{event})
+	if err == nil {
+		t.Fatal("expected error from failing view")
+	}
+	got, err := byID.Get(ctx, event.ID)
+	if err != nil {
+		t.Fatalf("byID get after failure: %v", err)
+	}
+	if got != nil {
+		t.Fatal("ByID recorded despite view failure; retry would skip the batch")
+	}
+
+	if err := RecordEventsSilent(ctx, j, views, []journal.Event{event}); err != nil {
+		t.Fatalf("retry record: %v", err)
+	}
+	if flaky.calls != 2 {
+		t.Fatalf("flaky view calls = %d, want 2 (failed apply plus retry)", flaky.calls)
+	}
+	got, err = byID.Get(ctx, event.ID)
+	if err != nil {
+		t.Fatalf("byID get after retry: %v", err)
+	}
+	if got == nil {
+		t.Fatal("ByID missing after successful retry")
 	}
 }
 

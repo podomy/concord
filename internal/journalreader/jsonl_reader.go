@@ -107,14 +107,17 @@ func (r *JSONLReader) ReadWithOffset(ctx context.Context) (*journal.Event, int64
 	default:
 	}
 
-	text, start, rawLen, err := r.nextLine()
+	text, start, terminated, err := r.nextLine()
 	if err != nil {
 		return nil, 0, err
 	}
 	var event journal.Event
 	err = json.Unmarshal([]byte(text), &event)
 	if err != nil {
-		if isTornTail(r.file, start, rawLen) {
+		// Only an unterminated final line can be torn: a corrupt line
+		// that ends with its newline landed whole, so it errors loudly
+		// even at end of file instead of being dropped as a tail.
+		if !terminated && isTornTail(r.file, start, int64(len(text))) {
 			r.offset = start
 			return nil, 0, io.EOF
 		}
@@ -123,18 +126,19 @@ func (r *JSONLReader) ReadWithOffset(ctx context.Context) (*journal.Event, int64
 	return &event, start, nil
 }
 
-// nextLine returns the next non-blank line text (terminator stripped)
-// and its start offset, advancing the offset by the raw bytes
-// consumed including any CR.
-func (r *JSONLReader) nextLine() (string, int64, int64, error) {
+// nextLine returns the next non-blank line text (terminator stripped),
+// its start offset, and whether the raw line ended with a newline.
+// The offset advances by the raw bytes consumed including any CR, so
+// CRLF journals keep exact offsets.
+func (r *JSONLReader) nextLine() (string, int64, bool, error) {
 	for {
 		raw, readErr := r.readLine()
 		if len(raw) == 0 {
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) {
-					return "", 0, 0, io.EOF
+					return "", 0, false, io.EOF
 				}
-				return "", 0, 0, fmt.Errorf("scan journal: %w", readErr)
+				return "", 0, false, fmt.Errorf("scan journal: %w", readErr)
 			}
 			continue
 		}
@@ -143,11 +147,11 @@ func (r *JSONLReader) nextLine() (string, int64, int64, error) {
 		r.offset += int64(len(raw))
 		if strings.TrimSpace(text) == "" {
 			if errors.Is(readErr, io.EOF) {
-				return "", 0, 0, io.EOF
+				return "", 0, false, io.EOF
 			}
 			continue
 		}
-		return text, start, int64(len(raw)), nil
+		return text, start, strings.HasSuffix(raw, "\n"), nil
 	}
 }
 

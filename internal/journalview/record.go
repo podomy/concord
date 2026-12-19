@@ -100,7 +100,19 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 	}
 
 	var applyErr error
-	for _, view := range views {
+	for _, view := range nonByIDViews(views) {
+		err := view.Apply(ctx, event)
+		if err != nil {
+			applyErr = errors.Join(applyErr, fmt.Errorf("apply event to view: %w", err))
+		}
+	}
+	if applyErr != nil {
+		// The EventsByID view stays unrecorded on failure: peersync
+		// dedups retries through it, so recording it here would make
+		// a retry skip the batch and wedge the failed view forever.
+		return fmt.Errorf("apply event to views: %w", applyErr)
+	}
+	for _, view := range byIDViews(views) {
 		err := view.Apply(ctx, event)
 		if err != nil {
 			applyErr = errors.Join(applyErr, fmt.Errorf("apply event to view: %w", err))
@@ -111,6 +123,28 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 	}
 
 	return nil
+}
+
+// byIDViews returns the EventsByID views in views, in order.
+func byIDViews(views []View) []View {
+	var out []View
+	for _, view := range views {
+		if _, ok := view.(*EventsByID); ok {
+			out = append(out, view)
+		}
+	}
+	return out
+}
+
+// nonByIDViews returns every view except EventsByID, in order.
+func nonByIDViews(views []View) []View {
+	var out []View
+	for _, view := range views {
+		if _, ok := view.(*EventsByID); !ok {
+			out = append(out, view)
+		}
+	}
+	return out
 }
 
 // batchAppender is an optional journal capability: append many
@@ -129,8 +163,10 @@ type batchView interface {
 // and sync when the journal supports it) and applies them to every
 // view (one transaction per view when supported). Validation matches
 // RecordEventSilent per event and runs before anything is appended.
-// On a view failure the journal already holds the batch; callers
-// retry and dedup by event ID, exactly as the single-event path.
+// On a view failure the journal already holds the batch, but the
+// EventsByID index is only recorded once every other view succeeds,
+// so a caller retry (which dedups through that index) re-applies the
+// whole batch instead of skipping past the failed view.
 func RecordEventsSilent(ctx context.Context, j journal.Journal, views []View, events []journal.Event) error {
 	if len(events) == 0 {
 		return nil
@@ -182,10 +218,21 @@ func appendEvents(ctx context.Context, j journal.Journal, events []journal.Event
 
 // applyEvents applies the batch to every view, batch-capable views
 // first-class and the rest per event. Errors join like the
-// single-event path.
+// single-event path. EventsByID applies last and only when no other
+// view failed, so a failed batch re-applies whole on retry instead
+// of being deduped away by the index the retry keys on.
 func applyEvents(ctx context.Context, views []View, events []journal.Event) error {
 	var applyErr error
-	for _, view := range views {
+	for _, view := range nonByIDViews(views) {
+		err := applyBatchToView(ctx, view, events)
+		if err != nil {
+			applyErr = errors.Join(applyErr, fmt.Errorf("apply events to view: %w", err))
+		}
+	}
+	if applyErr != nil {
+		return fmt.Errorf("apply batches: %w", applyErr)
+	}
+	for _, view := range byIDViews(views) {
 		err := applyBatchToView(ctx, view, events)
 		if err != nil {
 			applyErr = errors.Join(applyErr, fmt.Errorf("apply events to view: %w", err))
