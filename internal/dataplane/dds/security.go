@@ -3,24 +3,31 @@
 
 // Package dds implements the DDS/RTPS wire transport.
 //
-// SECURITY_GAP: this file is honest tolerance only. It is NOT security
-// by itself, and secured mode must never be described as working end to
-// end: the security subpackages implement handshake, transforms, and
-// access decisions, but production wiring from config to an
-// authenticated exchange does not exist yet (no PeerConfig or CLI path
-// builds a suite, drives the handshake from discovery, or installs
-// derived secrets), so every secured gate currently fails closed
-// unless a caller wires the pieces by hand. SRTPS whole-message
-// opening is not implemented anywhere; SRTPS-wrapped datagrams drop
-// whole at dispatch. Protected discovery stays limited; see
+// SECURITY POSTURE: with SecurityConfig enabled through
+// PeerConfig.Security, backend construction builds the decision
+// suite, handshake manager, and key store and installs the local
+// identity before Join (see installSecureConstruction). Discovery
+// then drives the handshake, volatile key exchange installs derived
+// secrets into the key store, framed user DATA seals per submessage,
+// and whole datagrams seal under SRTPS at the send choke (plus
+// per-recipient SPDP route copies to authenticated peers). Two
+// plain paths remain by design: first-contact SPDP bootstrap stays
+// plain on multicast and probe copies (token-bearing plain SPDP
+// alive datagrams pass the ingress gate pre-authentication and
+// install nothing until authentication completes), and plain CDR
+// samples on protected topics deny fail-closed instead of sealing,
+// because the plain interop wire format belongs to unprotected
+// subscribers; the service path shares that deny. Protected
+// discovery governance still denies plain SPDP outright; see
 // ErrSecuredDiscoveryRequiresCrypto.
 //
-// What this file does instead: parse and tolerate every DDS Security
+// What this file does: parse and tolerate every DDS Security
 // discovery PID so secured peers never break unsecured discovery,
-// classify peers from their dds.sec.* properties, drop protected RTPS
-// submessages loudly with a distinct reason instead of attempting
-// decryption theater, and carry configuration for future SDK and CLI
-// wiring. Tolerance here grants zero access and decrypts nothing.
+// classify peers from their dds.sec.* properties, drop protected
+// RTPS submessages loudly with a distinct reason when no crypto
+// context exists, and carry SecurityConfig for backend
+// construction. Tolerance mode (no enabled suite) grants zero
+// access and decrypts nothing.
 package dds
 
 import (
@@ -61,9 +68,11 @@ const (
 //
 // Values follow the OMG DDS Security specification: SEC_BODY, SEC_PREFIX,
 // and SEC_POSTFIX wrap a single protected submessage, while SRTPS_PREFIX
-// and SRTPS_POSTFIX wrap a whole protected RTPS message. Arrival of any
-// of these without an established crypto context is a loud drop, never a
-// decode attempt.
+// and SRTPS_POSTFIX wrap a whole protected RTPS message. With an
+// established crypto context, dispatch opens both shapes with
+// origin-bound AAD (SEC triples per submessage, SRTPS around the
+// whole post-header region); without one, arrival of any of these is
+// a loud drop, never a decode attempt.
 const (
 	// SecuredSubmessageSecBody wraps one protected submessage body.
 	SecuredSubmessageSecBody byte = 0x30
@@ -187,14 +196,18 @@ type SecurityInfo struct {
 
 // SecurityConfig carries DDS Security material for later SDK and CLI wiring.
 //
-// INTEGRATION: the SDK must construct this from flags or files, call
-// Validate, and pass it to backend construction. The CLI must add one flag
-// per path plus an enable flag. Governance and permissions documents are
-// never read for access decisions while disabled: presence of paths here
-// grants nothing and enforces no topic allow or deny rules, matching the
-// honest-tolerance posture above. When enabled, BuildSuite turns these
-// paths into the Phase 1 decision suite, which denies every remote match
-// and local create because no handshake exists yet.
+// INTEGRATION: construct this from flags or files, call Validate,
+// and pass it as PeerConfig.Security. Backend construction then
+// builds the suite, handshake manager, and key store and installs
+// the identity before Join; the handshake driver completes
+// authentication from discovery and installs derived secrets.
+// Governance and permissions documents are never read for access
+// decisions while disabled: presence of paths here grants nothing
+// and enforces no topic allow or deny rules. A PeerConfig is
+// per-backend, so two backends built from configs that share one
+// identity certificate derive the same GUID prefix and collide: that
+// is a daemon wiring concern (each backend needs its own identity),
+// not something the library detects here.
 type SecurityConfig struct {
 	// Enabled selects secured operation once crypto exists. False means tolerate mode.
 	Enabled bool
@@ -202,12 +215,22 @@ type SecurityConfig struct {
 	IdentityCertificatePath string
 	// IdentityPrivateKeyPath is the PEM identity private key file.
 	IdentityPrivateKeyPath string
+	// IdentityCAPath is the identity authority certificate file. Empty
+	// falls back to PermissionsCAPath in the built suite, so single-CA
+	// deployments keep working while split-CA deployments separate
+	// identity trust from permissions trust.
+	IdentityCAPath string
 	// PermissionsCAPath is the permissions authority certificate file.
 	PermissionsCAPath string
 	// GovernancePath is the signed governance file.
 	GovernancePath string
 	// PermissionsDocumentPath is the signed permissions file.
 	PermissionsDocumentPath string
+	// CRLPath is the optional revocation list file in PEM or DER form.
+	// When set, every listed identity certificate refuses, and a CRL
+	// that verifies against no configured identity CA fails the load
+	// closed. Empty means no revocation data is enforced.
+	CRLPath string
 }
 
 // Validate checks path presence for secured operation.
@@ -216,9 +239,12 @@ type SecurityConfig struct {
 // config requires the four historical paths to be non-empty; the
 // permissions document path is enforced separately by SuiteConfig.Validate
 // at BuildSuite time so this contract stays identical to the pinned
-// tolerance matrix. File contents are never parsed here because crypto is
-// out of scope. Each missing field joins a distinct error so errors.Is
-// still reports ErrSecurityConfigInvalid.
+// tolerance matrix. IdentityCAPath and CRLPath stay optional here:
+// the identity CA falls back to PermissionsCAPath and empty CRLPath
+// enforces no revocation, matching SuiteConfig.Validate. File contents
+// are never parsed here because crypto is out of scope. Each missing
+// field joins a distinct error so errors.Is still reports
+// ErrSecurityConfigInvalid.
 func (c SecurityConfig) Validate() error {
 	if !c.Enabled {
 		return nil
@@ -262,9 +288,11 @@ func (c SecurityConfig) BuildSuite() (*ddssecurity.Suite, error) {
 		Enabled:                 c.Enabled,
 		IdentityCertificatePath: c.IdentityCertificatePath,
 		IdentityPrivateKeyPath:  c.IdentityPrivateKeyPath,
+		IdentityCAPath:          c.IdentityCAPath,
 		PermissionsCAPath:       c.PermissionsCAPath,
 		GovernancePath:          c.GovernancePath,
 		PermissionsDocumentPath: c.PermissionsDocumentPath,
+		CRLPath:                 c.CRLPath,
 	}
 
 	suite, err := ddssecurity.NewSuite(cfg)
@@ -944,21 +972,27 @@ func DropProtectedSubmessage(r *DataReceiver, id byte) error {
 // spdp.go announcementFromData calls ExtractSecurityInfo and carries
 // SecurityInfo on the participant record, logging loudly and keeping the
 // unsecured path on CheckProtectedDiscovery errors; RemoteTable consults
-// the Phase 1 suite through SetSecuritySuite, refusing alive peers while
-// enabled and staying byte-identical while unset. sedp.go
-// sedpEndpointFields calls ExtractSecurityInfoEndian on inline plus
-// payload params with endianness threaded; SEDPIndex consults the same
-// suite through SetSecuritySuite, refusing remote installs and local
-// declares while enabled. backend.go dispatchRTPS resolves SEC triples
-// before routing (authenticateSender plus origin-bound open, whole
-// datagram dropped on failure) and never strips framing ahead of
-// delivery; this helper remains the drop-loudly hook for direct
-// callers that have no crypto context. Remaining wiring: no cli or
-// PeerConfig plumbing builds a suite in production (BuildSuite +
-// SetSecuritySuite have no prod callers), the secure announce path is
-// not driven by the announce loops, and no code drives the handshake
-// from discovery or installs derived secrets into the keystore, so
-// secured mode is not reachable end to end today.
+// the suite through SetSecuritySuite, admitting only authenticated,
+// grant-covered peers while enabled and staying byte-identical while
+// unset. sedp.go sedpEndpointFields calls ExtractSecurityInfoEndian on
+// inline plus payload params with endianness threaded; SEDPIndex
+// consults the same suite through SetSecuritySuite, admitting only
+// authenticated, grant-covered remote installs and local declares
+// while enabled. backend.go dispatchRTPS resolves SEC triples and
+// SRTPS wraps before routing (authenticateSender plus origin-bound
+// open, whole datagram dropped on failure) and never strips framing
+// ahead of delivery; this helper remains the drop-loudly hook for
+// direct callers that have no crypto context. PeerConfig.Security
+// builds the suite, manager, and key store in the backend
+// constructor, the announce loops advertise security tokens, the
+// handshake driver runs from discovery, and volatile exchange
+// installs derived secrets into the keystore, so secured mode is
+// reachable end to end. Remaining exceptions are explicit: plain
+// SPDP bootstrap copies stay unprotected until authentication
+// (multicast and probes plain, route copies to authenticated peers
+// SRTPS-wrapped), discovery-protection governance still denies
+// plain SPDP outright, and plain CDR samples on protected topics
+// deny by design.
 func HandleProtectedSubmessage(r *DataReceiver, sub rtps.RawSubmessage) (bool, error) {
 	if !IsProtectedSubmessageID(sub.ID) {
 		return false, nil

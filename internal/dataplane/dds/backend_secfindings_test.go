@@ -37,7 +37,10 @@ func TestSecTripleAuthBeforeDecrypt(t *testing.T) {
 	key := bytes.Repeat([]byte{0x0c}, 32)
 	salt := bytes.Repeat([]byte{0x0d}, 32)
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0x01, 0x02}}
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 	sessionKey := mustSECSessionKey(t, key, salt, 1)
 	var origin [16]byte
 	copy(origin[:12], prefix[:])
@@ -202,7 +205,10 @@ func TestIngressRevisionSweepOpensOld(t *testing.T) {
 	}
 	backend := &Backend{cryptoStore: store}
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0x09, 0x08}}
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 	oldSession := mustSECSessionKey(t, oldKey, salt, 1)
 	wrapped, err := secWrapSubmessageWithOrigin(secKindAES256GCM, 7, 1, 3, oldSession, origin, framed)
 	if err != nil {
@@ -356,7 +362,10 @@ func gmacWrappedDataDatagram(t *testing.T, prefix [12]byte, writer rtps.EntityID
 	}
 
 	sessionKey := mustSECSessionKey(t, key, salt, 1)
-	framed := secFrameSubmessage(dataSub)
+	framed, err := secFrameSubmessage(dataSub)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 
 	wrapped, err := secWrapSubmessageWithOrigin(secKindAES256GMAC, 1, 1, 1, sessionKey, origin, framed)
 	if err != nil {
@@ -476,7 +485,12 @@ func TestDispatchGMACDiscoveryPath(t *testing.T) {
 		backend := &Backend{cryptoStore: store}
 		sessionKey := mustSECSessionKey(t, key, salt, 1)
 
-		wrapped, wrapErr := secWrapSubmessageWithOrigin(secKindAES256GMAC, 1, 1, 1, sessionKey, origin, secFrameSubmessage(inner))
+		innerFramed, frameErr := secFrameSubmessage(inner)
+		if frameErr != nil {
+			t.Fatalf("frame alive: %v", frameErr)
+		}
+
+		wrapped, wrapErr := secWrapSubmessageWithOrigin(secKindAES256GMAC, 1, 1, 1, sessionKey, origin, innerFramed)
 		if wrapErr != nil {
 			t.Fatalf("wrap alive: %v", wrapErr)
 		}
@@ -633,9 +647,18 @@ func TestSecReplaySecondOpenDropped(t *testing.T) {
 	copy(origin[:12], prefix[:])
 	copy(origin[12:16], writer[:])
 
-	first := secFrameSubmessage(subs[0])
-	second := secFrameSubmessage(subs[1])
-	third := secFrameSubmessage(subs[2])
+	first, err := secFrameSubmessage(subs[0])
+	if err != nil {
+		t.Fatalf("frame prefix: %v", err)
+	}
+	second, err := secFrameSubmessage(subs[1])
+	if err != nil {
+		t.Fatalf("frame body: %v", err)
+	}
+	third, err := secFrameSubmessage(subs[2])
+	if err != nil {
+		t.Fatalf("frame postfix: %v", err)
+	}
 
 	if _, err := backend.openSecureTripleWithOrigin(first, second, third, origin); err != nil {
 		t.Fatalf("first open: %v", err)

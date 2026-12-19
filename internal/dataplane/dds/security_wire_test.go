@@ -91,7 +91,10 @@ func TestSECTripleRoundtrip(t *testing.T) {
 
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: bytes.Repeat([]byte{0x0e}, 48)}
 
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 
 	for _, kind := range []uint32{secKindAES256GMAC, secKindAES256GCM} {
 		sessionKey := mustSECSessionKey(t, key, salt, 5)
@@ -148,7 +151,10 @@ func TestSECTripleRoundtripAES128(t *testing.T) {
 
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: bytes.Repeat([]byte{0x0e}, 48)}
 
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 
 	for _, kind := range []uint32{secKindAES128GMAC, secKindAES128GCM} {
 		full := mustSECSessionKey(t, key, salt, 5)
@@ -191,7 +197,10 @@ func TestSECTripleRejects(t *testing.T) {
 
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0x01, 0x02}}
 
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 	sessionKey := mustSECSessionKey(t, key, salt, 1)
 
 	wrapped, err := secWrapSubmessage(secKindAES256GMAC, 1, 1, 1, sessionKey, framed)

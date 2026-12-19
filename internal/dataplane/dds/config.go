@@ -22,6 +22,17 @@ type PeerConfig struct {
 	PeerAddress string
 	// Range is the discovery range for JoinDiscovery.
 	Range dataplane.DiscoveryRange
+	// Security carries DDS Security material for this backend. The zero
+	// value is disabled tolerance mode and is fully backward compatible:
+	// no material is read and no gate changes. When Enabled, backend
+	// construction builds the suite and installs the local identity
+	// before any Join, failing closed on any missing or invalid
+	// material. Each backend needs its own PeerConfig: two backends
+	// sharing one identity certificate derive the same GUID prefix and
+	// collide on the wire, so giving distinct backends distinct
+	// identities (or distinct configs) is the caller's wiring choice,
+	// not something the library can detect or repair here.
+	Security SecurityConfig
 }
 
 // DefaultPeerConfig returns a PeerConfig with localhost defaults.
@@ -58,6 +69,13 @@ func (c PeerConfig) Validate() error {
 		return fmt.Errorf("dds: unknown discovery range %v", c.Range)
 	}
 
+	if c.Security.Enabled {
+		err := c.Security.Validate()
+		if err != nil {
+			return fmt.Errorf("dds: invalid security config: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -90,7 +108,8 @@ func (c PeerConfig) ResolveDiscoveryRange() dataplane.DiscoveryRange {
 // overrides the caller value, trims the peer, and normalizes
 // DiscoveryRangeNotSet to DiscoveryRangeSystemDefault. A caller DomainID
 // above dataplane.MaxDomainID is rejected even when the environment is
-// unset.
+// unset. An enabled Security config is validated through Validate, so
+// normalization fails closed on missing identity material paths.
 func NormalizePeerConfig(cfg PeerConfig) (PeerConfig, error) {
 	err := cfg.Validate()
 	if err != nil {

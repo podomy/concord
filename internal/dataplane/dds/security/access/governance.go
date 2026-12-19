@@ -64,10 +64,14 @@ func ValidProtectionKind(kind string) bool {
 // RequiresOriginAuth reports whether governance demands origin authentication.
 //
 // SIGN_WITH_ORIGIN_AUTHENTICATION and ENCRYPT_WITH_ORIGIN_AUTHENTICATION
-// need origin identity bound into the crypto AAD, which the transform and
-// submessage paths do not wire yet. Callers fail closed on true instead
-// of silently downgrading to plain SIGN or ENCRYPT. A nil topic rule
-// checks domain channels only.
+// need origin identity bound into the crypto AAD. The backend now
+// wires that binding for every sealed path (per-submessage SEC
+// triples and whole-message SRTPS both seal with originAAD over the
+// sender GUID), so the suite admission and transform checks treat
+// origin variants as satisfiable by the origin-bound GMAC and GCM
+// kinds instead of denying them outright. This detector still
+// reports the demand for callers that need to know origin binding is
+// required. A nil topic rule checks domain channels only.
 func RequiresOriginAuth(rule *DomainRule, topicRule *TopicRule) bool {
 	if rule == nil {
 		return false

@@ -89,6 +89,22 @@ func (e *KeyExchange) HasKx(destination [16]byte) bool {
 	return ok
 }
 
+// Delete drops the Kx seal session for destination, if any.
+//
+// It is the eviction counterpart to EstablishKx: handshake reset and
+// participant eviction call it so no sealing key outlives the
+// authentication that derived it. Unknown destinations and a nil
+// exchange are no-ops, so eviction stays safe before any session
+// exists.
+func (e *KeyExchange) Delete(destination [16]byte) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.kx, destination)
+}
+
 // CreateSealedLocalTokens builds and Kx-seals one volatile envelope.
 //
 // It wraps CreateLocalTokens then SealVolatile; missing authentication

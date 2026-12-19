@@ -697,67 +697,101 @@ func TestAuditBlanketDenyRefusesJoin(t *testing.T) {
 	}
 }
 
-// TestAuditOriginAuthKindsRefuseJoinAndMatch pins fail-closed origin kinds.
+// TestAuditOriginAuthKindsAdmittedWhenSatisfied pins origin-kind
+// admission through the transform gate.
 //
-// Governance demanding SIGN_WITH_ORIGIN_AUTHENTICATION or
-// ENCRYPT_WITH_ORIGIN_AUTHENTICATION must refuse admission instead of
-// silently downgrading to plain SIGN or ENCRYPT, until origin identity
-// is bound into the crypto AAD.
-func TestAuditOriginAuthKindsRefuseJoinAndMatch(t *testing.T) {
+// Backend seals always origin-bind, so governance demanding
+// SIGN_WITH_ORIGIN_AUTHENTICATION or
+// ENCRYPT_WITH_ORIGIN_AUTHENTICATION admits an authenticated,
+// grant-covered peer exactly like its base kind when the allow list
+// carries an AES-GCM transform. Without a listed transform the same
+// governance still refuses join, endpoint, and local create.
+func TestAuditOriginAuthKindsAdmittedWhenSatisfied(t *testing.T) {
 	t.Parallel()
 
 	ca, caKey, caPEM := auditCA(t, "audit-origin-ca")
 	_, _, localPEM := auditLeaf(t, ca, caKey, "local", 80)
 	_, _, peerPEM := auditLeaf(t, ca, caKey, "peer", 81)
 
-	rule := `<domain_rule><domains><id>0</id></domains>` +
-		`<allow_unauthenticated_participants>false</allow_unauthenticated_participants>` +
-		`<enable_join_access_control>true</enable_join_access_control>` +
-		`<discovery_protection_kind>SIGN_WITH_ORIGIN_AUTHENTICATION</discovery_protection_kind>` +
-		`<liveliness_protection_kind>SIGN</liveliness_protection_kind>` +
-		`<rtps_protection_kind>SIGN</rtps_protection_kind>` +
-		`<allowed_crypto_algorithms><algorithm>ECDHE-CEUM+P256</algorithm><algorithm>AES256+GCM</algorithm></allowed_crypto_algorithms>` +
-		`<topic_access_rules><topic_rule>` +
-		`<topic_expression>rt/chatter</topic_expression>` +
-		`<enable_discovery_protection>true</enable_discovery_protection>` +
-		`<enable_liveliness_protection>true</enable_liveliness_protection>` +
-		`<enable_read_access_control>true</enable_read_access_control>` +
-		`<enable_write_access_control>true</enable_write_access_control>` +
-		`<metadata_protection_kind>SIGN</metadata_protection_kind>` +
-		`<data_protection_kind>ENCRYPT_WITH_ORIGIN_AUTHENTICATION</data_protection_kind>` +
-		`</topic_rule></topic_access_rules></domain_rule>`
-	gov := []byte(`<dds><domain_access_rules>` + rule + `</domain_access_rules></dds>`)
-
-	govSigned, err := access.SignEnvelope(gov, ca, caKey)
-	if err != nil {
-		t.Fatalf("sign governance: %v", err)
-	}
-
 	permsSigned, err := access.SignEnvelope(auditPermissions(), ca, caKey)
 	if err != nil {
 		t.Fatalf("sign permissions: %v", err)
 	}
 
-	suite := auditSuiteSigned(t, localPEM, govSigned, permsSigned, &auditSuiteOptions{permissionsCA: caPEM})
+	buildSuite := func(listed bool) *Suite {
+		t.Helper()
 
-	err = suite.AuthenticatePeer("audit-peer", peerPEM)
+		gcm := ""
+
+		if listed {
+			gcm = `<algorithm>AES256+GCM</algorithm>`
+		}
+
+		rule := `<domain_rule><domains><id>0</id></domains>` +
+			`<allow_unauthenticated_participants>false</allow_unauthenticated_participants>` +
+			`<enable_join_access_control>true</enable_join_access_control>` +
+			`<discovery_protection_kind>SIGN_WITH_ORIGIN_AUTHENTICATION</discovery_protection_kind>` +
+			`<liveliness_protection_kind>SIGN</liveliness_protection_kind>` +
+			`<rtps_protection_kind>SIGN</rtps_protection_kind>` +
+			`<allowed_crypto_algorithms><algorithm>ECDHE-CEUM+P256</algorithm>` + gcm + `</allowed_crypto_algorithms>` +
+			`<topic_access_rules><topic_rule>` +
+			`<topic_expression>rt/chatter</topic_expression>` +
+			`<enable_discovery_protection>true</enable_discovery_protection>` +
+			`<enable_liveliness_protection>true</enable_liveliness_protection>` +
+			`<enable_read_access_control>true</enable_read_access_control>` +
+			`<enable_write_access_control>true</enable_write_access_control>` +
+			`<metadata_protection_kind>SIGN</metadata_protection_kind>` +
+			`<data_protection_kind>ENCRYPT_WITH_ORIGIN_AUTHENTICATION</data_protection_kind>` +
+			`</topic_rule></topic_access_rules></domain_rule>`
+		gov := []byte(`<dds><domain_access_rules>` + rule + `</domain_access_rules></dds>`)
+
+		govSigned, err := access.SignEnvelope(gov, ca, caKey)
+		if err != nil {
+			t.Fatalf("sign governance: %v", err)
+		}
+
+		suite := auditSuiteSigned(t, localPEM, govSigned, permsSigned, &auditSuiteOptions{permissionsCA: caPEM})
+
+		err = suite.AuthenticatePeer("audit-peer", peerPEM)
+		if err != nil {
+			t.Fatalf("authenticate peer: %v", err)
+		}
+
+		return suite
+	}
+
+	listed := buildSuite(true)
+
+	err = listed.CheckRemoteParticipant(auditPeerDescriptor(0))
 	if err != nil {
-		t.Fatalf("authenticate peer: %v", err)
+		t.Fatalf("origin governance with listed AES-GCM must admit participant: %v", err)
 	}
 
-	err = suite.CheckRemoteParticipant(auditPeerDescriptor(0))
-	if !errors.Is(err, ErrNotAllowedBySecurity) {
-		t.Fatalf("origin discovery kind must refuse join, got %v", err)
+	err = listed.CheckRemoteEndpoint(auditPeerDescriptor(0), "rt/chatter", false)
+	if err != nil {
+		t.Fatalf("origin governance with listed AES-GCM must admit endpoint: %v", err)
 	}
 
-	err = suite.CheckRemoteEndpoint(auditPeerDescriptor(0), "rt/chatter", false)
-	if !errors.Is(err, ErrNotAllowedBySecurity) {
-		t.Fatalf("origin data kind must refuse endpoint, got %v", err)
+	err = listed.CheckCreateEndpoint("local-participant", "rt/chatter", false)
+	if err != nil {
+		t.Fatalf("origin governance with listed AES-GCM must admit local create: %v", err)
 	}
 
-	err = suite.CheckCreateEndpoint("local-participant", "rt/chatter", false)
+	unlisted := buildSuite(false)
+
+	err = unlisted.CheckRemoteParticipant(auditPeerDescriptor(0))
 	if !errors.Is(err, ErrNotAllowedBySecurity) {
-		t.Fatalf("origin data kind must refuse local create, got %v", err)
+		t.Fatalf("origin governance without listed transform must refuse join, got %v", err)
+	}
+
+	err = unlisted.CheckRemoteEndpoint(auditPeerDescriptor(0), "rt/chatter", false)
+	if !errors.Is(err, ErrNotAllowedBySecurity) {
+		t.Fatalf("origin governance without listed transform must refuse endpoint, got %v", err)
+	}
+
+	err = unlisted.CheckCreateEndpoint("local-participant", "rt/chatter", false)
+	if !errors.Is(err, ErrNotAllowedBySecurity) {
+		t.Fatalf("origin governance without listed transform must refuse local create, got %v", err)
 	}
 }
 
@@ -1104,7 +1138,19 @@ func TestAuditTransformKindInterfaceacc8(t *testing.T) {
 		RTPSProtection:       access.ProtectionNone,
 		AllowedAlgorithms:    []string{"AES256+GCM"},
 	}
-	if transformKindSatisfiesGovernanceacc8(origin, nil) {
-		t.Fatalf("origin auth without AAD wiring must fail closed")
+	// Origin-bound sealing is wired in the backend (originAAD), so an
+	// origin variant satisfies like its base kind when the transform
+	// family is listed; without a listing it still fails closed.
+	if !transformKindSatisfiesGovernanceacc8(origin, nil) {
+		t.Fatalf("origin auth with AAD wiring plus AES-GCM listing must satisfy")
+	}
+
+	originUnlisted := &access.DomainRule{
+		DiscoveryProtection:  access.ProtectionSignWithOrigin,
+		LivelinessProtection: access.ProtectionNone,
+		RTPSProtection:       access.ProtectionNone,
+	}
+	if transformKindSatisfiesGovernanceacc8(originUnlisted, nil) {
+		t.Fatalf("origin auth without AES-GCM allow-list must fail closed")
 	}
 }

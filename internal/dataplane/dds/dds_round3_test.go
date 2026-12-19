@@ -121,13 +121,19 @@ func r3Governance() []byte {
 
 // r3Permissions returns grants for the local and peer subjects.
 func r3Permissions() []byte {
+	return r3PermissionsForTopic("rt/chatter")
+}
+
+// r3PermissionsForTopic returns grants for the local and peer
+// subjects over one topic expression.
+func r3PermissionsForTopic(topic string) []byte {
 	before := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	after := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
 
 	grant := func(name, subject string) string {
 		return `<grant name="` + name + `"><subject_name>` + subject + `</subject_name>` +
 			`<validity><not_before>` + before + `</not_before><not_after>` + after + `</not_after></validity>` +
-			`<allow_rule><domains><id>0</id></domains><topics><topic>rt/chatter</topic></topics></allow_rule>` +
+			`<allow_rule><domains><id>0</id></domains><topics><topic>` + topic + `</topic></topics></allow_rule>` +
 			`</grant>`
 	}
 
@@ -238,7 +244,7 @@ func r3SecureBackend(t *testing.T, suite *ddssecurity.Suite, prefix [12]byte) (*
 // prefix drop whole-datagram in a secure-enabled backend, while
 // tolerance mode still passes them and signed legit traffic passes.
 //
-//nolint:cyclop // each channel (DATA, SPDP, SEDP, ParticipantMessage, signed) asserts secure-drop plus tolerance-pass in one flow
+//nolint:cyclop,gocognit // each channel (DATA, SPDP, SEDP, ParticipantMessage, signed) asserts secure-drop plus tolerance-pass in one flow
 func TestRound3PlainSpoofDroppedInSecureMode(t *testing.T) {
 	t.Parallel()
 
@@ -353,14 +359,51 @@ func TestRound3PlainSpoofDroppedInSecureMode(t *testing.T) {
 		t.Fatalf("tolerance ParticipantMessage state = %v, want expired-noted assert seen", state)
 	}
 
-	// Legit signed DATA under the same secure backend passes: the
-	// SEC-opened sub is exempt from plain governance.
+	// Legit sealed DATA under the same secure backend passes: the
+	// SEC-opened sub is exempt from plain governance. The topic
+	// governance is ENCRYPT, so the legit seal uses a GCM wire
+	// kind; a GMAC seal under ENCRYPT drops at the wire-kind gate.
 	signed := mustGMACDispatchBackend(t, prefix, writerEntity)
 	signed.secSuite = suite
 	signed.domainID = 0
 	signed.sedp = secure.sedp
 
-	signedMsg := gmacWrappedDataDatagram(t, prefix, writerEntity, "legit-signed", false)
+	signedDataSub, err := rtps.Data{
+		WriterID:       writerEntity,
+		SequenceNumber: 7,
+		Payload:        []byte("legit-signed"),
+	}.Submessage(true)
+	if err != nil {
+		t.Fatalf("signed data sub: %v", err)
+	}
+	signedFramed, err := secFrameSubmessage(signedDataSub)
+	if err != nil {
+		t.Fatalf("frame signed data: %v", err)
+	}
+	var signedOrigin [16]byte
+	copy(signedOrigin[:12], prefix[:])
+	copy(signedOrigin[12:16], writerEntity[:])
+	signedKey := mustSECSessionKey(t, bytes.Repeat([]byte{0x0c}, 32), bytes.Repeat([]byte{0x0d}, 32), 1)
+	signedWrapped, err := secWrapSubmessageWithOrigin(secKindAES256GCM, 1, 1, 1, signedKey, signedOrigin, signedFramed)
+	if err != nil {
+		t.Fatalf("wrap signed data: %v", err)
+	}
+	sFirst, sSecond, sThird, err := secSplitTriple(signedWrapped)
+	if err != nil {
+		t.Fatalf("split signed triple: %v", err)
+	}
+	signedRaws := make([]rtps.RawSubmessage, 0, 3)
+	for _, part := range [][]byte{sFirst, sSecond, sThird} {
+		raw, err := framedBytesToRaw(part)
+		if err != nil {
+			t.Fatalf("signed triple raw: %v", err)
+		}
+		signedRaws = append(signedRaws, raw)
+	}
+	signedMsg, err := rtps.EncodeMessage(header, signedRaws)
+	if err != nil {
+		t.Fatalf("encode signed data: %v", err)
+	}
 	signedCh := make(chan dataItem, 4)
 	signed.dispatchRTPS(context.Background(), signedMsg, make(chan []byte, 1), make(chan []byte, 1), signedCh)
 	if len(signedCh) != 1 {
@@ -725,7 +768,10 @@ func r3RekeySameSuffixOpens(t *testing.T, origin [16]byte) {
 
 	secBackend := &Backend{cryptoStore: store}
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0x09, 0x08}}
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 
 	openWith := func(master []byte) error {
 		sessionKey := mustSECSessionKey(t, master, salt, 1)

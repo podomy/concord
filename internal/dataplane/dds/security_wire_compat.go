@@ -343,7 +343,10 @@ func secWrapSubmessage(kind, transformID, session uint32, suffix uint64, session
 	binary.BigEndian.PutUint64(iv[4:12], suffix)
 
 	prefix := secEncodePrefix(secPrefix{kind: kind, transformID: transformID, session: session, iv: iv})
-	prefixAAD := secFrameSubmessage(prefix)
+	prefixAAD, err := secFrameSubmessage(prefix)
+	if err != nil {
+		return nil, err
+	}
 
 	var body rtps.RawSubmessage
 
@@ -371,7 +374,7 @@ func secWrapSubmessage(kind, transformID, session uint32, suffix uint64, session
 			return nil, err
 		}
 
-		return secJoinTriple(prefix, body, postfix), nil
+		return secJoinTriple(prefix, body, postfix)
 	}
 
 	tag, err := secGMACTag(sessionKey, iv[:], inner, prefixAAD)
@@ -390,7 +393,7 @@ func secWrapSubmessage(kind, transformID, session uint32, suffix uint64, session
 		return nil, err
 	}
 
-	return secJoinTriple(prefix, body, postfix), nil
+	return secJoinTriple(prefix, body, postfix)
 }
 
 // secUnwrapSplit verifies and opens one split SEC triple.
@@ -510,25 +513,44 @@ func secVerifySignedBody(prefix secPrefix, bodyRaw, sessionKey, tag, aad []byte)
 }
 
 // secJoinTriple frames prefix plus body plus postfix submessages.
-func secJoinTriple(prefix, body, postfix rtps.RawSubmessage) []byte {
-	out := append([]byte(nil), secFrameSubmessage(prefix)...)
-	out = append(out, secFrameSubmessage(body)...)
-	out = append(out, secFrameSubmessage(postfix)...)
+//
+// It fails closed when any part exceeds the uint16 submessage length
+// field instead of silently truncating the length and corrupting the
+// framed stream.
+func secJoinTriple(prefix, body, postfix rtps.RawSubmessage) ([]byte, error) {
+	out := []byte{}
 
-	return out
+	for _, part := range []rtps.RawSubmessage{prefix, body, postfix} {
+		framed, err := secFrameSubmessage(part)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, framed...)
+	}
+
+	return out, nil
 }
 
 // secFrameSubmessage renders one submessage with its 4 byte header.
-func secFrameSubmessage(sub rtps.RawSubmessage) []byte {
+//
+// Bodies longer than MaxUint16 cannot be framed: the length field
+// would truncate and corrupt every following submessage, so it
+// reports an error instead of silently wrapping. Callers propagate
+// the error so oversize sealed payloads fail loud before any send.
+func secFrameSubmessage(sub rtps.RawSubmessage) ([]byte, error) {
+	if len(sub.Body) > int(^uint16(0)) {
+		return nil, fmt.Errorf("dds: submessage body %d above uint16 framing cap: %w", len(sub.Body), ErrSecuredTransformUnavailable)
+	}
+
 	out := []byte{sub.ID, sub.Flags, 0x00, 0x00}
 
 	if sub.Flags&rtps.FlagLittleEndian != 0 {
-		binary.LittleEndian.PutUint16(out[2:4], uint16(len(sub.Body))) //nolint:gosec // G115: bodies bounded by submessage cap
+		binary.LittleEndian.PutUint16(out[2:4], uint16(len(sub.Body))) //nolint:gosec // G115: length checked against MaxUint16 above
 	} else {
-		binary.BigEndian.PutUint16(out[2:4], uint16(len(sub.Body))) //nolint:gosec // G115: bodies bounded by submessage cap
+		binary.BigEndian.PutUint16(out[2:4], uint16(len(sub.Body))) //nolint:gosec // G115: length checked against MaxUint16 above
 	}
 
-	return append(out, sub.Body...)
+	return append(out, sub.Body...), nil
 }
 
 // secUnwrapTriple verifies and opens one SEC triple.
@@ -666,7 +688,7 @@ func secUnwrapSplitWithOrigin(prefixRaw, bodyRaw, postfixRaw []byte, origin [16]
 		return nil, err
 	}
 
-	aad := originAAD(origin, prefixRaw, nil)
+	aad := originAAD(origin, prefixRaw)
 
 	if secKindEncrypts(prefix.kind) {
 		return secOpenEncryptedBody(prefix, bodyRaw, sessionKey, tag, aad)
@@ -695,4 +717,248 @@ func secUnwrapTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []byte, origin [16
 	}
 
 	return secUnwrapSplitWithOrigin(prefixRaw, bodyRaw, postfixRaw, origin, lookup)
+}
+
+// SRTPS whole-message protection per 9.5.3 and 10.5.3.2.
+//
+// SRTPS mirrors the SEC triple framing at message scope: the wire
+// carries SRTPS_PREFIX (0x33) plus a body plus SRTPS_POSTFIX (0x34)
+// after the plain 20 byte RTPS header. GMAC kinds authenticate the
+// framed submessage region between prefix and postfix verbatim;
+// GCM kinds encrypt that region into one SEC_BODY submessage, the
+// same body encoding secWrapSubmessageWithOrigin uses per submessage.
+// The AAD construction mirrors the DATA triple exactly: origin-bound
+// via originAAD with the framed SRTPS_PREFIX as header bytes, where
+// the origin is the 16 byte participant GUID (header prefix plus
+// participant entity), never body bytes. Session keys derive through
+// crypto.DeriveSessionKey and suffixes stay unique per session via
+// KeyStore.AllocateSuffix in the backend egress path.
+
+// secEncodeSRTPSPrefix renders one SRTPS_PREFIX submessage.
+func secEncodeSRTPSPrefix(prefix secPrefix) rtps.RawSubmessage {
+	var content [secPrefixContentLen]byte
+
+	binary.BigEndian.PutUint32(content[0:4], prefix.kind)
+	binary.BigEndian.PutUint32(content[4:8], prefix.transformID)
+	copy(content[8:20], prefix.iv[:])
+
+	return rtps.RawSubmessage{ID: SecuredSubmessageSRTPSPrefix, Flags: rtps.FlagLittleEndian, Body: append([]byte(nil), content[:]...)}
+}
+
+// secEncodeSRTPSPostfix renders one SRTPS_POSTFIX submessage with an empty MAC list.
+func secEncodeSRTPSPostfix(tag []byte) (rtps.RawSubmessage, error) {
+	if len(tag) != secTagLen {
+		return rtps.RawSubmessage{}, fmt.Errorf("dds: srtps tag need %d have %d: %w", secTagLen, len(tag), ErrSecuredTransformUnavailable)
+	}
+
+	content := make([]byte, 0, secPostfixContentLen)
+	content = append(content, tag...)
+	content = append(content, 0x00, 0x00, 0x00, 0x00)
+
+	return rtps.RawSubmessage{ID: SecuredSubmessageSRTPSPostfix, Flags: rtps.FlagLittleEndian, Body: content}, nil
+}
+
+// secIsSRTPSWrapped reports whether subs carries one whole-message SRTPS wrap.
+//
+// The wrap must open at the first submessage and close at the last;
+// any other placement is malformed framing the caller drops whole.
+func secIsSRTPSWrapped(subs []rtps.RawSubmessage) bool {
+	if len(subs) < 2 {
+		return false
+	}
+
+	return subs[0].ID == SecuredSubmessageSRTPSPrefix && subs[len(subs)-1].ID == SecuredSubmessageSRTPSPostfix
+}
+
+// secConcatFramedSubs concatenates framed bytes for subs in order.
+//
+// It rebuilds the post-header region bytes from parsed submessages
+// for GMAC verification. DecodeMessage bodies are exact-length with
+// no inter-submessage padding, so the concatenation reproduces the
+// sender region for datagrams framed without zero-length tails.
+func secConcatFramedSubs(subs []rtps.RawSubmessage) ([]byte, error) {
+	out := make([]byte, 0, len(subs)*secIVLen)
+
+	for i := range subs {
+		framed, err := secFrameSubmessage(subs[i])
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, framed...)
+	}
+
+	return out, nil
+}
+
+// secWrapSRTPSMessage seals one post-header submessage region as an SRTPS message.
+//
+// inner is the framed submessage region after the 20 byte RTPS
+// header. The result is the replacement region: SRTPS_PREFIX plus
+// body plus SRTPS_POSTFIX. GMAC kinds keep inner verbatim under a
+// tag; GCM kinds encrypt inner into one SEC_BODY. AAD mirrors the
+// DATA triple: originAAD(origin, framed SRTPS_PREFIX).
+func secWrapSRTPSMessage(kind, transformID, session uint32, suffix uint64, sessionKey []byte, origin [16]byte, inner []byte) ([]byte, error) {
+	keySize, err := secKindKeySize(kind)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(sessionKey) != keySize {
+		return nil, fmt.Errorf("dds: srtps session key need %d have %d: %w", keySize, len(sessionKey), ErrSecuredTransformUnavailable)
+	}
+
+	var iv [secIVLen]byte
+
+	binary.BigEndian.PutUint32(iv[0:4], session)
+	binary.BigEndian.PutUint64(iv[4:12], suffix)
+
+	prefix := secEncodeSRTPSPrefix(secPrefix{kind: kind, transformID: transformID, session: session, iv: iv})
+
+	prefixFramed, err := secFrameSubmessage(prefix)
+	if err != nil {
+		return nil, err
+	}
+
+	aad := originAAD(origin, prefixFramed)
+
+	if secKindEncrypts(kind) {
+		return secWrapSRTPSEncrypted(prefixFramed, iv, sessionKey, aad, inner)
+	}
+
+	tag, err := secGMACTag(sessionKey, iv[:], inner, aad)
+	if err != nil {
+		return nil, err
+	}
+
+	postfix, err := secEncodeSRTPSPostfix(tag)
+	if err != nil {
+		return nil, err
+	}
+
+	postfixFramed, err := secFrameSubmessage(postfix)
+	if err != nil {
+		return nil, err
+	}
+
+	out := append([]byte(nil), prefixFramed...)
+	out = append(out, inner...)
+	out = append(out, postfixFramed...)
+
+	return out, nil
+}
+
+// secWrapSRTPSEncrypted seals one SRTPS region under a GCM kind.
+//
+// It encrypts inner into one SEC_BODY between the framed prefix and
+// a postfix carrying the GCM tag, mirroring the encrypted branch of
+// secWrapSubmessageWithOrigin at whole-message scope.
+func secWrapSRTPSEncrypted(prefixFramed []byte, iv [secIVLen]byte, sessionKey, aad, inner []byte) ([]byte, error) {
+	block, err := newAESCipher(sessionKey)
+	if err != nil {
+		return nil, err
+	}
+
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("dds: srtps gcm: %w", err)
+	}
+
+	ciphertext := gcm.Seal(nil, iv[:], inner, aad)
+	overhead := gcm.Overhead()
+
+	tag := append([]byte(nil), ciphertext[len(ciphertext)-overhead:]...)
+	ciphertext = ciphertext[:len(ciphertext)-overhead]
+
+	postfix, err := secEncodeSRTPSPostfix(tag)
+	if err != nil {
+		return nil, err
+	}
+
+	bodyFramed, err := secFrameSubmessage(secEncodeBody(ciphertext))
+	if err != nil {
+		return nil, err
+	}
+
+	postfixFramed, err := secFrameSubmessage(postfix)
+	if err != nil {
+		return nil, err
+	}
+
+	out := append([]byte(nil), prefixFramed...)
+	out = append(out, bodyFramed...)
+	out = append(out, postfixFramed...)
+
+	return out, nil
+}
+
+// secUnwrapSRTPSMessage verifies and opens one SRTPS wrap with origin-bound AAD.
+//
+// prefixRaw and postfixRaw carry the framed SRTPS_PREFIX and
+// SRTPS_POSTFIX submessages; bodyRaw carries the framed middle
+// region (the verbatim inner subs for GMAC, or one framed SEC_BODY
+// for GCM). It returns the inner post-header region bytes. lookup
+// resolves the master key and salt for one transform id and session.
+func secUnwrapSRTPSMessage(prefixRaw, bodyRaw, postfixRaw []byte, origin [16]byte, lookup func(transformID, session uint32) (key, salt []byte, err error)) ([]byte, error) {
+	if len(prefixRaw) < 4 || prefixRaw[0] != SecuredSubmessageSRTPSPrefix {
+		return nil, fmt.Errorf("dds: srtps unwrap needs SRTPS_PREFIX: %w", ErrSecuredTransformUnavailable)
+	}
+
+	if len(postfixRaw) < 4 || postfixRaw[0] != SecuredSubmessageSRTPSPostfix {
+		return nil, fmt.Errorf("dds: srtps unwrap needs SRTPS_POSTFIX: %w", ErrSecuredTransformUnavailable)
+	}
+
+	prefixBody, err := secSubmessageBody(prefixRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	prefix, err := secParsePrefix(prefixBody)
+	if err != nil {
+		return nil, err
+	}
+
+	postfixBody, err := secSRTPSPostfixBody(postfixRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	sessionKey, tag, err := secSessionMaterials(prefix, postfixBody, lookup)
+	if err != nil {
+		return nil, err
+	}
+
+	aad := originAAD(origin, prefixRaw)
+
+	if secKindEncrypts(prefix.kind) {
+		return secOpenEncryptedBody(prefix, bodyRaw, sessionKey, tag, aad)
+	}
+
+	err = secVerifyGMAC(sessionKey, prefix.iv[:], bodyRaw, tag, aad)
+	if err != nil {
+		return nil, err
+	}
+
+	return append([]byte(nil), bodyRaw...), nil
+}
+
+// secSRTPSPostfixBody parses and validates one framed SRTPS_POSTFIX body.
+//
+// It mirrors the SEC_POSTFIX checks in secUnwrapSplitWithOrigin:
+// exact content length and an empty receiver MAC list.
+func secSRTPSPostfixBody(postfixRaw []byte) ([]byte, error) {
+	postfixBody, err := secSubmessageBody(postfixRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(postfixBody) != secPostfixContentLen {
+		return nil, fmt.Errorf("dds: srtps postfix need %d have %d: %w", secPostfixContentLen, len(postfixBody), ErrSecuredTransformUnavailable)
+	}
+
+	if binary.BigEndian.Uint32(postfixBody[secTagLen:secTagLen+4]) != 0 {
+		return nil, fmt.Errorf("dds: srtps receiver macs unsupported: %w", ErrSecuredTransformUnavailable)
+	}
+
+	return postfixBody, nil
 }

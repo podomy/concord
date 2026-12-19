@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"slices"
@@ -2546,7 +2547,13 @@ func (t *RemoteTable) spdpCheckSecurityLocked(ann Announcement) error {
 // Identity is the hex participant prefix. Class follows the parsed
 // security posture: no markers means unsecured, hard-require properties
 // mean crypto, and anything else means compatible-unknown. Properties,
-// domain, and tag pass through untouched; the suite decides.
+// domain, and tag pass through untouched except the key-exchange algorithm
+// injection below; the suite decides.
+//
+// The injection mirrors authorizeRemoteParticipant: secure announces carry
+// no property list, so without it the descriptor presents no algorithm and
+// the suite algorithm gate refuses every secure peer. The governance
+// spelling (not the token spelling) is presented via governanceKAgreeName.
 func spdpPeerDescriptor(ann Announcement) ddssecurity.PeerDescriptor {
 	var class ddssecurity.PeerClass
 
@@ -2561,10 +2568,20 @@ func spdpPeerDescriptor(ann Announcement) ddssecurity.PeerDescriptor {
 		class = ddssecurity.PeerUnsecured
 	}
 
+	properties := make(map[string]string, len(ann.Security.Properties)+1)
+	maps.Copy(properties, ann.Security.Properties)
+
+	if ann.Security.IdentityCAAlgo != "" {
+		_, seen := properties[ddssecurity.PropKeyExchangeAlgorithm]
+		if !seen {
+			properties[ddssecurity.PropKeyExchangeAlgorithm] = governanceKAgreeName(ann.Security.IdentityCAAlgo)
+		}
+	}
+
 	return ddssecurity.PeerDescriptor{
 		Identity:   hex.EncodeToString(ann.GUID.Prefix[:]),
 		Class:      class,
-		Properties: ann.Security.Properties,
+		Properties: properties,
 		DomainID:   ann.DomainID,
 		Tag:        ann.DomainTag,
 	}

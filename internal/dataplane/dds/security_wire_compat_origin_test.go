@@ -21,7 +21,10 @@ func TestSecOriginBoundRoundtrip(t *testing.T) {
 	key := bytes.Repeat([]byte{0x0c}, 32)
 	salt := bytes.Repeat([]byte{0x0d}, 32)
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: bytes.Repeat([]byte{0x0e}, 48)}
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 
 	var origin [16]byte
 	origin[0] = 0xA1
@@ -73,7 +76,10 @@ func TestSecPrefixOnlyCrossVerifyFails(t *testing.T) {
 	key := bytes.Repeat([]byte{0x0c}, 32)
 	salt := bytes.Repeat([]byte{0x0d}, 32)
 	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0x01, 0x02}}
-	framed := secFrameSubmessage(inner)
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
 	sessionKey := mustSECSessionKey(t, key, salt, 1)
 
 	for _, kind := range []uint32{secKindAES256GMAC, secKindAES256GCM} {
@@ -111,6 +117,44 @@ func TestSecOriginBoundKeystoreRoundtrip(t *testing.T) {
 	var origin [16]byte
 	origin[0] = 0xC3
 
+	store, session, suffix, sessionKey := originBoundKeystoreSession(t, origin)
+	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0xDE, 0xAD, 0xBE, 0xEF}}
+	framed, err := secFrameSubmessage(inner)
+	if err != nil {
+		t.Fatalf("frame submessage: %v", err)
+	}
+	sealed, err := sealFramedWithOrigin(secKindAES128GCM, 1, session, suffix, sessionKey, origin, framed)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	first, second, third, err := secSplitTriple(sealed)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+	opened, err := secUnwrapTripleWithOrigin(first, second, third, origin, func(transformID, session uint32) ([]byte, []byte, error) {
+		rev, ok := store.LatestRevision(origin, transformID)
+		if !ok {
+			t.Fatalf("latest revision missing")
+		}
+		r, err := store.Lookup(origin, transformID, rev)
+		if err != nil {
+			t.Fatalf("lookup open: %v", err)
+		}
+		return r.SenderKey, r.Salt, nil
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if !bytes.Equal(opened, framed) {
+		t.Fatalf("keystore roundtrip mismatch")
+	}
+}
+
+// originBoundKeystoreSession stores one master record for origin and
+// derives the truncated session key for the seal in the roundtrip test.
+func originBoundKeystoreSession(t *testing.T, origin [16]byte) (*crypto.KeyStore, uint32, uint64, []byte) {
+	t.Helper()
+
 	store := crypto.NewKeyStore()
 	masterKey := bytes.Repeat([]byte{0x0b}, 16)
 	masterSalt := bytes.Repeat([]byte{0x0d}, 32)
@@ -141,31 +185,6 @@ func TestSecOriginBoundKeystoreRoundtrip(t *testing.T) {
 	if len(sessionKey) > 16 {
 		sessionKey = sessionKey[:16]
 	}
-	inner := rtps.RawSubmessage{ID: rtps.SubmessageData, Flags: rtps.FlagLittleEndian, Body: []byte{0xDE, 0xAD, 0xBE, 0xEF}}
-	framed := secFrameSubmessage(inner)
-	sealed, err := sealFramedWithOrigin(secKindAES128GCM, 1, session, suffix, sessionKey, origin, framed)
-	if err != nil {
-		t.Fatalf("seal: %v", err)
-	}
-	first, second, third, err := secSplitTriple(sealed)
-	if err != nil {
-		t.Fatalf("split: %v", err)
-	}
-	opened, err := secUnwrapTripleWithOrigin(first, second, third, origin, func(transformID, session uint32) ([]byte, []byte, error) {
-		rev, ok := store.LatestRevision(origin, transformID)
-		if !ok {
-			t.Fatalf("latest revision missing")
-		}
-		r, err := store.Lookup(origin, transformID, rev)
-		if err != nil {
-			t.Fatalf("lookup open: %v", err)
-		}
-		return r.SenderKey, r.Salt, nil
-	})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if !bytes.Equal(opened, framed) {
-		t.Fatalf("keystore roundtrip mismatch")
-	}
+
+	return store, session, suffix, sessionKey
 }

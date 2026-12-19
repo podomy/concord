@@ -27,6 +27,7 @@ import (
 	"github.com/podomy/concord/internal/dataplane/dds/security/access"
 	"github.com/podomy/concord/internal/dataplane/dds/security/auth"
 	"github.com/podomy/concord/internal/dataplane/dds/security/crypto"
+	"github.com/podomy/concord/internal/dataplane/dds/security/tokens"
 )
 
 // Default announcement intervals for discovery loops.
@@ -439,6 +440,10 @@ type Backend struct {
 	// secReplayFloor records the highest opened session per stream;
 	// older sessions replay a rolled-over epoch and refuse.
 	secReplayFloor map[secReplayStream]uint32
+	// secureHS drives the stateless handshake bootstrap plus volatile key
+	// exchange, nil until the first secure bootstrap (see
+	// secure_handshake.go). Guarded by mu.
+	secureHS *secureHandshakeDriver
 }
 
 // secReplayKey names one claimed SEC nonce.
@@ -493,6 +498,13 @@ func NewBackend(cfg PeerConfig) (*Backend, error) {
 }
 
 // NewBackendWithClock validates the config and returns a Backend with a clock.
+//
+// When cfg.Security is enabled, construction also builds the security
+// suite, creates the handshake manager and key store, installs them
+// through SetSecuritySuite, and installs the local identity from the
+// configured files, all before any Join can run. Every step fails
+// closed with a wrapped error: no half-secured backend escapes.
+// Disabled security keeps the plain tolerance construction exactly.
 func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 	if clock == nil {
 		return nil, errors.New("dds: clock is nil") //nolint:wrapcheck // new error, nothing to wrap
@@ -516,7 +528,7 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 		hosts[legacyHost] = struct{}{}
 	}
 
-	return &Backend{
+	backend := &Backend{
 		cfg:             normed,
 		domainID:        normed.DomainID,
 		lastGen:         make(map[string]uint64),
@@ -531,7 +543,61 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 		legacyPeerHost:  legacyHost,
 		rtpsSeq:         FirstSequenceNumber,
 		rtpsSeqByWriter: make(map[WriterGUID]uint64),
-	}, nil
+	}
+
+	if normed.Security.Enabled {
+		err = installSecureConstruction(backend, normed)
+		if err != nil {
+			return nil, fmt.Errorf("dds: secure construction: %w", err)
+		}
+	}
+
+	return backend, nil
+}
+
+// installSecureConstruction wires enabled security into a fresh backend.
+//
+// The caller holds no lock and the backend has not joined: the suite,
+// handshake manager, and key store are installed first, then the
+// identity files are loaded and installed, so Join always sees the
+// finished secure state. The manager localID is an inert label today
+// (only its LocalID accessor reads it; the certificate binds the wire
+// GUID), so a stable domain-derived string is used for observability
+// rather than pretending it is a security identity. Any step fails
+// closed and the caller discards the backend.
+func installSecureConstruction(backend *Backend, cfg PeerConfig) error {
+	suite, err := cfg.Security.BuildSuite()
+	if err != nil {
+		return fmt.Errorf("dds: build security suite: %w", err)
+	}
+
+	authenticator, err := auth.NewAuthenticator(auth.KAgreeP256)
+	if err != nil {
+		return fmt.Errorf("dds: secure authenticator: %w", err)
+	}
+
+	localID := fmt.Sprintf("concord-dds-domain-%d", cfg.DomainID)
+
+	manager, err := auth.NewManager(localID, authenticator)
+	if err != nil {
+		return fmt.Errorf("dds: secure handshake manager: %w", err)
+	}
+
+	store := crypto.NewKeyStore()
+
+	backend.SetSecuritySuite(suite, manager, store)
+
+	certDER, permDoc, privPEM, caSubject, err := loadSecureIdentityFiles(cfg.Security)
+	if err != nil {
+		return fmt.Errorf("dds: load secure identity files: %w", err)
+	}
+
+	err = backend.InstallSecureIdentity(certDER, permDoc, privPEM, caSubject)
+	if err != nil {
+		return fmt.Errorf("dds: install secure identity: %w", err)
+	}
+
+	return nil
 }
 
 // Config returns a copy of the normalized peer configuration.
@@ -882,7 +948,7 @@ func (b *Backend) advertiseOneWriterHistory(ctx context.Context, ep SEDPEndpoint
 		return
 	}
 
-	msg, err := b.buildHistoryHeartbeatMessage(guid, first, last)
+	msg, err := b.buildHistoryHeartbeatMessage(guid, first, last) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 	if err != nil {
 		log.Printf("dds: user heartbeat build %x: %v", guid[:], err)
 		return
@@ -957,7 +1023,12 @@ func hasPartitionedRemoteReaderwir10(ep SEDPEndpoint, remotes []SEDPEndpoint) bo
 // First names the earliest kept seq so a late reader NACKing from 1 gets
 // GAP for the evicted prefix plus repair for retained samples. Last names
 // the newest seq so the reader learns everything available without
-// waiting for the next DATA sample.
+// waiting for the next DATA sample. Under an enabled suite the
+// heartbeat seals via sealSubsForWriter when topic or participant
+// governance requires a transform (the receiver plain-topic gate would
+// drop a plain HEARTBEAT for a protected topic even when liveliness
+// alone is unprotected); sealing failures return an error so the
+// caller skips this tick instead of leaking a plain HEARTBEAT.
 func (b *Backend) buildHistoryHeartbeatMessage(guid WriterGUID, first, last uint64) ([]byte, error) {
 	b.mu.RLock()
 	local := b.local
@@ -990,7 +1061,12 @@ func (b *Backend) buildHistoryHeartbeatMessage(guid WriterGUID, first, last uint
 		Body:  heartbeat.Encode(true),
 	}
 
-	msg, err := rtps.EncodeMessage(header, []rtps.RawSubmessage{hbRaw})
+	subs, err := b.sealSubsForWriter(guid, []rtps.RawSubmessage{hbRaw})
+	if err != nil {
+		return nil, fmt.Errorf("dds: history heartbeat seal: %w", err)
+	}
+
+	msg, err := rtps.EncodeMessage(header, subs)
 	if err != nil {
 		return nil, fmt.Errorf("dds: history heartbeat encode: %w", err)
 	}
@@ -1207,6 +1283,14 @@ func (b *Backend) installLiveLocked(
 	}
 	remotes.SetOnChange(onChange)
 	sedpIdx.SetOnChange(onChange)
+
+	// Re-apply a suite installed before Join: SetSecuritySuite ran
+	// when these tables did not exist yet, so the fresh tables would
+	// otherwise gate nothing. The caller holds b.mu.
+	if b.secSuite != nil {
+		remotes.SetSecuritySuite(b.secSuite)
+		sedpIdx.SetSecuritySuite(b.secSuite)
+	}
 	sedpIdx.SetOnRemove(func(id SEDPGUID) {
 		var guid WriterGUID
 		copy(guid[:12], id.Prefix[:])
@@ -1410,9 +1494,29 @@ type spdpSender struct {
 
 // Send transmits one SPDP payload over multicast and unicast bootstrap.
 //
-// Per 10.5.3.1, protected discovery denies plain SPDP fail-closed via
-// checkDiscoveryEgressAllowed; keyed SPDP wrap is an interface request,
-// so denial is the honest posture and tolerance stays byte-identical.
+// The multicast copy and the unicast bootstrap probes stay plain:
+// they are the first-contact discovery bootstrap every peer,
+// authenticated or not, must be able to receive before any handshake
+// installs keys, matching the plain SPDP bootstrap ingress exemption.
+// Unicast route copies are different: a route only exists for a peer
+// the secure handshake already authenticated, so when RTPS
+// protection demands a transform those copies seal per recipient
+// under SRTPS (see sendSPDPRoutes). Tolerance mode sends every copy
+// plain, byte-identical to before. Discovery or liveliness
+// protection still denies plain SPDP fail-closed through
+// spdpEgressRTPSProtection: protecting the discovery channel itself
+// has no bootstrap carve-out here and stays an explicit deviation.
+//
+// Bootstrap exception deviation, stated precisely: the periodic
+// multicast alive remains plain by design forever, because
+// multicast has no group key and no per-recipient handshake exists
+// for anonymous listeners; sealing it is impossible without a
+// group key scheme this codebase does not have. The unicast
+// bootstrap probes likewise stay plain so a cold peer with no
+// route yet can still be found. Only unicast route copies to
+// already-authenticated peers wrap under SRTPS when RTPS
+// protection demands it; every other copy is intentional plain
+// bootstrap, not a missed gate.
 func (s *spdpSender) Send(ctx context.Context, data []byte) error {
 	err := ctx.Err()
 	if err != nil {
@@ -1422,7 +1526,8 @@ func (s *spdpSender) Send(ctx context.Context, data []byte) error {
 	s.backend.mu.RLock()
 	domain := s.backend.domainID
 	s.backend.mu.RUnlock()
-	err = s.backend.checkDiscoveryEgressAllowed(domain)
+
+	rtpsProtection, err := s.backend.spdpEgressRTPSProtection(domain)
 	if err != nil {
 		return err
 	}
@@ -1436,14 +1541,14 @@ func (s *spdpSender) Send(ctx context.Context, data []byte) error {
 	patched := patchSPDPPort(data, uni.LocalPort())
 
 	multicastOK, last := sendSPDPMulticast(ctx, sender, patched)
-	ports := s.backend.snapshotRoutes()
+	routesByPrefix := s.backend.snapshotRoutesByPrefix()
 
-	routeSent, routeErr := s.backend.sendSPDPRoutes(ctx, uni, patched, ports)
+	routeSent, routeErr := s.backend.sendSPDPRoutes(ctx, uni, patched, routesByPrefix, rtpsProtection)
 	if routeErr != nil {
 		return routeErr
 	}
 
-	probeErr := s.backend.sendSPDPProbe(ctx, uni, patched, domain, ports)
+	probeErr := s.backend.sendSPDPProbe(ctx, uni, patched, domain, flattenRoutes(routesByPrefix))
 	if probeErr != nil {
 		return probeErr
 	}
@@ -1462,11 +1567,46 @@ func (s *spdpSender) Send(ctx context.Context, data []byte) error {
 	return nil
 }
 
+// spdpEgressRTPSProtection resolves the RTPS protection kind for
+// SPDP route copies, failing closed on unverified governance and on
+// discovery or liveliness protection.
+//
+// It returns an empty kind in tolerance mode so every SPDP copy
+// stays plain. Discovery and liveliness kinds keep the
+// checkDiscoveryEgressAllowed denial: only the RTPS kind is carved
+// out, because the SRTPS route wrap can satisfy it per recipient
+// while plain multicast bootstrap stays exempt.
+func (b *Backend) spdpEgressRTPSProtection(domain uint32) (string, error) {
+	suite := b.plainEgressSuite()
+	if suite == nil || !suite.Enabled() {
+		return "", nil
+	}
+
+	pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+	if err != nil {
+		return "", fmt.Errorf("dds: spdp egress without verified participant governance: %w", err)
+	}
+
+	if protectionRequiresTransform(pcfg.DiscoveryProtection) {
+		return "", fmt.Errorf("dds: plain discovery egress refused, discovery %s needs transform: %w", pcfg.DiscoveryProtection, ErrSecuredTransformUnavailable)
+	}
+
+	if protectionRequiresTransform(pcfg.LivelinessProtection) {
+		return "", fmt.Errorf("dds: plain discovery egress refused, liveliness %s needs transform: %w", pcfg.LivelinessProtection, ErrSecuredTransformUnavailable)
+	}
+
+	return pcfg.RTPSProtection, nil
+}
+
 // sendSPDPMulticast sends one patched packet over multicast.
 //
-// It takes ctx so contextcheck sees the caller context propagate, even
-// though the multicast sender is not context aware. Cancellation is
-// checked before sending so a canceled announce does not block.
+// This copy stays plain by design (see the bootstrap exception
+// deviation on spdpSender.Send): multicast has no group key, so
+// the periodic alive announcing us to anonymous listeners can
+// never wrap. It takes ctx so contextcheck sees the caller context
+// propagate, even though the multicast sender is not context
+// aware. Cancellation is checked before sending so a canceled
+// announce does not block.
 func sendSPDPMulticast(
 	ctx context.Context,
 	sender *rtps.MulticastSender,
@@ -1509,37 +1649,125 @@ func (b *Backend) sendOneUnicastToHost(
 }
 
 // sendSPDPRoutes unicasts one packet to each known route on every host.
+//
+// Copies are picked per recipient prefix: when RTPS protection
+// demands a transform and the prefix is authenticated, the packet
+// seals under SRTPS for that recipient (one fresh wrap per peer, so
+// its session suffix never repeats across peers); otherwise the
+// plain patched packet goes out as bootstrap traffic. A failed wrap
+// for an authenticated peer skips that copy fail-closed (see
+// spdpRoutePayload) instead of leaking plain SPDP to a known route.
 func (b *Backend) sendSPDPRoutes(
 	ctx context.Context,
 	uni *rtps.UnicastConn,
 	patched []byte,
-	ports []int,
+	routesByPrefix map[GUIDPrefix][]int,
+	rtpsProtection string,
 ) (int, error) {
 	hosts := b.unicastSendHosts()
 	sent := 0
+
+	for prefix, ports := range routesByPrefix {
+		payload, skip := b.spdpRoutePayload(prefix, patched, rtpsProtection) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
+		if skip {
+			continue
+		}
+
+		copySent, err := b.sendSPDPRouteCopy(ctx, uni, hosts, ports, payload)
+		sent += copySent
+
+		if err != nil {
+			return sent, err
+		}
+	}
+
+	return sent, nil
+}
+
+// sendSPDPRouteCopy unicasts one picked payload to every port of
+// one recipient prefix on every host.
+func (b *Backend) sendSPDPRouteCopy(
+	ctx context.Context,
+	uni *rtps.UnicastConn,
+	hosts []string,
+	ports []int,
+	payload []byte,
+) (int, error) {
+	sent := 0
+
 	for _, port := range ports {
 		err := ctx.Err()
 		if err != nil {
 			return sent, fmt.Errorf("dds: spdp send context: %w", err)
 		}
+
 		for _, host := range hosts {
 			err := ctx.Err()
 			if err != nil {
 				return sent, fmt.Errorf("dds: spdp send context: %w", err)
 			}
-			ok, err := b.sendOneUnicastToHost(ctx, uni, host, port, patched)
+
+			ok, err := b.sendOneUnicastToHost(ctx, uni, host, port, payload)
 			if err != nil {
 				return sent, err
 			}
+
 			if ok {
 				sent++
 			}
 		}
 	}
+
 	return sent, nil
 }
 
+// spdpRoutePayload picks the bytes for one unicast SPDP route copy.
+//
+// Plain patched bytes pass through when RTPS protection needs no
+// transform or the peer is not authenticated (bootstrap semantics:
+// the copy announces us to a peer that cannot open a wrap yet). For
+// an authenticated peer under RTPS protection the copy seals via
+// wrapSRTPSForEgressMode with the bootstrap exemption disabled; a
+// wrap failure skips the copy instead of sending plain.
+func (b *Backend) spdpRoutePayload(prefix GUIDPrefix, patched []byte, rtpsProtection string) ([]byte, bool) {
+	if !protectionRequiresTransform(rtpsProtection) {
+		return patched, false
+	}
+
+	if !b.isPeerAuthenticated(prefix) {
+		return patched, false
+	}
+
+	wrapped, err := b.wrapSRTPSForEgressMode(patched, false)
+	if err != nil {
+		sampleDropLog("dds: spdp route wrap for %x failed, skipping copy: %v", prefix[:], err)
+
+		return nil, true
+	}
+
+	return wrapped, false
+}
+
+// isPeerAuthenticated reports whether the suite authenticated one
+// participant prefix.
+//
+// Tolerance backends report false so their route copies stay plain.
+func (b *Backend) isPeerAuthenticated(prefix GUIDPrefix) bool {
+	suite := b.plainEgressSuite()
+	if suite == nil || !suite.Enabled() {
+		return false
+	}
+
+	return suite.IsAuthenticated(hex.EncodeToString(prefix[:]))
+}
+
 // sendSPDPProbe unicasts one packet to bootstrap ports on every host.
+//
+// These probe copies stay plain by design (see the bootstrap
+// exception deviation on spdpSender.Send): they reach cold peers
+// that hold no route and no handshake yet, so no per-recipient
+// SRTPS wrap can exist for them. Authenticated unicast routes
+// wrap separately in sendSPDPRoutes.
 func (b *Backend) sendSPDPProbe(
 	ctx context.Context,
 	uni *rtps.UnicastConn,
@@ -1652,7 +1880,7 @@ func (r *spdpReceiver) Receive(ctx context.Context) ([]byte, error) {
 			err := ctx.Err()
 			return nil, fmt.Errorf("dds: spdp receive context: %w", err)
 		case data := <-ch:
-			parsed, keep := r.backend.snoopAnnouncement(data, domain, local)
+			parsed, keep := r.backend.snoopAnnouncement(data, domain, local) //nolint:contextcheck // secure handshake bootstrap sends are timeout-bounded fire-and-forget without caller context
 			if !keep {
 				continue
 			}
@@ -1747,6 +1975,14 @@ func (b *Backend) ensureRouteMapsLocked() {
 // are logging-only and would miss the authenticated map). Missing tokens
 // or a refused check deny route installation fail-closed so
 // unauthenticated peers never gain routes, retention, or repair state.
+//
+// Bootstrap split: token presence and contents validate first (phase i).
+// A token-valid alive announcement kicks the handshake driver (see
+// secure_handshake.go kickSecureHandshake) even when phase ii refuses
+// installation, because a plain SPDP alive is the only pre-auth bootstrap
+// signal and the handshake cannot start without it. Phase ii is the
+// unchanged post-auth Suite.CheckRemoteParticipant gate, so kicks never
+// install routes, tables, or endpoints by themselves.
 func (b *Backend) authorizeRemoteParticipant(ann Announcement) error {
 	b.mu.RLock()
 	suite := b.secSuite
@@ -1754,17 +1990,15 @@ func (b *Backend) authorizeRemoteParticipant(ann Announcement) error {
 	if suite == nil || !suite.Enabled() {
 		return nil
 	}
-	err := ddssecurity.ValidateDiscoveryTokens(ann.Security.IdentityTokenPresent, ann.Security.PermissionsTokenPresent)
+	err := validateDiscoveryTokens(ann)
 	if err != nil {
-		return fmt.Errorf("dds: spdp admission token presence for %x: %w", ann.GUID.Prefix, err)
+		return err
 	}
-	if !ann.Security.IdentityTokenParsed || !ann.Security.PermissionsTokenParsed {
-		return fmt.Errorf("dds: spdp admission token undecodable for %x: %w", ann.GUID.Prefix, ErrSecuredTransformUnavailable)
+
+	if ann.Alive {
+		b.kickSecureHandshake(ann)
 	}
-	err = ddssecurity.ValidateDiscoveryTokenContents(ann.Security.IdentityTokenHolder, ann.Security.PermissionsTokenHolder)
-	if err != nil {
-		return fmt.Errorf("dds: spdp admission token contents for %x: %w", ann.GUID.Prefix, err)
-	}
+
 	identity := canonicalBackendIdentity(hex.EncodeToString(ann.GUID.Prefix[:]))
 
 	properties := make(map[string]string, len(ann.Security.Properties)+1)
@@ -1772,7 +2006,7 @@ func (b *Backend) authorizeRemoteParticipant(ann Announcement) error {
 	if ann.Security.IdentityCAAlgo != "" {
 		_, seen := properties[ddssecurity.PropKeyExchangeAlgorithm]
 		if !seen {
-			properties[ddssecurity.PropKeyExchangeAlgorithm] = ann.Security.IdentityCAAlgo
+			properties[ddssecurity.PropKeyExchangeAlgorithm] = governanceKAgreeName(ann.Security.IdentityCAAlgo)
 		}
 	}
 
@@ -1788,6 +2022,51 @@ func (b *Backend) authorizeRemoteParticipant(ann Announcement) error {
 		return fmt.Errorf("dds: spdp admission refused for %x: %w", ann.GUID.Prefix, err)
 	}
 	return nil
+}
+
+// validateDiscoveryTokens checks token presence, parse state, and contents
+// for one announcement (bootstrap phase i).
+//
+// Error wraps match the admission path exactly so callers keep their pinned
+// refusal classes. The plain-ingress bootstrap peek shares this helper so a
+// plain SPDP alive only reaches the driver when its tokens would also pass
+// admission token validation.
+func validateDiscoveryTokens(ann Announcement) error {
+	err := ddssecurity.ValidateDiscoveryTokens(ann.Security.IdentityTokenPresent, ann.Security.PermissionsTokenPresent)
+	if err != nil {
+		return fmt.Errorf("dds: spdp admission token presence for %x: %w", ann.GUID.Prefix, err)
+	}
+
+	if !ann.Security.IdentityTokenParsed || !ann.Security.PermissionsTokenParsed {
+		return fmt.Errorf("dds: spdp admission token undecodable for %x: %w", ann.GUID.Prefix, ErrSecuredTransformUnavailable)
+	}
+
+	err = ddssecurity.ValidateDiscoveryTokenContents(ann.Security.IdentityTokenHolder, ann.Security.PermissionsTokenHolder)
+	if err != nil {
+		return fmt.Errorf("dds: spdp admission token contents for %x: %w", ann.GUID.Prefix, err)
+	}
+
+	return nil
+}
+
+// governanceKAgreeName maps a handshake token key-agreement spelling to
+// the governance algorithm spelling.
+//
+// Identity tokens name ECDH+prime256v1-CEUM while governance allow-lists
+// name ECDHE-CEUM+P256 (and likewise for P-384). Security property parsing
+// treats the token spelling as an unknown algorithm, which would refuse
+// every Concord secure peer at admission, so descriptors present the
+// governance spelling. Unknown spellings pass through unchanged and still
+// fail closed in the suite.
+func governanceKAgreeName(tokenName string) string {
+	switch tokenName {
+	case tokens.KAgreeECDH:
+		return auth.KAgreeP256
+	case "ECDH+secp384r1-CEUM":
+		return auth.KAgreeP384
+	default:
+		return tokenName
+	}
 }
 
 // canonicalBackendIdentity strips backend mangling per 9.3.2.
@@ -1896,9 +2175,11 @@ type sedpSender struct {
 
 // SendSEDP sends one serialized DATA sample to all discovered peers.
 //
-// Per 10.5.3.1, protected discovery denies plain SEDP fail-closed via
-// checkDiscoveryEgressAllowed; keyed SEDP wrap is an interface request
-// (no session keys on this path), so denial is the honest posture.
+// Per 10.5.3.1, protected discovery or liveliness denies plain SEDP
+// fail-closed via checkDiscoveryEgressAllowed. RTPS protection alone
+// passes that gate because sendToPorts wraps the datagram under
+// SRTPS at the choke before it leaves, satisfying the message-level
+// protection; a wrap failure drops the send fail-closed there.
 func (s *sedpSender) SendSEDP(ctx context.Context, data []byte) error {
 	err := ctx.Err()
 	if err != nil {
@@ -2140,6 +2421,26 @@ func (b *Backend) snapshotRoutes() []int {
 	defer b.mu.RUnlock()
 
 	return flattenRoutes(b.routes)
+}
+
+// snapshotRoutesByPrefix returns a copy of the routes map keyed by
+// participant prefix.
+//
+// It self-locks with RLock and copies every port list, so callers
+// own the result outright. The SPDP sender needs the prefix each
+// port belongs to: route copies seal per recipient only toward
+// authenticated peers.
+func (b *Backend) snapshotRoutesByPrefix() map[GUIDPrefix][]int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	out := make(map[GUIDPrefix][]int, len(b.routes))
+
+	for prefix, ports := range b.routes {
+		out[prefix] = append([]int(nil), ports...)
+	}
+
+	return out
 }
 
 // snapshotRoutesAndUnicast returns routes plus unicast under one lock.
@@ -2403,7 +2704,221 @@ func (b *Backend) sendToPortsForPrefix(
 	return b.sendToPortsHosts(ctx, uni, b.unicastSendHostsForPrefix(prefix), ports, data)
 }
 
+// wrapSRTPSForEgress seals one outbound datagram under SRTPS when RTPS protection demands it.
+//
+// This helper is the single egress decision point, called once per
+// datagram at sendToPortsHosts, the funnel every unicast fanout
+// (DATA, SEDP, fragments, heartbeats, ACKNACK repair, sealed SEC
+// triples) passes through. Tolerance mode and RTPSProtection NONE
+// return the datagram byte-identical, so the plain path is unchanged
+// whenever whole-message protection is off. When RTPS protection is
+// on (SIGN, ENCRYPT, or either origin variant), the datagram seals
+// via secWrapSRTPSMessage under the local participant key with
+// origin-bound AAD; missing keys, ambiguous keys, or unverified
+// governance fail closed with an error instead of leaking plain, so
+// callers drop the send loudly.
+//
+// Three exemptions stay plain by design. A datagram already carrying
+// an SRTPS wrap returns unchanged, so a second choke pass can never
+// double-wrap. A bootstrap SPDP alive (a datagram carrying SPDP
+// writer DATA) also returns unchanged at this choke: first-contact
+// discovery must stay plain until the handshake installs keys. The
+// spdpSender owns the exception-aware split instead: its multicast
+// and unicast probe copies stay plain bootstrap, while its unicast
+// route copies to authenticated peers seal through
+// wrapSRTPSForEgressMode with the bootstrap exemption disabled. A
+// ParticipantGenericMessage datagram likewise stays plain: auth
+// generics are the handshake bootstrap and must leave before any
+// session key exists (mirroring plainGenericIngressAllowed), and
+// volatile generics carry Kx-sealed payloads whose authentication
+// is the protection while their sender must authenticate at ingress.
+//
+// Per-submessage SEC triples already inside the datagram stay sealed
+// inside the SRTPS wrap when both protections are on: the receiver
+// unwraps SRTPS first, then resolves the triples. Double protection
+// is therefore safe and never skipped by the already-wrapped guard,
+// which only recognizes an outermost SRTPS wrap.
+func (b *Backend) wrapSRTPSForEgress(data []byte) ([]byte, error) {
+	return b.wrapSRTPSForEgressMode(data, true)
+}
+
+// wrapSRTPSForEgressMode is wrapSRTPSForEgress with an explicit
+// bootstrap SPDP exemption switch.
+//
+// The choke passes true. The spdpSender route branch passes false
+// for copies addressed to authenticated peers, so a post-handshake
+// SPDP refresh seals under SRTPS while first-contact copies stay
+// plain.
+func (b *Backend) wrapSRTPSForEgressMode(data []byte, bootstrapExempt bool) ([]byte, error) {
+	b.mu.RLock()
+	suite := b.secSuite
+	store := b.cryptoStore
+	local := b.local
+	domain := b.domainID
+	b.mu.RUnlock()
+
+	if suite == nil || !suite.Enabled() {
+		return data, nil
+	}
+
+	pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+	if err != nil {
+		return nil, fmt.Errorf("dds: srtps egress without verified participant governance: %w", err)
+	}
+
+	if pcfg.RTPSProtection == "" || pcfg.RTPSProtection == access.ProtectionNone {
+		return data, nil
+	}
+
+	header, subs, err := rtps.DecodeMessage(data, nil)
+	if err != nil {
+		return nil, fmt.Errorf("dds: srtps egress undecodable datagram: %w", err)
+	}
+
+	if secIsSRTPSWrapped(subs) {
+		return data, nil
+	}
+
+	if bootstrapExempt && (isBootstrapSPDPDatagram(subs) || isBootstrapGenericDatagram(subs)) {
+		return data, nil
+	}
+
+	if store == nil {
+		return nil, fmt.Errorf("dds: srtps egress without key store: %w", ErrSecuredTransformUnavailable)
+	}
+
+	return b.sealSRTPSDatagram(pcfg.RTPSProtection, header, local, store, data)
+}
+
+// sealSRTPSDatagram resolves the local participant key and seals one datagram.
+//
+// The wire kind follows secureKindForDataProtection over the RTPS
+// protection kind and master key length, so SIGN variants seal GMAC
+// and ENCRYPT variants seal GCM, origin variants included. Missing
+// or ambiguous keys fail closed through lookupEgressMaster.
+func (b *Backend) sealSRTPSDatagram(rtpsProtection string, header rtps.Header, local *LocalParticipant, store *crypto.KeyStore, data []byte) ([]byte, error) {
+	origin := srtpsEgressOrigin(header, local)
+
+	rec, keyID, rev, err := b.lookupEgressMaster(origin)
+	if err != nil {
+		return nil, err
+	}
+
+	err = noteRolloverHold(store, origin, keyID, rev)
+	if err != nil {
+		return nil, err
+	}
+
+	kind, err := secureKindForDataProtection(rtpsProtection, len(rec.SenderKey))
+	if err != nil {
+		return nil, err
+	}
+
+	session, suffix, err := store.AllocateSuffix(origin, keyID, rev)
+	if err != nil {
+		return nil, fmt.Errorf("dds: srtps egress allocate: %w", err)
+	}
+
+	keySize, err := secKindKeySize(kind)
+	if err != nil {
+		return nil, err
+	}
+
+	sessionKey, err := crypto.DeriveSessionKey(rec.SenderKey, rec.Salt, session, "SessionKey")
+	if err != nil {
+		return nil, fmt.Errorf("dds: srtps egress session key: %w", err)
+	}
+
+	if len(sessionKey) > keySize {
+		sessionKey = sessionKey[:keySize]
+	}
+
+	if len(data) < rtps.HeaderSize {
+		return nil, fmt.Errorf("dds: srtps egress short datagram: %w", ErrSecuredTransformUnavailable)
+	}
+
+	region, err := secWrapSRTPSMessage(kind, keyID, session, suffix, sessionKey, origin, data[rtps.HeaderSize:])
+	if err != nil {
+		return nil, err
+	}
+
+	out := append([]byte(nil), data[:rtps.HeaderSize]...)
+	out = append(out, region...)
+
+	return out, nil
+}
+
+// srtpsEgressOrigin returns the local participant GUID16 for SRTPS egress.
+//
+// A live local participant wins; without one (tests and topics bound
+// before join) the header prefix plus the participant entity stands in.
+func srtpsEgressOrigin(header rtps.Header, local *LocalParticipant) [16]byte {
+	if local == nil {
+		return participantOriginForHeader(header)
+	}
+
+	lg := local.GUID()
+
+	var origin [16]byte
+	copy(origin[:12], lg.Prefix[:])
+	copy(origin[12:16], lg.EntityID[:])
+
+	return origin
+}
+
+// isBootstrapSPDPDatagram reports whether subs carry SPDP writer DATA.
+//
+// It marks the first-contact discovery datagram that must stay plain
+// at the SRTPS choke (see wrapSRTPSForEgress). Undecodable DATA subs
+// do not count: only a decodable SPDP writer DATA exempts.
+func isBootstrapSPDPDatagram(subs []rtps.RawSubmessage) bool {
+	for _, sub := range subs {
+		if sub.ID != rtps.SubmessageData {
+			continue
+		}
+
+		decoded, ok := decodeDataOnce(sub)
+		if ok && decoded.WriterID == rtps.EntitySPDPWriter {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isBootstrapGenericDatagram reports whether subs carry
+// ParticipantGenericMessage writer DATA.
+//
+// Auth-class generics are the handshake bootstrap: they must leave
+// before any session key exists, so sealing them at the SRTPS choke
+// would deadlock authentication under RTPS protection (mirroring
+// the plainGenericIngressAllowed ingress exemption). Volatile
+// generics carry Kx-sealed payloads and ride the same exemption;
+// ingress still requires an authenticated sender for them.
+// Undecodable DATA subs do not count: only a decodable generic
+// writer DATA exempts.
+func isBootstrapGenericDatagram(subs []rtps.RawSubmessage) bool {
+	for _, sub := range subs {
+		if sub.ID != rtps.SubmessageData {
+			continue
+		}
+
+		decoded, ok := decodeDataOnce(sub)
+		if ok && isParticipantGenericWriter(decoded.WriterID) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // sendToPortsHosts unicasts bytes to each port on the given hosts.
+//
+// It is the single unicast fanout choke: every datagram passes
+// wrapSRTPSForEgress here exactly once, so SRTPS engages uniformly
+// for DATA, SEDP, fragment, heartbeat, and repair traffic when RTPS
+// protection is on, and a wrap failure drops the send fail-closed
+// instead of leaking plain bytes to any host.
 func (b *Backend) sendToPortsHosts(
 	ctx context.Context,
 	uni *rtps.UnicastConn,
@@ -2411,6 +2926,12 @@ func (b *Backend) sendToPortsHosts(
 	ports []int,
 	data []byte,
 ) (int, error) {
+	wrapped, err := b.wrapSRTPSForEgress(data) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
+	if err != nil {
+		return 0, err
+	}
+	data = wrapped
+
 	sent := 0
 	var last error
 	for _, port := range ports {
@@ -2509,18 +3030,14 @@ func (b *Backend) buildDataMessage(
 // DATA so reliable readers complete samples instead of waiting for a
 // heartbeat that never comes. First and Last both name seq: the heartbeat
 // advertises exactly the sample just sent as available. Per 10.5.3.1,
-// protected liveliness denies plain heartbeat fail-closed via
-// checkHeartbeatEgressAllowed instead of leaking liveliness.
+// protected liveliness seals the heartbeat via sealSubsForWriter
+// instead of sending it plain; sealing failures (no keys, unverified
+// governance, unknown writer topic) deny fail-closed so liveliness
+// never leaks plain.
 func (b *Backend) buildHeartbeatMessage(guid WriterGUID, seq uint64) ([]byte, error) {
 	b.mu.RLock()
 	local := b.local
-	domain := b.domainID
 	b.mu.RUnlock()
-
-	err := b.checkHeartbeatEgressAllowed(domain)
-	if err != nil {
-		return nil, err
-	}
 
 	if local == nil {
 		return nil, fmt.Errorf("dds: send heartbeat without transport: %w", ErrDataPathNotWired)
@@ -2551,7 +3068,12 @@ func (b *Backend) buildHeartbeatMessage(guid WriterGUID, seq uint64) ([]byte, er
 		Body:  hbBody,
 	}
 
-	msg, err := rtps.EncodeMessage(header, []rtps.RawSubmessage{hbRaw})
+	subs, err := b.sealSubsForWriter(guid, []rtps.RawSubmessage{hbRaw})
+	if err != nil {
+		return nil, fmt.Errorf("dds: send heartbeat seal: %w", err)
+	}
+
+	msg, err := rtps.EncodeMessage(header, subs)
 	if err != nil {
 		return nil, fmt.Errorf("dds: send heartbeat encode: %w", err)
 	}
@@ -2873,7 +3395,7 @@ func (b *Backend) rollbackFragSeqUse(guid WriterGUID, seq uint64) {
 // route accepted the heartbeat.
 func (b *Backend) sendFragTerminalHeartbeat(ctx context.Context, uni *rtps.UnicastConn, ports []int, guid WriterGUID, seq uint64) error {
 	b.storeFragSendHistory(guid, seq)
-	hb, herr := b.buildHeartbeatMessage(guid, seq)
+	hb, herr := b.buildHeartbeatMessage(guid, seq) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 	if herr != nil {
 		return herr
 	}
@@ -3252,7 +3774,7 @@ func (b *Backend) sendPlainFragRun(ctx context.Context, uni *rtps.UnicastConn, p
 
 // sendPlainFragHeartbeat emits the terminal heartbeat for one sample.
 func (b *Backend) sendPlainFragHeartbeat(ctx context.Context, uni *rtps.UnicastConn, ports []int, guid WriterGUID, seq uint64) error {
-	hb, err := b.buildHeartbeatMessage(guid, seq)
+	hb, err := b.buildHeartbeatMessage(guid, seq) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
 	if err != nil {
 		return err
 	}
@@ -3400,7 +3922,7 @@ func (b *Backend) spdpSingleParseLoop(ctx context.Context, remotes *RemoteTable,
 		now := b.backendNow()
 
 		if err == nil {
-			b.handleSpdpBytesOnce(data, domain, local, now)
+			b.handleSpdpBytesOnce(data, domain, local, now) //nolint:contextcheck // secure handshake bootstrap sends are timeout-bounded fire-and-forget without caller context
 		} else if ctx.Err() != nil {
 			b.logLoopError(ctx, ctx.Err(), "spdp listen")
 			return
@@ -3506,14 +4028,19 @@ func (b *Backend) storeAdvanceDisposeLocked(remotes *RemoteTable, ann Announceme
 // notifies. Stale sequences install nothing beyond the table decision. A
 // cap-dropped new install also reports unchanged but holds no entry, so it
 // must not masquerade as a same-sequence refresh: no route or route expiry
-// is written for it.
-func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement, ports []int, expiry time.Time) bool {
+// is written for it. It reports acceptance plus whether the table
+// installed or updated the entry at a strictly newer sequence (the
+// handleAliveLocked changed result with no error): same-sequence lease
+// refreshes and stale rejects report installed false, and callers gate
+// the secure handshake renotify on installed so replayed or crafted
+// same-or-older-sequence announces never move driver locators.
+func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement, ports []int, expiry time.Time) (bool, bool) {
 	changed, gen, hook, herr := remotes.handleAliveLocked(ann, expiry)
 	if herr != nil {
 		remotes.mu.Unlock()
 		b.mu.Unlock()
 
-		return false
+		return false, false
 	}
 	if !changed {
 		_, present := remotes.entries[ann.GUID.Prefix]
@@ -3522,7 +4049,7 @@ func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement
 			b.mu.Unlock()
 			notifyChange(changed, gen, hook)
 
-			return false
+			return false, false
 		}
 	}
 	sameSeq := !changed
@@ -3531,7 +4058,7 @@ func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement
 		b.mu.Unlock()
 		notifyChange(changed, gen, hook)
 
-		return true
+		return true, changed
 	}
 	if sameSeq {
 		b.routeExpiry[ann.GUID.Prefix] = expiry
@@ -3543,7 +4070,34 @@ func (b *Backend) storeAdvanceAliveLocked(remotes *RemoteTable, ann Announcement
 	b.mu.Unlock()
 	notifyChange(changed, gen, hook)
 
-	return true
+	return true, changed
+}
+
+// renotifySecureHandshakeAfterAuth re-notifies the handshake driver
+// with one authenticated announcement.
+//
+// The pre-auth kick in authorizeRemoteParticipant phase i records
+// bootstrap ports and hosts so the handshake can start, but those
+// values came from an unauthenticated announcement and could be
+// poisoned by a forged token-shaped SPDP. Once phase ii admission
+// passes and the RemoteTable installs or updates the entry at a
+// strictly newer sequence, the announcement is authenticated and
+// table-accepted, so this re-notify overwrites the driver session
+// ports and hosts with the authoritative values before any post-auth
+// traffic uses them. Callers gate on that table result (see
+// storeAnnouncementWithTableAdvancewir10): same-sequence refreshes
+// and stale rejects never renotify. It never creates a driver: with
+// no pre-auth kick there is no session to correct, and tolerance mode
+// stays a no-op through the snapshot.
+func (b *Backend) renotifySecureHandshakeAfterAuth(ann Announcement) {
+	if !ann.Alive {
+		return
+	}
+	driver := b.snapshotSecureHandshakeDriver()
+	if driver == nil {
+		return
+	}
+	driver.noteAnnouncementAuthenticated(ann)
 }
 
 // storeAnnouncementWithTableAdvancewir10 installs routes and advances the table together.
@@ -3589,6 +4143,13 @@ func (b *Backend) storeAnnouncementWithTableAdvancewir10(ann Announcement, ports
 			return false
 		}
 
+		// No table gate exists on this path: an accepted alive
+		// installed its routes unconditionally, so acceptance is
+		// the install gate for the renotify below.
+		if ann.Alive {
+			b.renotifySecureHandshakeAfterAuth(ann)
+		}
+
 		return ann.Alive
 	}
 	remotes.mu.Lock()
@@ -3603,7 +4164,26 @@ func (b *Backend) storeAnnouncementWithTableAdvancewir10(ann Announcement, ports
 		return false
 	}
 
-	return b.storeAdvanceAliveLocked(remotes, ann, ports, expiry)
+	accepted, installed := b.storeAdvanceAliveLocked(remotes, ann, ports, expiry)
+
+	// Gate the renotify on a newer-sequence table install or update.
+	// Phase ii admission alone is not enough: SPDP token contents are
+	// parse-only and grant keys on the identity string, so a replayed
+	// or crafted alive for an authenticated GUID with bogus ports
+	// would otherwise overwrite driver locators while routes quite
+	// correctly stay put. Same-sequence lease refreshes never
+	// renotify either: a legitimate port cannot change at the same
+	// sequence because the announce loop increments the sequence on
+	// every send, so port changes always arrive newer. A restarted
+	// peer whose sequence resets is already stale-rejected by the
+	// table (pre-existing behavior); gating the renotify aligns
+	// driver locators with routes in that case too. The helper
+	// released both locks, so the renotify may re-take them.
+	if installed {
+		b.renotifySecureHandshakeAfterAuth(ann)
+	}
+
+	return accepted
 }
 
 // sedpAnnounceLoop publishes local endpoints until the run context ends.
@@ -4019,19 +4599,32 @@ func sedpBuiltinWriter(id rtps.EntityID) bool {
 // Protected framing is resolved BEFORE any routing: SEC triples are
 // authenticated and opened via resolveProtectedSubs, and any failure
 // drops the whole datagram. The plaintext body of a GMAC-signed triple
-// is never delivered with its SEC_PREFIX/SEC_POSTFIX framing stripped,
-// and SRTPS-wrapped datagrams (no SRTPS opener exists here) drop whole
-// instead of leaking their inner submessages unverified. When a triple
-// opened, discovery receives the reconstructed datagram carrying only
-// the verified inner submessage, so SPDP/SEDP loops never re-scan the
-// unverified wire bytes.
+// is never delivered with its SEC_PREFIX/SEC_POSTFIX framing stripped.
+// Whole-message SRTPS wraps (SRTPS_PREFIX first, SRTPS_POSTFIX last)
+// open first in resolveProtectedSubs: the sender authenticates, the
+// message verifies under the participant key with origin-bound AAD,
+// and only then do inner SEC triples resolve, so double protection
+// (SRTPS plus per-submessage triples) composes. Any other SRTPS
+// placement or an unverifiable wrap drops whole instead of leaking
+// inner submessages unverified. When protection opened, discovery
+// receives the reconstructed datagram carrying only the verified
+// inner submessages, so SPDP/SEDP loops never re-scan the unverified
+// wire bytes.
 //
 // Plain (wire-unprotected) submessages then pass plainIngressAllowed
 // before routing when the suite is enabled: an authenticated sender
 // (or a claimed authenticated prefix) cannot downgrade protected
 // builtin or topic traffic to plain. Submessages opened from SEC
 // triples are exempt because resolveProtectedSubs already
-// authenticated and opened them. Tolerance mode is unchanged.
+// authenticated and opened them (verified). SRTPS-unwrapped inner
+// submessages are NOT verified on that basis - SRTPS proves the
+// sender and the whole frame, not a per-submessage transform - but
+// resolveProtectedSubs marks them srtpsOpened, so plainIngressAllowed
+// satisfies the RTPS protection kind for them (message-level
+// protection covers inner plain DATA when governance requires only
+// RTPS protection) while data, metadata, discovery, and liveliness
+// kinds still gate them. Inner SEC triples opened after the SRTPS
+// unwrap earn the verified exemption. Tolerance mode is unchanged.
 func (b *Backend) dispatchRTPS(
 	ctx context.Context,
 	data []byte,
@@ -4067,7 +4660,7 @@ func (b *Backend) dispatchRTPSWithHost(
 		return
 	}
 
-	resolved, verified, changed, ok := b.resolveProtectedSubs(header, subs)
+	resolved, verified, srtpsOpened, changed, ok := b.resolveProtectedSubs(header, subs)
 	if !ok {
 		b.bumpDemuxError()
 		sampleDropLog("dds: demux protected submessages unresolved, datagram dropped")
@@ -4076,7 +4669,7 @@ func (b *Backend) dispatchRTPSWithHost(
 	}
 	subs = resolved
 
-	if !b.plainIngressAllowed(header, subs, verified) {
+	if !b.plainIngressAllowed(header, subs, verified, srtpsOpened) {
 		b.bumpDemuxError()
 		sampleDropLog("dds: demux plain ingress refused, datagram dropped")
 
@@ -4154,15 +4747,34 @@ func (b *Backend) noteAcceptedPeerHost(header rtps.Header, host string, subs []r
 // similar), and undecodable-bearing-only datagrams bind nothing in
 // tolerance or unauthenticated mode, where plainIngressAllowed lets
 // them through with no identity proof.
+//
+// Secure mode exception: SPDP bearing subs never bind on their own.
+// A token-shaped plain SPDP alive passes plain ingress pre-auth by
+// design (the bootstrap exemption), so counting it as bearing proof
+// would let any unauthenticated sender plant its source host against
+// a victim prefix before any handshake. Pre-auth SPDP therefore
+// binds nothing here; the accepted-announcement path
+// (noteAnnouncementHosts after the post-auth admission gate) stays
+// the only place SPDP hosts bind in secure mode. Non-SPDP bearing
+// subs (DATA, DATA_FRAG, and friends) already require an
+// authenticated sender in secure mode before dispatch reaches this
+// point, so they keep binding as before. Tolerance mode has no
+// authentication concept and keeps binding plain bearing subs,
+// SPDP included, exactly as before.
 func (b *Backend) peerHostBindable(header rtps.Header, subs []rtps.RawSubmessage) bool {
-	if b.secureEnabled() && b.authenticateSender(header) {
+	secure := b.secureEnabled()
+	if secure && b.authenticateSender(header) {
 		return true
 	}
 	for _, sub := range subs {
-		_, bearing := plainSubWriter(sub)
-		if bearing {
-			return true
+		writer, bearing := plainSubWriter(sub)
+		if !bearing {
+			continue
 		}
+		if secure && writer == rtps.EntitySPDPWriter {
+			continue
+		}
+		return true
 	}
 
 	return false
@@ -4177,7 +4789,14 @@ func (b *Backend) peerHostBindable(header rtps.Header, subs []rtps.RawSubmessage
 // topic plus participant protections for user traffic. A sender
 // claiming an authenticated prefix still fails here when it sends
 // plain, which is the downgrade this gate exists to stop.
-func (b *Backend) plainIngressAllowed(header rtps.Header, subs []rtps.RawSubmessage, verified []bool) bool {
+//
+// srtpsOpened is the parallel slice from resolveProtectedSubs marking
+// subs that arrived inside a successfully unwrapped SRTPS wrap.
+// Verified (SEC-triple-opened) subs skip the gate entirely and stay
+// exempt regardless of the SRTPS mark; plain subs with the mark keep
+// verified=false but satisfy the RTPS kind in the topic mirror (see
+// plainTopicIngressAllowed).
+func (b *Backend) plainIngressAllowed(header rtps.Header, subs []rtps.RawSubmessage, verified, srtpsOpened []bool) bool {
 	if !b.secureEnabled() {
 		return true
 	}
@@ -4187,7 +4806,8 @@ func (b *Backend) plainIngressAllowed(header rtps.Header, subs []rtps.RawSubmess
 		if isVerified {
 			continue
 		}
-		if !b.plainSubIngressAllowed(header, sub) {
+		srtpsWasOpened := i < len(srtpsOpened) && srtpsOpened[i]
+		if !b.plainSubIngressAllowed(header, sub, srtpsWasOpened) {
 			sampleDropLog("dds: demux plain submessage %#02x refused by ingress governance", sub.ID)
 
 			return false
@@ -4205,7 +4825,23 @@ func (b *Backend) plainIngressAllowed(header rtps.Header, subs []rtps.RawSubmess
 // payload: they take the discovery (whole-message) protection check
 // here and keep their downstream authentication plus known-reader
 // gates in the reliability handlers.
-func (b *Backend) plainSubIngressAllowed(header rtps.Header, sub rtps.RawSubmessage) bool {
+//
+// Two bootstrap exemptions bypass authenticateSender, because each is
+// plain by design before any handshake can exist: token-valid SPDP alive
+// DATA (installs nothing; the SPDP handler still refuses routes pre-auth)
+// and auth-class ParticipantGenericMessage DATA. Volatile generics still
+// require an authenticated sender. See plainSpdpBootstrapIngressAllowed
+// and plainGenericIngressAllowed.
+//
+// srtpsOpened reports that this sub arrived inside a verified SRTPS
+// wrap (resolveProtectedSubs already authenticated the sender and
+// verified the whole frame). It is consumed only by the user-topic
+// branch below: discovery and control subs take
+// plainDiscoveryIngressAllowed either way, because
+// checkDiscoveryEgressAllowed already gives the RTPS kind its
+// message-scope pass-through and still requires an authenticated
+// sender plus unprotected discovery and liveliness.
+func (b *Backend) plainSubIngressAllowed(header rtps.Header, sub rtps.RawSubmessage, srtpsOpened bool) bool {
 	writer, bearing := plainSubWriter(sub)
 	if !bearing {
 		if sub.ID == rtps.SubmessageAckNack || sub.ID == rtps.SubmessageNackFrag {
@@ -4215,11 +4851,19 @@ func (b *Backend) plainSubIngressAllowed(header rtps.Header, sub rtps.RawSubmess
 		return true
 	}
 
+	if writer == rtps.EntitySPDPWriter && b.plainSpdpBootstrapIngressAllowed(header, sub) {
+		return true
+	}
+
+	if isParticipantGenericWriter(writer) {
+		return b.plainGenericIngressAllowed(header, sub)
+	}
+
 	if plainBuiltinWriter(writer) {
 		return b.plainDiscoveryIngressAllowed(header)
 	}
 
-	return b.plainTopicIngressAllowed(header, writerGUIDFromPrefix(attributionPrefixForDispatch(header), writer))
+	return b.plainTopicIngressAllowed(header, writerGUIDFromPrefix(attributionPrefixForDispatch(header), writer), srtpsOpened)
 }
 
 // plainBuiltinWriter reports whether writer is a discovery-plane
@@ -4272,6 +4916,15 @@ func plainSubWriter(sub rtps.RawSubmessage) (rtps.EntityID, bool) {
 
 // plainDiscoveryIngressAllowed mirrors checkDiscoveryEgressAllowed on
 // ingress for one plain builtin datagram sender.
+//
+// The mirror is exact for SRTPS-unwrapped inner discovery and control
+// subs too: checkDiscoveryEgressAllowed already ignores the RTPS kind
+// (the sendToPortsHosts choke satisfies it on egress; a verified
+// SRTPS unwrap satisfied it on ingress), so no separate SRTPS signal
+// changes this branch. An authenticated sender plus unprotected
+// discovery and liveliness are still required here; for an
+// SRTPS-unwrapped sub the unwrap already authenticated the sender,
+// and this recheck keeps the gate self-contained.
 func (b *Backend) plainDiscoveryIngressAllowed(header rtps.Header) bool {
 	if !b.authenticateSender(header) {
 		return false
@@ -4281,14 +4934,106 @@ func (b *Backend) plainDiscoveryIngressAllowed(header rtps.Header) bool {
 	return err == nil
 }
 
-// plainTopicIngressAllowed mirrors checkPlainEgressAllowed on ingress
+// plainSpdpBootstrapIngressAllowed reports whether one plain SPDP submessage
+// may reach the SPDP handler pre-authentication.
+//
+// Only alive DATA passes, and only with matching header and announcement
+// prefixes, the local domain, and discovery tokens that pass the same
+// presence, parse, and contents validation as admission (phase i). Passing
+// installs nothing: handleSpdpBytesOnce still refuses routes and table
+// entries until the handshake completes (phase ii). Disposals, heartbeats,
+// and token-invalid alives fall through to plainDiscoveryIngressAllowed.
+func (b *Backend) plainSpdpBootstrapIngressAllowed(header rtps.Header, sub rtps.RawSubmessage) bool {
+	if sub.ID != rtps.SubmessageData {
+		return false
+	}
+
+	decoded, ok := decodeDataOnce(sub)
+	if !ok || decoded.WriterID != rtps.EntitySPDPWriter {
+		return false
+	}
+
+	ann, err := announcementFromData(decoded)
+	if err != nil {
+		return false
+	}
+
+	if !ann.Alive {
+		return false
+	}
+
+	var hdrPrefix [12]byte
+	copy(hdrPrefix[:], header.Prefix[:])
+
+	var annPrefix [12]byte
+	copy(annPrefix[:], ann.GUID.Prefix[:])
+
+	if annPrefix != hdrPrefix {
+		return false
+	}
+
+	if ann.DomainID != b.domainID {
+		return false
+	}
+
+	err = validateDiscoveryTokens(ann)
+
+	return err == nil
+}
+
+// plainGenericIngressAllowed reports whether one plain ParticipantGenericMessage
+// submessage may route in secure mode.
+//
+// Auth-class generics are the handshake bootstrap and pass plain pre-auth;
+// the driver validates every token at the Manager layer and installs
+// nothing on failure. Volatile crypto-token generics pass only from an
+// authenticated sender: their Kx-sealed payloads are the protection, so the
+// discovery egress mirror does not apply to this channel. Every other
+// class, and undecodable generic payloads, drop fail-closed.
+func (b *Backend) plainGenericIngressAllowed(header rtps.Header, sub rtps.RawSubmessage) bool {
+	if sub.ID != rtps.SubmessageData {
+		return false
+	}
+
+	decoded, ok := decodeDataOnce(sub)
+	if !ok {
+		return false
+	}
+
+	msg, err := tokens.DecodeGenericPayload(decoded.Payload)
+	if err != nil {
+		return false
+	}
+
+	if msg.ClassID == tokens.ClassAuthMsg {
+		return true
+	}
+
+	if isVolatileGenericClass(msg.ClassID) {
+		return b.authenticateSender(header)
+	}
+
+	return false
+}
+
+// plainTopicIngressAllowed mirrors the plain topic gate on ingress
 // for one plain user writer.
 //
 // The topic resolves from the confirmed SEDP remote writer; an
 // unknown writer has no verified topic governance and refuses plain
 // in secure mode (the unknown-writer gate would drop it downstream
 // regardless).
-func (b *Backend) plainTopicIngressAllowed(header rtps.Header, guid WriterGUID) bool {
+//
+// srtpsOpened is the resolveProtectedSubs mark for a sub that arrived
+// inside a verified SRTPS wrap. With the mark, the RTPS kind is
+// satisfied by that message-level protection and only data, metadata,
+// discovery, and liveliness kinds can still refuse plain (so
+// RTPS-only governance delivers inner plain DATA). Without the mark
+// the RTPS kind refuses plain as before: wire-plain bearing subs keep
+// the strict gate even from an authenticated sender, closing the
+// downgrade where a peer skips the SRTPS wrap the egress choke would
+// have applied.
+func (b *Backend) plainTopicIngressAllowed(header rtps.Header, guid WriterGUID, srtpsOpened bool) bool {
 	if !b.authenticateSender(header) {
 		return false
 	}
@@ -4296,7 +5041,7 @@ func (b *Backend) plainTopicIngressAllowed(header rtps.Header, guid WriterGUID) 
 	if !ok {
 		return false
 	}
-	err := b.checkPlainEgressAllowed(topic, b.domainID)
+	err := b.checkPlainIngressAllowed(topic, b.domainID, srtpsOpened)
 
 	return err == nil
 }
@@ -4304,6 +5049,13 @@ func (b *Backend) plainTopicIngressAllowed(header rtps.Header, guid WriterGUID) 
 // topicForWriterGUID returns the DDS topic of one confirmed remote
 // writer, or false when the writer is unknown.
 func (b *Backend) topicForWriterGUID(guid WriterGUID) (string, bool) {
+	return b.topicForWriterGUIDFrom(guid, false)
+}
+
+// topicForWriterGUIDFrom returns the DDS topic of one writer from the
+// local SEDP table when local is true, else from the remote table,
+// skipping readers, or false when the writer is unknown.
+func (b *Backend) topicForWriterGUIDFrom(guid WriterGUID, local bool) (string, bool) {
 	b.mu.RLock()
 	sedpIdx := b.sedp
 	b.mu.RUnlock()
@@ -4311,10 +5063,17 @@ func (b *Backend) topicForWriterGUID(guid WriterGUID) (string, bool) {
 		return "", false
 	}
 
+	var endpoints []SEDPEndpoint
+	if local {
+		endpoints = sedpIdx.LocalEndpoints()
+	} else {
+		endpoints = sedpIdx.RemoteEndpoints()
+	}
+
 	var want SEDPGUID
 	copy(want.Prefix[:], guid[:12])
 	copy(want.Entity[:], guid[12:16])
-	for _, ep := range sedpIdx.RemoteEndpoints() {
+	for _, ep := range endpoints {
 		if ep.IsReader {
 			continue
 		}
@@ -4328,28 +5087,54 @@ func (b *Backend) topicForWriterGUID(guid WriterGUID) (string, bool) {
 
 // resolveProtectedSubs opens every SEC triple in one datagram before routing.
 //
-// It walks subs once: a complete SEC_PREFIX plus body plus SEC_POSTFIX
-// triple authenticates the sender (authenticateSender, fail-closed in
-// secured mode) and opens via tryOpenSecTriple with origin-bound AAD;
-// the verified inner submessage replaces the triple. Any other
-// protected framing (lone SEC_PREFIX/SEC_BODY/SEC_POSTFIX, or
-// SRTPS_PREFIX/SRTPS_POSTFIX which have no opener here) reports not-ok
-// so the caller drops the whole datagram: delivering the body with
-// framing stripped would hand an unauthenticated plaintext DATA sample
-// to the user and discovery paths. It reports whether any triple
-// opened so the caller rebuilds the datagram for the discovery loops,
-// plus a parallel verified slice marking which output submessages came
-// from an opened triple: plain-ingress governance in dispatchRTPS
-// exempts only those, never wire-plain subs that merely claim an
-// authenticated prefix.
+// A whole-message SRTPS wrap (SRTPS_PREFIX first, SRTPS_POSTFIX last)
+// opens before anything else: the sender must authenticate, then
+// openSRTPSMessage verifies the whole frame under the participant
+// key with origin-bound AAD and hands back the inner submessages,
+// which the walk below then resolves like wire-plain subs (inner
+// SEC triples still open and earn verified=true; inner plain subs
+// stay verified=false, because SRTPS authentication is message-scoped
+// and not a per-submessage transform). Nested SRTPS never opens: an
+// inner SRTPS_PREFIX falls into the lone-protected drop below,
+// fail-closed.
+//
+// The walk then handles subs once: a complete SEC_PREFIX plus body
+// plus SEC_POSTFIX triple authenticates the sender
+// (authenticateSender, fail-closed in secured mode) and opens via
+// tryOpenSecTriple with origin-bound AAD; the verified inner
+// submessage replaces the triple. Any other protected framing (lone
+// SEC_PREFIX/SEC_BODY/SEC_POSTFIX, misplaced or unverifiable SRTPS
+// framing) reports not-ok so the caller drops the whole datagram:
+// delivering the body with framing stripped would hand an
+// unauthenticated plaintext DATA sample to the user and discovery
+// paths. It reports whether any protection opened so the caller
+// rebuilds the datagram for the discovery loops, plus two parallel
+// slices: verified marks output submessages from an opened triple
+// (plain-ingress governance in dispatchRTPS exempts only those), and
+// srtpsOpened marks every output submessage that arrived inside the
+// successfully unwrapped SRTPS wrap, so the topic ingress mirror can
+// satisfy the RTPS kind for inner plain subs without ever marking
+// them verified.
 func (b *Backend) resolveProtectedSubs(
 	header rtps.Header,
 	subs []rtps.RawSubmessage,
-) ([]rtps.RawSubmessage, []bool, bool, bool) {
+) ([]rtps.RawSubmessage, []bool, []bool, bool, bool) {
 	changed := false
+
+	inner, handled, srtpsOK := b.tryUnwrapSRTPS(header, subs)
+	if handled && !srtpsOK {
+		return nil, nil, nil, changed, false
+	}
+
+	srtpsWasOpened := handled
+	if handled {
+		subs = inner
+		changed = true
+	}
 
 	out := make([]rtps.RawSubmessage, 0, len(subs))
 	verified := make([]bool, 0, len(subs))
+	srtpsOpened := make([]bool, 0, len(subs))
 
 	for i := 0; i < len(subs); i++ {
 		sub := subs[i]
@@ -4357,16 +5142,17 @@ func (b *Backend) resolveProtectedSubs(
 			if !b.authenticateSender(header) {
 				sampleDropLog("dds: demux unauthenticated sender drops secure triple datagram")
 
-				return nil, nil, changed, false
+				return nil, nil, nil, changed, false
 			}
 			inner, tripleOK := b.tryOpenSecTriple(header, subs[i], subs[i+1], subs[i+2])
 			if !tripleOK {
 				sampleDropLog("dds: demux secure triple open failed, datagram dropped")
 
-				return nil, nil, changed, false
+				return nil, nil, nil, changed, false
 			}
 			out = append(out, inner)
 			verified = append(verified, true)
+			srtpsOpened = append(srtpsOpened, srtpsWasOpened)
 			changed = true
 			i += 2
 
@@ -4375,13 +5161,221 @@ func (b *Backend) resolveProtectedSubs(
 		if IsProtectedSubmessageID(sub.ID) {
 			sampleDropLog("dds: demux lone protected submessage %#02x, datagram dropped", sub.ID)
 
-			return nil, nil, changed, false
+			return nil, nil, nil, changed, false
 		}
 		out = append(out, sub)
 		verified = append(verified, false)
+		srtpsOpened = append(srtpsOpened, srtpsWasOpened)
 	}
 
-	return out, verified, changed, true
+	return out, verified, srtpsOpened, changed, true
+}
+
+// tryUnwrapSRTPS opens one whole-message SRTPS wrap at the head of subs.
+//
+// It reports handled=false when subs carries no whole-message wrap so
+// the caller walks subs unchanged. When handled, ok=false means the
+// caller must drop the whole datagram: the sender did not
+// authenticate, or the wrap did not verify under any stored key.
+func (b *Backend) tryUnwrapSRTPS(header rtps.Header, subs []rtps.RawSubmessage) ([]rtps.RawSubmessage, bool, bool) {
+	if !secIsSRTPSWrapped(subs) {
+		return subs, false, true
+	}
+
+	if !b.authenticateSender(header) {
+		sampleDropLog("dds: demux unauthenticated sender drops srtps datagram")
+
+		return nil, true, false
+	}
+
+	inner, ok := b.openSRTPSMessage(header, subs)
+	if !ok {
+		sampleDropLog("dds: demux srtps open failed, datagram dropped")
+
+		return nil, true, false
+	}
+
+	return inner, true, true
+}
+
+// secSRTPSReplayTransformFlag namespaces SRTPS replay claims away from
+// SEC-triple claims sharing the same store key, session, and suffix
+// space, so one kind never burns the other's nonces. Wire transform
+// ids stay small, so the top bit cannot collide with a real key id.
+const secSRTPSReplayTransformFlag uint32 = 1 << 31
+
+// participantOriginForHeader returns the participant GUID16 for one header prefix.
+//
+// SRTPS keys live under the participant GUID (header prefix plus the
+// participant entity), matching the local participant GUID egress
+// looks up. Writer-keyed records under the same prefix are tried as
+// candidates after it, mirroring encrypted-triple candidate opens.
+func participantOriginForHeader(header rtps.Header) [16]byte {
+	var origin [16]byte
+
+	copy(origin[:12], header.Prefix[:])
+	copy(origin[12:16], participantEntityID[:])
+
+	return origin
+}
+
+// openSRTPSMessage verifies and opens one whole-message SRTPS wrap.
+//
+// It mirrors openSecureTripleWithOrigin: candidate origins (the
+// participant GUID first, then known writer GUIDs under the header
+// prefix) try each stored revision of the wire transform id until
+// the origin-bound AAD verifies, claiming the nonce (origin, SRTPS
+// namespace, revision, session, suffix) before any open attempt via
+// claimSecNonce and releasing it on failure so no failed attempt
+// burns the nonce. The opened region is re-parsed as a full RTPS
+// message under the same header; malformed inner framing after a
+// successful verify still drops fail-closed. Callers gate on
+// authenticateSender first.
+//
+// Wire-kind enforcement runs per candidate origin on the
+// cryptographic success path (see checkSRTPSWireKind): the
+// SRTPS_PREFIX kind must stay within the negotiated pin capability
+// and satisfy the participant RTPS protection, else the claim
+// releases and the wrap drops fail-closed.
+func (b *Backend) openSRTPSMessage(header rtps.Header, subs []rtps.RawSubmessage) ([]rtps.RawSubmessage, bool) {
+	b.mu.RLock()
+	store := b.cryptoStore
+	b.mu.RUnlock()
+
+	if store == nil {
+		return nil, false
+	}
+
+	prefixSub := subs[0]
+	postfixSub := subs[len(subs)-1]
+	middle := subs[1 : len(subs)-1]
+
+	prefixFramed, err := secFrameSubmessage(prefixSub)
+	if err != nil {
+		return nil, false
+	}
+
+	postfixFramed, err := secFrameSubmessage(postfixSub)
+	if err != nil {
+		return nil, false
+	}
+
+	bodyRaw, err := secConcatFramedSubs(middle)
+	if err != nil {
+		return nil, false
+	}
+
+	prefixBody, err := secSubmessageBody(prefixFramed)
+	if err != nil {
+		return nil, false
+	}
+
+	prefix, err := secParsePrefix(prefixBody)
+	if err != nil {
+		return nil, false
+	}
+
+	baseKey := secReplayKey{
+		origin:      participantOriginForHeader(header),
+		transformID: prefix.transformID | secSRTPSReplayTransformFlag,
+		session:     prefix.session,
+		suffix:      binary.BigEndian.Uint64(prefix.iv[4:12]),
+	}
+
+	candidates := b.srtpsCandidateOrigins(header)
+
+	for _, origin := range candidates {
+		inner, ok := b.openSRTPSForOrigin(store, origin, baseKey, prefix, prefixFramed, bodyRaw, postfixFramed)
+		if ok {
+			hdr := header.Encode()
+			rebuilt := append([]byte(nil), hdr[:]...)
+			rebuilt = append(rebuilt, inner...)
+
+			_, innerSubs, decErr := rtps.DecodeMessage(rebuilt, nil)
+			if decErr != nil {
+				return nil, false
+			}
+
+			return innerSubs, true
+		}
+	}
+
+	return nil, false
+}
+
+// srtpsCandidateOrigins lists trial origins for one SRTPS wrap.
+//
+// The participant GUID leads because participant keys install under
+// it; known writer GUIDs under the same prefix follow so writer-keyed
+// records still open. Duplicates drop, preserving first-seen order.
+func (b *Backend) srtpsCandidateOrigins(header rtps.Header) [][16]byte {
+	out := [][16]byte{participantOriginForHeader(header)}
+
+	for _, origin := range b.secureCandidateOrigins(header) {
+		if !slices.Contains(out, origin) {
+			out = append(out, origin)
+		}
+	}
+
+	return out
+}
+
+// openSRTPSForOrigin tries every revision of one origin key for an SRTPS wrap.
+//
+// It claims the replay nonce per candidate revision before opening
+// and releases it on crypto failure, mirroring
+// openSecureTripleWithOrigin exactly.
+func (b *Backend) openSRTPSForOrigin(
+	store *crypto.KeyStore,
+	origin [16]byte,
+	baseKey secReplayKey,
+	prefix secPrefix,
+	prefixFramed, bodyRaw, postfixFramed []byte,
+) ([]byte, bool) {
+	latest, ok := store.LatestRevision(origin, prefix.transformID)
+	if !ok {
+		return nil, false
+	}
+
+	for rev := uint32(1); rev <= latest; rev++ {
+		rec, err := store.Lookup(origin, prefix.transformID, rev)
+		if err != nil {
+			continue
+		}
+
+		replayKey := baseKey
+		replayKey.origin = origin
+		replayKey.revision = rev
+
+		claimErr := b.claimSecNonce(replayKey)
+		if claimErr != nil {
+			continue
+		}
+
+		lookup := func(transformID, session uint32) ([]byte, []byte, error) {
+			if transformID != prefix.transformID {
+				return nil, nil, fmt.Errorf("dds: srtps key mismatch: %w", ErrSecuredTransformUnavailable)
+			}
+			return rec.SenderKey, rec.Salt, nil
+		}
+
+		opened, err := secUnwrapSRTPSMessage(prefixFramed, bodyRaw, postfixFramed, origin, lookup)
+		if err == nil {
+			kerr := b.checkSRTPSWireKind(prefix.kind)
+			if kerr != nil {
+				b.releaseSecNonce(replayKey)
+
+				return nil, false
+			}
+			b.advanceSecSessionFloor(replayKey)
+
+			return opened, true
+		}
+
+		b.releaseSecNonce(replayKey)
+	}
+
+	return nil, false
 }
 
 // knownInvalidSubmessage reports whether sub is a known invalid submessage.
@@ -4598,8 +5592,21 @@ func (b *Backend) snapshotRoutePorts(prefix GUIDPrefix) []int {
 // route table stores bare ports and the peer may listen on metatraffic.
 // A missing route counts a demux error loudly instead of silently dropping.
 // Failures count a demux error and log without failing the loop.
+// Discovery governance gates the plain send exactly like
+// sedpSender.SendSEDP: protected discovery or liveliness drops the
+// ack silently (the peer re-announces on its periodic loop, and
+// under RTPS protection the send choke wraps the ack instead).
 func (b *Backend) sendSedpAck(ctx context.Context, sender GUIDPrefix, ack rtps.RawSubmessage) {
 	if ctx.Err() != nil {
+		return
+	}
+	b.mu.RLock()
+	domain := b.domainID
+	b.mu.RUnlock()
+	err := b.checkDiscoveryEgressAllowed(domain)
+	if err != nil {
+		sampleDropLog("dds: demux sedp ack dropped by discovery governance: %v", err)
+
 		return
 	}
 	ports := b.snapshotRoutePorts(sender)
@@ -4838,7 +5845,9 @@ func logSedpHeartbeatEvict(evicted WriterGUID, haveEvicted bool) {
 // routeDiscoveryData enqueues one DATA submessage to SPDP or SEDP when builtin.
 //
 // It returns updated found flags so the whole datagram enqueues at most
-// once per path. Non-builtin DATA is left for the user path. The DATA
+// once per path. Non-builtin DATA is left for the user path. In secure
+// mode ParticipantGenericMessage DATA goes to the handshake driver and
+// never to the user path (tolerance mode keeps the legacy path). The DATA
 // decodes once via decodeDataOnce and the result is shared with sequence
 // tracking so the same sub is not decoded twice.
 func (b *Backend) routeDiscoveryData(
@@ -4866,6 +5875,12 @@ func (b *Backend) routeDiscoveryData(
 			b.enqueueSPDP(ctx, spdpCh, data)
 			spdpFound = true
 		}
+
+		return spdpFound, sedpFound
+	}
+
+	if isParticipantGenericWriter(writer) && b.secureEnabled() {
+		b.handleSecureGenericData(header, dataDecoded) //nolint:contextcheck // secure handshake sends are timeout-bounded fire-and-forget without caller context
 
 		return spdpFound, sedpFound
 	}
@@ -4949,6 +5964,31 @@ func participantMessageWriter() rtps.EntityID {
 // participantMessageReader returns the liveliness reader endpoint id.
 func participantMessageReader() rtps.EntityID {
 	return participantMessageReaderID
+}
+
+// participantGenericWriterID is the ParticipantGenericMessage writer for the
+// DDS Security stateless plus volatile channels per 7.4 and 9.3.2.
+//
+// Participant-level builtins use the second entity byte: SPDP takes 0x01,
+// BuiltinParticipantMessage (liveliness) takes 0x02, so the generic channel
+// takes the next free value 0x03 with the usual builtin kind bytes 0xC2
+// (writer) and 0xC7 (reader). It collides with neither the liveliness pair
+// above nor the SEDP writers, which use second byte 0x00. No hand-wrapped
+// fixture in this repo pins a generic entity id, so the allocation is free
+// here; Cyclone interop naming for this entity is a deferred item.
+var participantGenericWriterID = rtps.EntityID{0x00, 0x03, 0x00, 0xC2}
+
+// participantGenericReaderID is the ParticipantGenericMessage reader.
+var participantGenericReaderID = rtps.EntityID{0x00, 0x03, 0x00, 0xC7}
+
+// isParticipantGenericWriter reports whether id is the generic writer.
+func isParticipantGenericWriter(id rtps.EntityID) bool {
+	return id == participantGenericWriterID
+}
+
+// participantGenericWriter returns the generic writer endpoint id.
+func participantGenericWriter() rtps.EntityID {
+	return participantGenericWriterID
 }
 
 // noteParticipantMessageData asserts manual liveliness for one incoming
@@ -5051,6 +6091,15 @@ func (b *Backend) enqueueUserDataSub(ctx context.Context, header rtps.Header, su
 			return false
 		}
 		b.noteParticipantMessageData(header, dataDecoded)
+		return false
+	}
+	if isParticipantGenericWriter(writer) && b.secureEnabled() {
+		// Generic auth and volatile DATA belongs to the handshake driver
+		// (routeDiscoveryData already fed it on the dispatch path) and must
+		// never reach user TakeBytes. Direct callers that bypass dispatch
+		// drop fail-closed here.
+		sampleDropLog("dds: demux participant generic data dropped at user path")
+
 		return false
 	}
 	if writer == rtps.EntitySPDPWriter || sedpBuiltinWriter(writer) {
@@ -5209,14 +6258,23 @@ func (b *Backend) isSecTripleAt(subs []rtps.RawSubmessage, i int) bool {
 //
 // It reconstructs framed bytes for each sub, derives the origin as
 // the 16 byte sender GUID, and opens via openSecureTripleWithOrigin
-// per 10.5.3.3. Signed bodies (plaintext DATA) derive the origin
-// from the header prefix plus the inner writer id; encrypted bodies
+// per 10.5.3.3. Signed bodies (plaintext bearing submessages) derive
+// the origin from the header prefix plus the inner writer id; encrypted bodies
 // (SEC_BODY) try each known writer with a matching prefix and
 // return the first success. Failures deny fail-closed.
 func (b *Backend) tryOpenSecTriple(header rtps.Header, prefixSub, bodySub, postfixSub rtps.RawSubmessage) (rtps.RawSubmessage, bool) {
-	prefixFramed := secFrameSubmessage(prefixSub)
-	bodyFramed := secFrameSubmessage(bodySub)
-	postfixFramed := secFrameSubmessage(postfixSub)
+	prefixFramed, err := secFrameSubmessage(prefixSub)
+	if err != nil {
+		return rtps.RawSubmessage{}, false
+	}
+	bodyFramed, err := secFrameSubmessage(bodySub)
+	if err != nil {
+		return rtps.RawSubmessage{}, false
+	}
+	postfixFramed, err := secFrameSubmessage(postfixSub)
+	if err != nil {
+		return rtps.RawSubmessage{}, false
+	}
 	if bodySub.ID != secBodyID {
 		inner, ok := b.openSignedTriple(header, bodySub, prefixFramed, bodyFramed, postfixFramed)
 		if ok {
@@ -5228,14 +6286,21 @@ func (b *Backend) tryOpenSecTriple(header rtps.Header, prefixSub, bodySub, postf
 }
 
 // openSignedTriple opens a signed triple via the inner writer id.
+//
+// Any bearing submessage kind (DATA, DATA_FRAG, HEARTBEAT, GAP) derives
+// the origin the same way: header prefix plus the writer entity named
+// in the plaintext signed body. Sealed repairs and heartbeats rely on
+// this for DATA_FRAG and HEARTBEAT bodies, which are not DATA and so
+// cannot use decodeDataOnce. Non-bearing bodies fall back to the
+// candidate trial-open in the caller and fail closed there.
 func (b *Backend) openSignedTriple(header rtps.Header, bodySub rtps.RawSubmessage, prefixFramed, bodyFramed, postfixFramed []byte) (rtps.RawSubmessage, bool) {
-	decoded, ok := decodeDataOnce(bodySub)
+	writerID, ok := plainSubWriter(bodySub)
 	if !ok {
 		return rtps.RawSubmessage{}, false
 	}
 	var origin [16]byte
 	copy(origin[:12], header.Prefix[:])
-	copy(origin[12:16], decoded.WriterID[:])
+	copy(origin[12:16], writerID[:])
 	opened, err := b.openSecureTripleWithOrigin(prefixFramed, bodyFramed, postfixFramed, origin)
 	if err != nil {
 		return rtps.RawSubmessage{}, false
@@ -5998,10 +7063,28 @@ func writerGUIDFromEndpoint(id SEDPGUID) WriterGUID {
 // writer. Sending once synchronously here keeps SEDP ahead of the first
 // DATA sample on the same route set. Empty routes report ErrNoRoute so the
 // CLI route wait retries instead of sending DATA unmatched.
+//
+// Discovery governance gates the plain send exactly like
+// sedpSender.SendSEDP: protected discovery or liveliness denies the
+// announce instead of leaking plain SEDP bytes. A denied announce
+// is an optimization loss only (the periodic loop re-announces, and
+// under RTPS protection the send choke wraps it), so denial logs
+// sampled and returns nil to let the data path proceed under its
+// own gates instead of failing the publish solely on the announce.
 func (b *Backend) announceWriterOnce(ctx context.Context, ep SEDPEndpoint) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("dds: sedp announce context: %w", err)
+	}
+
+	b.mu.RLock()
+	domain := b.domainID
+	b.mu.RUnlock()
+	err = b.checkDiscoveryEgressAllowed(domain)
+	if err != nil {
+		sampleDropLog("dds: sedp announce once denied by discovery governance, skipping announce: %v", err)
+
+		return nil
 	}
 
 	ports := b.snapshotRoutes()
@@ -6554,6 +7637,15 @@ func routeError(topic string, domain uint32, err error) error {
 // silently dropping when routes vanish mid-call. Payloads above
 // fragSingleMax fragment via planFragSend into ordered DATA_FRAG with one
 // sequence.
+//
+// RTPS-only governance passes the pre-send gate below: both sub-paths
+// (sendData for a single DATA, sendPlainFrags for the fragment run plus
+// its terminal heartbeat) fan out exclusively through
+// sendToPortsForPrefix into the sendToPortsHosts SRTPS choke, which
+// seals the whole datagram before any host receives bytes or fails the
+// send closed when keys are missing. The ports are a unicast route
+// snapshot; no multicast DATA route exists here (the multicast sender
+// carries SPDP discovery only), so no branch bypasses the choke.
 func (b *Backend) publishPlainWithPorts(
 	ctx context.Context,
 	msg dataplane.OutgoingMessage,
@@ -6701,15 +7793,14 @@ func (b *Backend) alignPublisherGUID(snapPublisher *Publisher, writer WriterGUID
 // originAAD binds the sender origin GUID into the GCM additional data.
 //
 // It follows the transform.go fullAAD pattern: origin bytes plus the
-// framed SEC_PREFIX header bytes plus any external AAD. A ciphertext cut
-// from one origin never verifies under another because GCM open fails
-// closed on AAD mismatch. The origin comes from the sender key lookup
-// (header prefix plus writer GUID), never from the body.
-func originAAD(origin [16]byte, headerBytes, externalAAD []byte) []byte {
-	out := make([]byte, 0, len(origin)+len(headerBytes)+len(externalAAD))
+// framed SEC_PREFIX header bytes. A ciphertext cut from one origin
+// never verifies under another because GCM open fails closed on AAD
+// mismatch. The origin comes from the sender key lookup (header prefix
+// plus writer GUID), never from the body.
+func originAAD(origin [16]byte, headerBytes []byte) []byte {
+	out := make([]byte, 0, len(origin)+len(headerBytes))
 	out = append(out, origin[:]...)
 	out = append(out, headerBytes...)
-	out = append(out, externalAAD...)
 	return out
 }
 
@@ -6736,8 +7827,11 @@ func secWrapSubmessageWithOrigin(kind, transformID, session uint32, suffix uint6
 	binary.BigEndian.PutUint32(iv[0:4], session)
 	binary.BigEndian.PutUint64(iv[4:12], suffix)
 	prefix := secEncodePrefix(secPrefix{kind: kind, transformID: transformID, session: session, iv: iv})
-	prefixAAD := secFrameSubmessage(prefix)
-	aad := originAAD(origin, prefixAAD, nil)
+	prefixAAD, err := secFrameSubmessage(prefix)
+	if err != nil {
+		return nil, err
+	}
+	aad := originAAD(origin, prefixAAD)
 	var body rtps.RawSubmessage
 	if secKindEncrypts(kind) {
 		block, err := newAESCipher(sessionKey)
@@ -6757,7 +7851,7 @@ func secWrapSubmessageWithOrigin(kind, transformID, session uint32, suffix uint6
 		if err != nil {
 			return nil, err
 		}
-		return secJoinTriple(prefix, body, postfix), nil
+		return secJoinTriple(prefix, body, postfix)
 	}
 	tag, err := secGMACTag(sessionKey, iv[:], inner, aad)
 	if err != nil {
@@ -6771,19 +7865,23 @@ func secWrapSubmessageWithOrigin(kind, transformID, session uint32, suffix uint6
 	if err != nil {
 		return nil, err
 	}
-	return secJoinTriple(prefix, body, postfix), nil
+	return secJoinTriple(prefix, body, postfix)
 }
 
 // authorizeEgress denies plaintext egress for protected topics fail-closed.
 //
 // Tolerance mode (nil or disabled suite) allows and dispatch stays
 // byte-identical. When the suite is enabled governance decides via
-// checkPlainEgressAllowed: SIGN/ENCRYPT data, metadata, discovery,
-// liveliness, or RTPS kinds deny plain with
-// ErrSecuredTransformUnavailable instead of sending. Keyed SRTPS/submessage
-// egress must seal with secWrapSubmessageWithOrigin; with no negotiated
-// session keys on this path denial is the honest posture (see
-// trySecureEgressWrap for the keyed path when keys exist).
+// checkPlainEgressAllowed: SIGN/ENCRYPT data, metadata, discovery, or
+// liveliness kinds deny plain with ErrSecuredTransformUnavailable
+// instead of sending (framed publishes then seal per-submessage via
+// sealSecureEgressForPublish in dispatchPublish). The RTPS kind alone
+// does not deny: the sendToPortsHosts SRTPS choke seals the whole
+// datagram at send time or fails closed without keys, so a framed or
+// plain sample under RTPS-only governance leaves only SRTPS-wrapped.
+// Keyed per-submessage egress seals with secWrapSubmessageWithOrigin;
+// with no negotiated session keys on that path denial is the honest
+// posture (see trySecureEgressWrap for the keyed path when keys exist).
 func (b *Backend) authorizeEgress(topic string, domain uint32) error {
 	err := b.checkPlainEgressAllowed(topic, domain)
 	if err != nil {
@@ -6792,16 +7890,23 @@ func (b *Backend) authorizeEgress(topic string, domain uint32) error {
 	return nil
 }
 
-// trySecureEgressWrap seals one framed payload with origin-bound AAD when
-// protection requires it and session keys exist.
+// trySecureEgressWrap validates that protected egress for one topic is
+// sealable with origin-bound keys, without sealing anything.
 //
 // Tolerance mode (nil or disabled suite) reports not-required so the plain
 // framed path stays byte-identical. When the suite is enabled and
-// checkPlainEgressAllowed denies plain, this attempts origin-bound seal via
-// secWrapSubmessageWithOrigin when the crypto store holds a session key;
-// with no negotiated keys it returns the plain-denial error so callers
-// fail closed instead of sending plaintext.
+// checkPlainEgressAllowed denies plain, this dry-runs the sealability
+// checks only: a master record must resolve for origin and governance
+// must map to a wire kind. It deliberately does NOT call AllocateSuffix
+// or sealFramedWithOrigin: the previous form sealed and discarded the
+// result, burning a session suffix per probe. Callers that actually
+// send seal for real via sealSecureEgress or sealSubsForWriter. With
+// no negotiated keys it returns the plain-denial error so callers fail
+// closed instead of sending plaintext. The inner argument is accepted
+// for call-site compatibility and ignored: validation needs no payload.
 func (b *Backend) trySecureEgressWrap(topic string, domain uint32, origin [16]byte, inner []byte) error {
+	_ = inner
+
 	b.mu.RLock()
 	suite := b.secSuite
 	store := b.cryptoStore
@@ -6816,10 +7921,15 @@ func (b *Backend) trySecureEgressWrap(topic string, domain uint32, origin [16]by
 	if store == nil {
 		return fmt.Errorf("dds: secure egress without session keys for %q: %w", topic, ErrSecuredTransformUnavailable)
 	}
-	if len(inner) == 0 {
-		return fmt.Errorf("dds: secure egress needs transform for %q: %w", topic, ErrSecuredTransformUnavailable)
+	cfg, err := suite.GetTopicSecurityConfigInDomain(topic, domain)
+	if err != nil {
+		return fmt.Errorf("dds: secure egress without verified governance for %q: %w", topic, err)
 	}
-	_, err = b.sealSecureEgress(topic, domain, origin, inner)
+	rec, _, _, err := b.lookupEgressMaster(origin)
+	if err != nil {
+		return err
+	}
+	_, err = secureKindForDataProtection(cfg.DataProtection, len(rec.SenderKey))
 	if err != nil {
 		return err
 	}
@@ -6878,7 +7988,11 @@ func (b *Backend) lookupEgressMasterExact(origin [16]byte, keyID, revision uint3
 // holding keys under more than one key id fail closed as ambiguous instead
 // of first-hit sweeping: egress must select the negotiated key id via
 // lookupEgressMasterExact. Missing keys fail closed with
-// ErrSecuredTransformUnavailable so callers deny plain instead of sending.
+// ErrSecuredTransformUnavailable so callers deny plain instead of sending,
+// with one exception: a missing record for a LOCAL writer or participant
+// origin that an authenticated handshake already minted material for is
+// registered lazily (see ensureLocalEgressKey) and the scan retries once,
+// so writers declared after handshake completion seal like the rest.
 func (b *Backend) lookupEgressMaster(origin [16]byte) (crypto.MasterRecord, uint32, uint32, error) {
 	b.mu.RLock()
 	store := b.cryptoStore
@@ -6886,23 +8000,17 @@ func (b *Backend) lookupEgressMaster(origin [16]byte) (crypto.MasterRecord, uint
 	if store == nil {
 		return crypto.MasterRecord{}, 0, 0, fmt.Errorf("dds: secure egress without store: %w", ErrSecuredTransformUnavailable)
 	}
-	var found crypto.MasterRecord
-	var foundKeyID, foundRev uint32
-	hits := 0
-	for _, keyID := range []uint32{1, 2, 3, 4} {
-		rev, ok := store.LatestRevision(origin, keyID)
-		if !ok {
-			continue
-		}
-		rec, err := store.Lookup(origin, keyID, rev)
-		if err != nil {
-			continue
-		}
-		hits++
-		if hits == 1 {
-			found, foundKeyID, foundRev = rec, keyID, rev
-		}
+
+	found, foundKeyID, foundRev, hits := scanEgressMaster(origin, store)
+
+	if hits == 0 && b.ensureLocalEgressKey(origin) {
+		found, foundKeyID, foundRev, hits = scanEgressMaster(origin, store)
 	}
+
+	if hits == 1 {
+		b.flushPendingLocalKey(origin)
+	}
+
 	if hits == 0 {
 		return crypto.MasterRecord{}, 0, 0, fmt.Errorf("dds: secure egress without session keys: %w", ErrSecuredTransformUnavailable)
 	}
@@ -6910,6 +8018,37 @@ func (b *Backend) lookupEgressMaster(origin [16]byte) (crypto.MasterRecord, uint
 		return crypto.MasterRecord{}, 0, 0, fmt.Errorf("dds: secure egress ambiguous keys, select exact key id: %w", ErrSecuredTransformUnavailable)
 	}
 	return found, foundKeyID, foundRev, nil
+}
+
+// scanEgressMaster resolves the single egress record for origin in
+// store across the key id scan set, reporting the hit count so the
+// caller can distinguish missing from ambiguous keys.
+func scanEgressMaster(origin [16]byte, store *crypto.KeyStore) (crypto.MasterRecord, uint32, uint32, int) {
+	var found crypto.MasterRecord
+
+	var foundKeyID, foundRev uint32
+
+	hits := 0
+
+	for _, keyID := range []uint32{1, 2, 3, 4} {
+		rev, ok := store.LatestRevision(origin, keyID)
+		if !ok {
+			continue
+		}
+
+		rec, err := store.Lookup(origin, keyID, rev)
+		if err != nil {
+			continue
+		}
+
+		hits++
+
+		if hits == 1 {
+			found, foundKeyID, foundRev = rec, keyID, rev
+		}
+	}
+
+	return found, foundKeyID, foundRev, hits
 }
 
 // noteRolloverHold observes hold-before-use per 9.5.1.9.
@@ -6951,6 +8090,18 @@ func noteRolloverHold(store *crypto.KeyStore, origin [16]byte, keyID, rev uint32
 // suite) reports not-required; protected topics without keys deny
 // fail-closed.
 func (b *Backend) sealSecureEgress(topic string, domain uint32, origin [16]byte, inner []byte) ([]byte, error) {
+	return b.sealSecureEgressProt(topic, domain, origin, inner, "")
+}
+
+// sealSecureEgressProt seals one inner framed submessage using one explicit
+// protection kind.
+//
+// An empty protection selects the topic data protection kind, matching
+// sealSecureEgress. Control submessages (HEARTBEAT, GAP) sealed under
+// metadata or liveliness governance pass that kind explicitly, because
+// data protection may be NONE there while the control still requires a
+// transform. The wire kind mapping is identical either way.
+func (b *Backend) sealSecureEgressProt(topic string, domain uint32, origin [16]byte, inner []byte, protection string) ([]byte, error) {
 	b.mu.RLock()
 	suite := b.secSuite
 	store := b.cryptoStore
@@ -6961,38 +8112,190 @@ func (b *Backend) sealSecureEgress(topic string, domain uint32, origin [16]byte,
 	if len(inner) < 4 {
 		return nil, fmt.Errorf("dds: secure egress inner truncated: %w", ErrSecuredTransformUnavailable)
 	}
+	kind, keyID, session, suffix, sessionKey, err := b.sealEgressMaterials(topic, domain, origin, protection, suite, store)
+	if err != nil {
+		return nil, err
+	}
+	return sealFramedWithOrigin(kind, keyID, session, suffix, sessionKey, origin, inner)
+}
+
+// sealEgressMaterials resolves governance, master key, and a fresh
+// session key for one seal.
+//
+// It owns the branch-heavy resolution half of sealSecureEgressProt so
+// the caller stays a thin guard plus seal call. An empty protection
+// selects the topic data protection kind.
+func (b *Backend) sealEgressMaterials(topic string, domain uint32, origin [16]byte, protection string, suite *ddssecurity.Suite, store *crypto.KeyStore) (uint32, uint32, uint32, uint64, []byte, error) {
 	cfg, err := suite.GetTopicSecurityConfigInDomain(topic, domain)
 	if err != nil {
-		return nil, fmt.Errorf("dds: secure egress without verified governance for %q: %w", topic, err)
+		return 0, 0, 0, 0, nil, fmt.Errorf("dds: secure egress without verified governance for %q: %w", topic, err)
+	}
+	if protection == "" {
+		protection = cfg.DataProtection
 	}
 	rec, keyID, rev, err := b.lookupEgressMaster(origin)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, nil, err
 	}
 	err = noteRolloverHold(store, origin, keyID, rev)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, nil, err
 	}
-	kind, err := secureKindForDataProtection(cfg.DataProtection, len(rec.SenderKey))
+	kind, err := secureKindForDataProtection(protection, len(rec.SenderKey))
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, nil, err
 	}
 	session, suffix, err := store.AllocateSuffix(origin, keyID, rev)
 	if err != nil {
-		return nil, fmt.Errorf("dds: secure egress allocate: %w", err)
+		return 0, 0, 0, 0, nil, fmt.Errorf("dds: secure egress allocate: %w", err)
 	}
 	keySize, err := secKindKeySize(kind)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, nil, err
 	}
 	sessionKey, err := crypto.DeriveSessionKey(rec.SenderKey, rec.Salt, session, "SessionKey")
 	if err != nil {
-		return nil, fmt.Errorf("dds: secure egress session key: %w", err)
+		return 0, 0, 0, 0, nil, fmt.Errorf("dds: secure egress session key: %w", err)
 	}
 	if len(sessionKey) > keySize {
 		sessionKey = sessionKey[:keySize]
 	}
-	return sealFramedWithOrigin(kind, keyID, session, suffix, sessionKey, origin, inner)
+	return kind, keyID, session, suffix, sessionKey, nil
+}
+
+// topicForLocalWriterGUID returns the DDS topic of one local writer, or
+// false when the writer is not a declared local endpoint.
+//
+// Repair and heartbeat egress name the writer GUID directly, so its
+// topic must resolve from the local SEDP table: sealing without a
+// verified topic would guess governance and could send plain.
+func (b *Backend) topicForLocalWriterGUID(guid WriterGUID) (string, bool) {
+	return b.topicForWriterGUIDFrom(guid, true)
+}
+
+// protectionKindForBearingSub picks the governance protection kind that
+// forces one bearing submessage to seal, or "" when it may go plain.
+//
+// The receiver plain-topic ingress gate denies a plain bearing
+// submessage when ANY of topic data, topic metadata, discovery, or
+// liveliness requires a transform, plus RTPS protection for a sub
+// that did not arrive inside a verified SRTPS wrap
+// (checkPlainIngressAllowed), so sealing triggers on this any-of set
+// regardless: a sealed bearing sub stays verified on every path,
+// wrapped or not. The first requiring kind in data, metadata, RTPS,
+// liveliness, discovery order drives the wire kind; every kind maps
+// through secureKindForDataProtection identically.
+func protectionKindForBearingSub(cfg access.TopicSecurityConfig, pcfg access.ParticipantSecurityConfig) string {
+	for _, kind := range []string{
+		cfg.DataProtection,
+		cfg.MetadataProtection,
+		pcfg.RTPSProtection,
+		pcfg.LivelinessProtection,
+		pcfg.DiscoveryProtection,
+	} {
+		if protectionRequiresTransform(kind) {
+			return kind
+		}
+	}
+
+	return ""
+}
+
+// sealSubsForWriter seals each bearing submessage for one local writer
+// when governance requires a transform, else returns them plain.
+//
+// DATA, DATA_FRAG, HEARTBEAT, and GAP each seal in their own SEC triple
+// (one inner submessage per triple is what resolveProtectedSubs opens),
+// so a sealed DATA plus its heartbeat is two triples in one datagram,
+// never one multi-inner triple and never a sealed DATA followed by a
+// plain HEARTBEAT: a plain trailing heartbeat makes the receiver drop
+// the whole datagram under plain-ingress governance. Non-bearing subs
+// (ACKNACK, NACKFRAG, INFO_DST) pass through plain here; the
+// sendUserControl egress gate and the SRTPS send choke own them.
+// Tolerance
+// mode returns subs unchanged byte-identical. Under an enabled suite
+// an unknown local writer topic, unverified governance, missing keys,
+// or an oversize framed body fails closed with an error and no plain
+// fallback. Origin is the writer GUID itself, matching the publish
+// seal path.
+func (b *Backend) sealSubsForWriter(guid WriterGUID, subs []rtps.RawSubmessage) ([]rtps.RawSubmessage, error) {
+	if !b.secureEnabled() {
+		return subs, nil
+	}
+
+	topic, ok := b.topicForLocalWriterGUID(guid)
+	if !ok {
+		return nil, fmt.Errorf("dds: secure egress without topic for writer %x: %w", guid[:], ErrSecuredTransformUnavailable)
+	}
+
+	b.mu.RLock()
+	suite := b.secSuite
+	domain := b.domainID
+	b.mu.RUnlock()
+
+	cfg, err := suite.GetTopicSecurityConfigInDomain(topic, domain)
+	if err != nil {
+		return nil, fmt.Errorf("dds: secure egress without verified governance for %q: %w", topic, err)
+	}
+	pcfg, err := suite.GetParticipantSecurityConfigInDomain("", domain)
+	if err != nil {
+		return nil, fmt.Errorf("dds: secure egress without verified participant governance for %q: %w", topic, err)
+	}
+
+	protection := protectionKindForBearingSub(cfg, pcfg)
+	if protection == "" {
+		return subs, nil
+	}
+
+	var origin [16]byte
+	copy(origin[:], guid[:])
+
+	out := make([]rtps.RawSubmessage, 0, len(subs)*3)
+	for _, sub := range subs {
+		wire, err := b.sealOneSubForWriter(topic, domain, origin, protection, sub)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, wire...)
+	}
+
+	return out, nil
+}
+
+// sealOneSubForWriter seals one bearing submessage into its SEC triple,
+// or returns it plain when the kind carries no topic payload.
+//
+// DATA, DATA_FRAG, HEARTBEAT, and GAP seal; every other kind passes
+// through for the sendUserControl gate to own.
+func (b *Backend) sealOneSubForWriter(topic string, domain uint32, origin [16]byte, protection string, sub rtps.RawSubmessage) ([]rtps.RawSubmessage, error) {
+	switch sub.ID {
+	case rtps.SubmessageData, rtps.SubmessageDataFrag, rtps.SubmessageHeartbeat, rtps.SubmessageGap:
+	default:
+		return []rtps.RawSubmessage{sub}, nil
+	}
+	inner, err := secFrameSubmessage(sub)
+	if err != nil {
+		return nil, err
+	}
+	sealed, err := b.sealSecureEgressProt(topic, domain, origin, inner, protection)
+	if err != nil {
+		return nil, err
+	}
+	first, second, third, err := secSplitTriple(sealed)
+	if err != nil {
+		return nil, fmt.Errorf("dds: secure egress split: %w", err)
+	}
+
+	out := make([]rtps.RawSubmessage, 0, 3)
+	for _, framed := range [][]byte{first, second, third} {
+		raw, err := framedBytesToRaw(framed)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, raw)
+	}
+
+	return out, nil
 }
 
 // sealFramedWithOrigin seals one inner submessage with origin-bound AAD.
@@ -7027,6 +8330,14 @@ func sealFramedWithOrigin(kind, transformID, session uint32, suffix uint64, sess
 // the session counter. The seen window hands out-of-order delivery
 // within secReplayWindow nonces, matching that transform's reorder
 // allowance.
+//
+// Wire-kind enforcement runs on the cryptographic success path
+// before the session floor advances: the SEC_PREFIX kind must stay
+// within the negotiated pin capability and satisfy the governing
+// topic or builtin protection for this origin (see
+// checkSecTripleWireKind). A mismatch releases the replay claim
+// and denies fail-closed, so a sender cannot downgrade ENCRYPT
+// governance to a GMAC seal the key size alone would open.
 func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []byte, origin [16]byte) ([]byte, error) {
 	b.mu.RLock()
 	store := b.cryptoStore
@@ -7056,38 +8367,67 @@ func (b *Backend) openSecureTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw []by
 	}
 	var lastErr error
 	for rev := uint32(1); rev <= latest; rev++ {
-		rec, err := store.Lookup(origin, prefix.transformID, rev)
-		if err != nil {
-			continue
+		opened, rerr, abort := b.tryOpenTripleRevision(store, origin, baseKey, rev, prefix, prefixRaw, bodyRaw, postfixRaw)
+		if abort {
+			return nil, rerr
 		}
-		replayKey := baseKey
-		replayKey.revision = rev
-		claimErr := b.claimSecNonce(replayKey)
-		if claimErr != nil {
-			lastErr = claimErr
-
-			continue
+		if rerr != nil {
+			lastErr = rerr
 		}
-		lookup := func(transformID, session uint32) ([]byte, []byte, error) {
-			if transformID != prefix.transformID {
-				return nil, nil, fmt.Errorf("dds: secure ingress key mismatch: %w", ErrSecuredTransformUnavailable)
-			}
-			return rec.SenderKey, rec.Salt, nil
-		}
-		opened, err := secUnwrapTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw, origin, lookup)
-		if err == nil {
-			b.advanceSecSessionFloor(replayKey)
-
+		if opened != nil {
 			return opened, nil
 		}
-		b.releaseSecNonce(replayKey)
-		lastErr = err
 	}
 
 	if lastErr == nil {
 		lastErr = fmt.Errorf("dds: secure ingress unknown key %d: %w", prefix.transformID, ErrSecuredTransformUnavailable)
 	}
 	return nil, lastErr
+}
+
+// tryOpenTripleRevision attempts one stored revision of one SEC
+// triple under one origin.
+//
+// It reports the opened inner bytes on cryptographic success plus
+// wire-kind pass, a retryable error for lookup, claim, and crypto
+// failures (the caller records it and tries the next revision),
+// and abort=true with
+// the kind error when the opened wire kind violates the negotiated
+// pin or governing protection (the caller stops trying revisions
+// for this origin; its candidate loop may still try other origins).
+// Failed attempts release their replay claim so no nonce burns.
+func (b *Backend) tryOpenTripleRevision(store *crypto.KeyStore, origin [16]byte, baseKey secReplayKey, rev uint32, prefix secPrefix, prefixRaw, bodyRaw, postfixRaw []byte) ([]byte, error, bool) {
+	rec, err := store.Lookup(origin, prefix.transformID, rev)
+	if err != nil {
+		return nil, fmt.Errorf("dds: secure ingress revision lookup: %w", err), false
+	}
+	replayKey := baseKey
+	replayKey.revision = rev
+	claimErr := b.claimSecNonce(replayKey)
+	if claimErr != nil {
+		return nil, claimErr, false
+	}
+	lookup := func(transformID, session uint32) ([]byte, []byte, error) {
+		if transformID != prefix.transformID {
+			return nil, nil, fmt.Errorf("dds: secure ingress key mismatch: %w", ErrSecuredTransformUnavailable)
+		}
+		return rec.SenderKey, rec.Salt, nil
+	}
+	opened, err := secUnwrapTripleWithOrigin(prefixRaw, bodyRaw, postfixRaw, origin, lookup)
+	if err != nil {
+		b.releaseSecNonce(replayKey)
+
+		return nil, err, false
+	}
+	kerr := b.checkSecTripleWireKind(prefix.kind, origin)
+	if kerr != nil {
+		b.releaseSecNonce(replayKey)
+
+		return nil, kerr, true
+	}
+	b.advanceSecSessionFloor(replayKey)
+
+	return opened, nil, false
 }
 
 // claimSecNonce records one nonce before decryption and reports replay.
@@ -7191,6 +8531,14 @@ func (b *Backend) advanceSecSessionFloor(key secReplayKey) {
 // synchronously before DATA so single shot publishers do not exit before
 // the periodic loop sends it. Route misses map to routeError so the CLI can
 // retry with backoff.
+//
+// Submessage-protected topics with a plain CDR sample deny
+// fail-closed here: the plain interop wire format is defined for
+// unprotected subscribers, so sealing it would change the bytes a
+// foreign plain reader expects. Framed samples seal via
+// sealSecureEgressForPublish instead. RTPS-only protection does not
+// deny here: the sample leaves plain at this layer and the
+// sendToPortsHosts SRTPS choke seals the whole datagram at send.
 func (b *Backend) dispatchPublish(
 	ctx context.Context,
 	msg dataplane.OutgoingMessage,
@@ -7209,15 +8557,13 @@ func (b *Backend) dispatchPublish(
 	err = b.authorizeEgress(msg.TopicName, snap.domain)
 	if err != nil {
 		if !isPlain {
-			var origin [16]byte
-			copy(origin[:], writer[:])
-			sealed, pubSeq, rtpsSeq, plainPayload, serr := b.sealSecureEgressForPublish(msg, snap, writer, origin)
-			if serr != nil {
-				b.publishMu.Unlock()
+			serr := b.sendSealedOrFragmentedPublish(ctx, msg, snap, writer, ports)
+			b.publishMu.Unlock()
+			if errors.Is(serr, errSecureSealUnavailable) {
 				return err
 			}
-			b.publishMu.Unlock()
-			return b.sendSecureTriple(ctx, msg, snap, writer, ports, sealed, pubSeq, rtpsSeq, plainPayload)
+
+			return serr
 		}
 		b.publishMu.Unlock()
 
@@ -7225,7 +8571,7 @@ func (b *Backend) dispatchPublish(
 	}
 
 	if !isPlain {
-		return b.dispatchFramedPublish(ctx, msg, snap, ep, writer, ports)
+		return b.dispatchFramedPublish(ctx, msg, snap, ep, ports)
 	}
 
 	b.publishMu.Unlock()
@@ -7233,16 +8579,17 @@ func (b *Backend) dispatchPublish(
 	return b.publishPlainAfterWait(ctx, msg, snap, ep, writer)
 }
 
-// probeDispatchEgress keeps the origin-bound seal wired on deny paths.
-func probeDispatchEgress(b *Backend, topic string, domain uint32, writer WriterGUID) {
-	var origin [16]byte
-	copy(origin[:], writer[:])
-	// Protected topics deny plain above, then attempt the keyed seal
-	// before failing closed so future session keys flow through
-	// sealFramedWithOrigin. Probe errors never override the deny error.
-	probeErr := b.trySecureEgressWrap(topic, domain, origin, nil)
-	_ = probeErr
-}
+// errSecureEgressNeedsFrags reports that one framed payload exceeds
+// the single DATA submessage cap and must ride sealed DATA_FRAG
+// fragments instead (see sendSecureFragmentedPublish). Sequences
+// claimed before the check already rolled back when this surfaces,
+// so the fragmented fallback reclaims the same sequences.
+var errSecureEgressNeedsFrags = errors.New("dds: secure egress framed payload exceeds single submessage cap")
+
+// errSecureSealUnavailable reports that the single-DATA seal path
+// failed for a non-size reason, so dispatchPublish returns the
+// original authorization denial instead of the seal error.
+var errSecureSealUnavailable = errors.New("dds: secure egress seal unavailable")
 
 // sealSecureEgressForPublish builds and seals one framed DATA submessage.
 //
@@ -7251,7 +8598,11 @@ func probeDispatchEgress(b *Backend, topic string, domain uint32, writer WriterG
 // the framed DATA with origin-bound AAD per 10.5.3.3. The returned
 // triple is three framed submessages ready for sendSecureTriple.
 // Failures roll back both sequences so a retry reuses the same
-// sequences. Tolerance mode (nil suite) never reaches here because
+// sequences. A framed DATA body above the uint16 submessage cap fails
+// here with errSecureEgressNeedsFrags (sequences rolled back) so
+// dispatchPublish falls back to the sealed fragment run instead of
+// truncating the length.
+// Tolerance mode (nil suite) never reaches here because
 // dispatchPublish only calls it when authorizeEgress denies.
 func (b *Backend) sealSecureEgressForPublish(msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID, origin [16]byte) ([]byte, uint64, uint64, []byte, error) {
 	if snap.publisher == nil {
@@ -7279,6 +8630,17 @@ func (b *Backend) sealSecureEgressForPublish(msg dataplane.OutgoingMessage, snap
 		snap.publisher.rollbackPublishTo(pubSeq)
 		return nil, 0, 0, nil, fmt.Errorf("dds: secure egress validate: %w", err)
 	}
+	// The single-DATA cap is fragSingleMax for the plain DATA body,
+	// but the sealed SEC_BODY submessage additionally carries its
+	// 4-byte length prefix, the framed inner header, and the
+	// 16-byte GCM tag, so payloads within that overhead of the cap
+	// would fail submessage framing at encode time. Fragment from
+	// fragSingleMax-48 up so every single-sealed send fits.
+	if uint64(len(payload)) > uint64(fragSingleMax-48) {
+		snap.publisher.rollbackPublishTo(pubSeq)
+
+		return nil, 0, 0, nil, fmt.Errorf("dds: secure egress payload %d above single %d: %w", len(payload), fragSingleMax-48, errSecureEgressNeedsFrags)
+	}
 	rtpsSeq, err := b.nextRTPSSeqFor(writer)
 	if err != nil {
 		snap.publisher.rollbackPublishTo(pubSeq)
@@ -7298,7 +8660,12 @@ func (b *Backend) sealSecureEgressForPublish(msg dataplane.OutgoingMessage, snap
 		b.rollbackSeqFor(writer, rtpsSeq)
 		return nil, 0, 0, nil, fmt.Errorf("dds: secure egress submessage: %w", err)
 	}
-	inner := secFrameSubmessage(raw)
+	inner, err := secFrameSubmessage(raw)
+	if err != nil {
+		snap.publisher.rollbackPublishTo(pubSeq)
+		b.rollbackSeqFor(writer, rtpsSeq)
+		return nil, 0, 0, nil, err
+	}
 	sealed, err := b.sealSecureEgress(msg.TopicName, snap.domain, origin, inner)
 	if err != nil {
 		snap.publisher.rollbackPublishTo(pubSeq)
@@ -7308,13 +8675,18 @@ func (b *Backend) sealSecureEgressForPublish(msg dataplane.OutgoingMessage, snap
 	return sealed, pubSeq, rtpsSeq, payload, nil
 }
 
-// sendSecureTriple sends one sealed SEC triple plus heartbeat.
+// sendSecureTriple sends one sealed SEC triple.
 //
 // The triple comes from sealSecureEgressForPublish and already binds
 // origin per 10.5.3.3. It splits the triple into three submessages,
-// appends a heartbeat, encodes one RTPS message, and unicasts to
-// each route. History stores the plain payload so repairs reseal
-// fresh. Failures roll back both publisher and RTPS sequences.
+// encodes one RTPS message carrying only the triple, and unicasts to
+// each route. No trailing heartbeat rides along: resolveProtectedSubs
+// opens one inner submessage per triple and the receiver plain-ingress
+// gate drops the whole datagram when a plain HEARTBEAT follows a
+// triple for a protected topic. Liveliness travels separately and
+// sealed via buildHeartbeatMessage / buildHistoryHeartbeatMessage.
+// History stores the plain payload so repairs reseal fresh.
+// Failures roll back both publisher and RTPS sequences.
 func (b *Backend) sendSecureTriple(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID, ports []int, sealedTriple []byte, pubSeq, rtpsSeq uint64, plainPayload []byte) error {
 	uni, local, history, err := b.secureSendTransport(snap, writer, pubSeq, rtpsSeq, ports, msg.TopicName, snap.domain)
 	if err != nil {
@@ -7324,7 +8696,7 @@ func (b *Backend) sendSecureTriple(ctx context.Context, msg dataplane.OutgoingMe
 	if err != nil {
 		return err
 	}
-	encoded, err := b.encodeSecureTriple(local, writer, rtpsSeq, triple)
+	encoded, err := b.encodeSecureTriple(local, triple)
 	if err != nil {
 		b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
 		return err
@@ -7340,6 +8712,197 @@ func (b *Backend) sendSecureTriple(ctx context.Context, msg dataplane.OutgoingMe
 	if history != nil {
 		history.store(writer, rtpsSeq, plainPayload)
 	}
+	return nil
+}
+
+// sendSealedOrFragmentedPublish seals one framed publish through
+// the single-DATA path, falling back to the sealed fragment run
+// when the framed payload exceeds the single submessage cap.
+//
+// The caller holds publishMu. A non-size seal failure returns
+// errSecureSealUnavailable so dispatchPublish can surface the
+// original authorization denial, matching the pre-fragment
+// behavior. Send failures from either path return their own error.
+func (b *Backend) sendSealedOrFragmentedPublish(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID, ports []int) error {
+	var origin [16]byte
+	copy(origin[:], writer[:])
+	sealed, pubSeq, rtpsSeq, plainPayload, serr := b.sealSecureEgressForPublish(msg, snap, writer, origin) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
+	if serr != nil {
+		if errors.Is(serr, errSecureEgressNeedsFrags) {
+			return b.sendSecureFragmentedPublish(ctx, msg, snap, writer, ports)
+		}
+
+		return fmt.Errorf("dds: secure egress seal: %w", errSecureSealUnavailable)
+	}
+
+	return b.sendSecureTriple(ctx, msg, snap, writer, ports, sealed, pubSeq, rtpsSeq, plainPayload)
+}
+
+// prepareSecureFragPayload claims the publisher sequence and builds
+// the framed payload plus fragment geometry for one fragmented
+// sealed publish.
+//
+// The claimed sequence rolls back on every failure after the
+// claim, so callers retry with the same sequence. The framed
+// payload stays bounded by maxPayloadLen, matching the plain
+// fragment path cap.
+func (b *Backend) prepareSecureFragPayload(msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID) (uint64, []byte, uint32, uint16, uint32, error) {
+	if snap.publisher == nil {
+		return 0, nil, 0, 0, 0, fmt.Errorf("dds: secure egress without publisher: %w", ErrDataPathNotWired)
+	}
+	snap.publisher.mu.Lock()
+	pubSeq := snap.publisher.next
+	if pubSeq == 0 {
+		snap.publisher.mu.Unlock()
+
+		return 0, nil, 0, 0, 0, fmt.Errorf("dds: secure egress sequence overflow: %w", ErrInvalidFrame)
+	}
+	if pubSeq == ^uint64(0) {
+		snap.publisher.next = 0
+	} else {
+		snap.publisher.next = pubSeq + 1
+	}
+	snap.publisher.mu.Unlock()
+	frame, err := encodeNextFrame(writer, pubSeq, msg, "publish to")
+	if err != nil {
+		snap.publisher.rollbackPublishTo(pubSeq)
+
+		return 0, nil, 0, 0, 0, err
+	}
+	payload, err := MarshalRTPSPayload(frame)
+	if err != nil {
+		snap.publisher.rollbackPublishTo(pubSeq)
+
+		return 0, nil, 0, 0, 0, fmt.Errorf("dds: secure egress frag validate: %w", err)
+	}
+	if uint64(len(payload)) > uint64(maxPayloadLen) {
+		snap.publisher.rollbackPublishTo(pubSeq)
+
+		return 0, nil, 0, 0, 0, fmt.Errorf("dds: secure egress frag payload %d above cap %d: %w", len(payload), maxPayloadLen, ErrInvalidFrame)
+	}
+	sampleSize := uint32(len(payload)) //nolint:gosec // G115: framed payload capped at maxPayloadLen above, fits uint32
+	fragmentSize, total, err := planFragSend(sampleSize)
+	if err != nil {
+		snap.publisher.rollbackPublishTo(pubSeq)
+
+		return 0, nil, 0, 0, 0, fmt.Errorf("dds: secure egress frag plan: %w", err)
+	}
+
+	return pubSeq, payload, sampleSize, fragmentSize, total, nil
+}
+
+// sendSecureFragRun emits the sealed DATA_FRAG run plus its
+// terminal heartbeat for one fragmented publish.
+//
+// Any failure rolls back both claimed sequences so a retry reuses
+// them. Fragments pace exactly like the plain and repair runs.
+func (b *Backend) sendSecureFragRun(ctx context.Context, uni *rtps.UnicastConn, snap publishSnapshot, writer WriterGUID, ports []int, pubSeq, rtpsSeq uint64, payload []byte, sampleSize uint32, fragmentSize uint16, total uint32) error {
+	timer := time.NewTimer(fragSendPace)
+	defer timer.Stop()
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	for fragNum := uint32(1); fragNum <= total; fragNum++ {
+		err := ctx.Err()
+		if err != nil {
+			b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
+
+			return fmt.Errorf("dds: secure egress frag context: %w", err)
+		}
+		fragData := fragSlice(payload, fragNum, total, fragmentSize)
+		fragMsg, ferr := b.buildRepairFragMessage(writer, rtpsSeq, fragNum, total, fragmentSize, sampleSize, fragData) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
+		if ferr != nil {
+			b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
+
+			return ferr
+		}
+		sent, last := b.sendToPortsForPrefix(ctx, uni, writerPrefixOf(writer), ports, fragMsg)
+		if sent == 0 {
+			b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
+
+			return secureFragSendError(last, "frag")
+		}
+		if fragNum < total && !paceFragSend(timer, ctx) {
+			b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
+
+			return fmt.Errorf("dds: secure egress frag pacing: %w", ctx.Err())
+		}
+	}
+	hb, err := b.buildHeartbeatMessage(writer, rtpsSeq) //nolint:contextcheck // seal path has no caller context; lazy volatile distribution owns a bounded timeout context (see ensureLocalEgressKey)
+	if err != nil {
+		b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
+
+		return err
+	}
+	sent, last := b.sendToPortsForPrefix(ctx, uni, writerPrefixOf(writer), ports, hb)
+	if sent == 0 {
+		b.rollbackSecureSend(snap, writer, pubSeq, rtpsSeq)
+
+		return secureFragSendError(last, "frag heartbeat")
+	}
+
+	return nil
+}
+
+// secureFragSendError maps one zero-send fragment failure without a
+// route snapshot (the caller rolls sequences back before calling).
+func secureFragSendError(last error, what string) error {
+	if last != nil {
+		return fmt.Errorf("dds: secure egress %s send: %w", what, last)
+	}
+
+	return fmt.Errorf("dds: secure egress %s without route: %w", what, ErrNoRoute)
+}
+
+// sendSecureFragmentedPublish sends one oversize framed sample as
+// a sealed DATA_FRAG run.
+//
+// The caller (dispatchPublish) holds publishMu and owns the unlock;
+// this helper never unlocks. Choice of level: fragment the framed
+// payload itself (the exact bytes MarshalRTPSPayload produced for
+// the single-DATA seal path) as the payload of the plain fragment
+// geometry, then seal each DATA_FRAG submessage separately, reusing
+// buildRepairFragMessage so initial fragments seal exactly like
+// repair fragments. Receiver reassembly therefore yields the framed
+// bytes unchanged and payload integrity holds end to end: every
+// fragment arrives verified behind authenticateSender plus the
+// open triple, and handleDataFrag reassembles only verified subs.
+// Geometry (fragment size, totals, pacing, terminal heartbeat)
+// mirrors sendPlainFragRun and sendRepairFrags via planFragSend and
+// fragSlice, and the framed payload stays bounded by the same
+// maxPayloadLen cap the plain path enforces. Sequences claimed
+// here (publisher frame sequence plus RTPS sequence) roll back on
+// any failure so a retry reuses them, matching the single seal.
+func (b *Backend) sendSecureFragmentedPublish(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, writer WriterGUID, ports []int) error {
+	err := ctx.Err()
+	if err != nil {
+		return fmt.Errorf("dds: secure egress frag context: %w", err)
+	}
+	pubSeq, payload, sampleSize, fragmentSize, total, err := b.prepareSecureFragPayload(msg, snap, writer)
+	if err != nil {
+		return err
+	}
+	rtpsSeq, err := b.nextRTPSSeqFor(writer)
+	if err != nil {
+		snap.publisher.rollbackPublishTo(pubSeq)
+
+		return err
+	}
+	uni, _, history, err := b.secureSendTransport(snap, writer, pubSeq, rtpsSeq, ports, msg.TopicName, snap.domain)
+	if err != nil {
+		return err
+	}
+	err = b.sendSecureFragRun(ctx, uni, snap, writer, ports, pubSeq, rtpsSeq, payload, sampleSize, fragmentSize, total)
+	if err != nil {
+		return err
+	}
+	if history != nil {
+		history.store(writer, rtpsSeq, payload)
+	}
+
 	return nil
 }
 
@@ -7380,31 +8943,19 @@ func (b *Backend) splitSecureTriple(snap publishSnapshot, writer WriterGUID, pub
 	return out, nil
 }
 
-// encodeSecureTriple appends a heartbeat and encodes one RTPS message.
-func (b *Backend) encodeSecureTriple(local *LocalParticipant, writer WriterGUID, rtpsSeq uint64, triple []rtps.RawSubmessage) ([]byte, error) {
-	firstSeq := b.repairHistoryFirst(writer)
-	if firstSeq == 0 {
-		firstSeq = FirstSequenceNumber
-	}
-	var writerID rtps.EntityID
-	copy(writerID[:], writer[12:16])
-	heartbeat := rtps.Heartbeat{
-		ReaderID:      rtps.EntityUnknown,
-		WriterID:      writerID,
-		FirstSequence: firstSeq,
-		LastSequence:  rtpsSeq,
-		Count:         nextHeartbeatCount(),
-	}
-	hbRaw := rtps.RawSubmessage{
-		ID:    rtps.SubmessageHeartbeat,
-		Flags: rtps.FlagLittleEndian,
-		Body:  heartbeat.Encode(true),
-	}
+// encodeSecureTriple encodes one RTPS message carrying only the triple.
+//
+// No heartbeat is appended: the receiver opens exactly one inner
+// submessage per SEC triple and its plain-ingress gate drops the whole
+// datagram when a wire-plain HEARTBEAT trails the triple for a topic
+// whose governance requires sealing. Periodic liveliness is sent
+// separately (and sealed) by the heartbeat builders.
+func (b *Backend) encodeSecureTriple(local *LocalParticipant, triple []rtps.RawSubmessage) ([]byte, error) {
 	var prefix [12]byte
 	lg := local.GUID()
 	copy(prefix[:], lg.Prefix[:])
 	header := rtps.DefaultHeader(prefix)
-	encoded, err := rtps.EncodeMessage(header, append(append([]rtps.RawSubmessage(nil), triple...), hbRaw))
+	encoded, err := rtps.EncodeMessage(header, triple)
 	if err != nil {
 		return nil, fmt.Errorf("dds: secure egress encode: %w", err)
 	}
@@ -7445,8 +8996,7 @@ func framedBytesToRaw(framed []byte) (rtps.RawSubmessage, error) {
 // peers. When no remote readers for the topic exist it still sends on
 // route-exists so pre-discovery flow (live pairs that take without an
 // explicit subscribe) stays byte-identical.
-func (b *Backend) dispatchFramedPublish(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, writer WriterGUID, ports []int) error {
-	probeDispatchEgress(b, msg.TopicName, snap.domain, writer)
+func (b *Backend) dispatchFramedPublish(ctx context.Context, msg dataplane.OutgoingMessage, snap publishSnapshot, ep SEDPEndpoint, ports []int) error {
 	if ep.ID != (SEDPGUID{}) && b.hasIncompatibleRemoteReaders(ep) {
 		b.publishMu.Unlock()
 		return routeError(msg.TopicName, snap.domain, ErrNoRoute)
@@ -7756,6 +9306,9 @@ func closeTeardown(peer UDPPeer, mcastRx, mcastUserRx *rtps.MulticastConn) error
 // reassembly entries, partition route keys, and receiver take state
 // so a later writer reusing the GUID restarts clean. It also drops the
 // prompt NACK count so the global table never retains the Backend pointer.
+// It drops crypto master keys and replay claims for the writer GUID16
+// (see evictCryptoKeysForSender) so a departed writer can no longer
+// decrypt or pass ingress, while other peers stay untouched.
 // It self-locks and is safe for concurrent use.
 func (b *Backend) evictWriter(guid WriterGUID) {
 	b.mu.Lock()
@@ -7789,6 +9342,66 @@ func (b *Backend) evictWriter(guid WriterGUID) {
 	if receiver != nil {
 		receiver.EvictWriter(guid)
 	}
+
+	var sender [16]byte
+	copy(sender[:], guid[:])
+
+	b.evictCryptoKeysForSender(sender)
+}
+
+// evictCryptoKeysForSender drops master keys and replay claims for one sender GUID16.
+//
+// It removes every revision of each key id in the egress scan set
+// (the same 1 to 4 set lookupEgressMaster resolves) via
+// KeyStore.RemoveAllRevisions, which zeroizes stored material, and
+// clears secReplay claims plus session floors for the origin so a
+// rejoining peer with reused session and suffix values is not
+// refused as a stale replay. Local participant keys are never
+// evicted here: eviction only runs for remote writers and remote
+// participant prefixes, but the local GUID guard keeps a misrouted
+// call from wiping our own key material. Nil stores tolerate.
+// Handshake driver session state is dropped separately by
+// evictParticipant through dropRemoteHandshake: per-writer eviction
+// must not drop the participant session, and auth.Manager.Fail is
+// deliberately not called there because it would poison rejoin
+// state (the Manager session cap eviction handles the rest).
+func (b *Backend) evictCryptoKeysForSender(sender [16]byte) {
+	b.mu.RLock()
+	store := b.cryptoStore
+	local := b.local
+	b.mu.RUnlock()
+
+	if local != nil {
+		lg := local.GUID()
+
+		var localSender [16]byte
+		copy(localSender[:12], lg.Prefix[:])
+		copy(localSender[12:16], lg.EntityID[:])
+
+		if sender == localSender {
+			return
+		}
+	}
+
+	if store != nil {
+		for _, keyID := range []uint32{1, 2, 3, 4} {
+			store.RemoveAllRevisions(sender, keyID)
+		}
+	}
+
+	b.secReplayMu.Lock()
+	for key := range b.secReplaySeen {
+		if key.origin == sender {
+			delete(b.secReplaySeen, key)
+		}
+	}
+	for stream := range b.secReplayFloor {
+		if stream.origin == sender {
+			delete(b.secReplayFloor, stream)
+		}
+	}
+	b.compactSecReplayOrderLocked()
+	b.secReplayMu.Unlock()
 }
 
 // writerPrefixOf returns the participant prefix of one writer GUID.
@@ -7809,7 +9422,12 @@ func writerPrefixOf(guid WriterGUID) GUIDPrefix {
 // user DATA can still take. SPDP dispose uses evictParticipantRoutes plus
 // scheduleSedpEvict instead so single-shot DATA still takes. Eviction
 // deletes SEDP heartbeat bounds and DATA highs (via evictWriter), so a
-// returning participant restarts from its own first heartbeat.
+// returning participant restarts from its own first heartbeat. It also
+// drops every handshake layer for the prefix: the driver session
+// (cached payloads, challenges, and shared secret), the auth Manager
+// session (reset, not failed, so rejoin verification starts clean),
+// and the suite authenticated binding, so neither Manager.Authenticated
+// nor the suite decision authorizes the evicted peer afterward.
 func (b *Backend) evictParticipant(prefix GUIDPrefix) {
 	b.mu.Lock()
 	delete(b.peerHostsByPrefix, prefix)
@@ -7823,6 +9441,25 @@ func (b *Backend) evictParticipant(prefix GUIDPrefix) {
 	for _, guid := range guids {
 		b.evictWriter(guid)
 	}
+
+	// Participant-level keys (the SRTPS sender key under the
+	// participant GUID16) evict here, on final participant removal;
+	// evictParticipantRoutes on SPDP dispose deliberately leaves
+	// them until the SEDP grace period ends in evictParticipant.
+	var header rtps.Header
+	copy(header.Prefix[:], prefix[:])
+
+	b.evictCryptoKeysForSender(participantOriginForHeader(header))
+
+	// Handshake state drops with the final participant removal:
+	// dropRemoteHandshake clears the driver session caches and
+	// retained secret, resets the auth Manager session, and evicts
+	// the suite authenticated binding in one call. Reset (not Fail)
+	// keeps a rejoining peer unpoisoned: its next token-valid SPDP
+	// alive re-kicks a fresh verified handshake.
+	remote := hex.EncodeToString(prefix[:])
+
+	b.dropRemoteHandshake(remote)
 }
 
 // evictParticipantRoutes drops routes plus per-writer reliability state
