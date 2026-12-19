@@ -218,7 +218,7 @@ The backend consults these suite checks in non-test code:
   at lazy registration, is recorded pending for that owner
   and flushed on a later egress lookup hit for that owner
   and on the handshake driver tick, which retries every
-  pending owner until the peer's record lands.
+  pending owner until the send succeeds.
 - CycloneDDS secure interoperability is NOT verified. There is
   no live secure-peer test. The SEC triple and SRTPS framing
   mirror this repository's own construction and are
