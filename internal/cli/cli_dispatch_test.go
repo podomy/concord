@@ -13,8 +13,6 @@ import (
 )
 
 // dxRun executes the CLI with args and returns captured streams.
-//
-//nolint:unparam // helper keeps stdout and stderr pair for help parity checks
 func dxRun(args []string) (string, string, error) {
 	var stdout, stderr bytes.Buffer
 	err := cli.Execute(context.Background(), args, &stdout, &stderr)
@@ -142,6 +140,43 @@ func TestDxUnknownCommandsMentionName(t *testing.T) {
 			}
 			_ = stderr
 		})
+	}
+}
+
+// Unknown commands print help from the CLI but never the error line:
+// main prints the returned error exactly once, so an Error line in
+// stderr here would double-print in the real binary.
+func TestDxUnknownCommandNoErrorLine(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{
+		{"frobnicate"},
+		{"workload", "frobnicate"},
+		{"node", "frobnicate"},
+		{"node", "position", "frobnicate"},
+		{"--help", "frobnicate"},
+	} {
+		_, stderr, err := dxRun(args)
+		if err == nil {
+			t.Fatalf("%v: expected error, got nil", args)
+		}
+		if strings.Contains(stderr, "Error: unknown command") {
+			t.Errorf("%v: stderr carries a duplicate error line:\n%s", args, stderr)
+		}
+		if !strings.Contains(stderr, "Usage:") {
+			t.Errorf("%v: stderr lost its help text:\n%s", args, stderr)
+		}
+	}
+}
+
+// node position set takes no positional arguments.
+func TestDxPositionSetRejectsPositional(t *testing.T) {
+	t.Parallel()
+	_, _, err := dxRun([]string{"node", "position", "set", "--lat", "1", "--lon", "2", "extra"})
+	if err == nil {
+		t.Fatal("position set with extra arg: expected error, got nil")
+	}
+	if err.Error() != "accepts 0 arg(s), received 1" {
+		t.Fatalf("position set extra arg = %q, want accepts 0 arg(s), received 1", err.Error())
 	}
 }
 

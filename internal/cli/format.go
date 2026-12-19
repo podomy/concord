@@ -134,7 +134,8 @@ func resolveWorkloadID(ctx context.Context, client sdk.Client, input string) (uu
 	}
 
 	// 1. Direct full UUID parse if the user provided all 36 characters
-	if parsed, err := uuid.Parse(input); err == nil {
+	parsed, err := uuid.Parse(input)
+	if err == nil {
 		return parsed, nil
 	}
 

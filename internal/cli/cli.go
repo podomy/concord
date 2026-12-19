@@ -193,6 +193,8 @@ func printRootHelp(w io.Writer) {
 }
 
 // Execute runs the Concord CLI dispatcher with custom arguments and streams.
+// It prints help on dispatch errors but never the error line itself: the
+// caller (main) prints the returned error exactly once.
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printRootHelp(stdout)
@@ -216,7 +218,6 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	case name == "metrics":
 		return runMetricsCommand(ctx, stdout, stderr, rest)
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord\"\n", name) //nolint:errcheck // CLI output
 		printRootHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord\"", name)
 	}
@@ -240,7 +241,6 @@ func printHelpPath(path []string, stdout, stderr io.Writer) error {
 		printRootHelp(stdout)
 		return nil
 	default:
-		_, _ = fmt.Fprintf(stderr, "Error: unknown command %q for \"concord\"\n", path[0]) //nolint:errcheck // CLI output
 		printRootHelp(stderr)
 		return fmt.Errorf("unknown command %q for \"concord\"", path[0])
 	}
