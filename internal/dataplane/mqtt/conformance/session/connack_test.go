@@ -23,7 +23,7 @@ func scriptConnectWire(bc *brokerConn, connects chan<- connectInfo, pubs chan<- 
 
 	connects <- info
 
-	if err := bc.writePacket(connAck(mqtt.Version5, 0x00, nil)); err != nil {
+	if err := bc.writePacket(connAck(mqtt.Version5, nil)); err != nil {
 		return err
 	}
 
@@ -965,7 +965,7 @@ func scriptEmptyClientID(bc *brokerConn, connects chan<- connectInfo, pubs chan<
 
 	props := propString(0x12, "broker-assigned-42")
 
-	if err := bc.writePacket(connAck(mqtt.Version5, 0x00, props)); err != nil {
+	if err := bc.writePacket(connAck(mqtt.Version5, props)); err != nil {
 		return err
 	}
 

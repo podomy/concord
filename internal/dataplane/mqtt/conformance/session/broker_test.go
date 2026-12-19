@@ -596,12 +596,12 @@ func packet(ptype, flags byte, body []byte) []byte {
 }
 
 // connAck renders one CONNACK for the broker version.
-func connAck(version mqtt.Version, reason byte, props []byte) []byte {
+func connAck(version mqtt.Version, props []byte) []byte {
 	if version == mqtt.Version311 {
-		return packet(typeConnAck, 0, []byte{0x00, reason})
+		return packet(typeConnAck, 0, []byte{0x00, 0x00})
 	}
 
-	body := []byte{0x00, reason}
+	body := []byte{0x00, 0x00}
 	body = append(body, varintBytes(uint32(len(props)))...) //nolint:gosec // G115: test property sections stay far below the varint ceiling
 	body = append(body, props...)
 
@@ -622,27 +622,19 @@ func pubAckPacket(id uint16) []byte {
 
 // publishPacket renders one broker-to-client PUBLISH by hand.
 //
-// Version5 appends an empty property section; 3.1.1 omits it.
-func publishPacket(version mqtt.Version, topic string, id uint16, qos byte, dup bool, payload []byte) []byte {
+// It always appends an empty v5 property section.
+func publishPacket(topic string, id uint16, qos byte, payload []byte) []byte {
 	body := utf8Bytes(topic)
 
 	if qos > 0 {
 		body = append(body, byte(id>>8), byte(id)) //nolint:gosec // G115: packet id halves always fit in one byte
 	}
 
-	if version == mqtt.Version5 {
-		body = append(body, 0x00)
-	}
+	body = append(body, 0x00)
 
 	body = append(body, payload...)
 
-	var flags byte
-
-	if dup {
-		flags |= 0x08
-	}
-
-	flags |= qos << 1
+	flags := qos << 1
 
 	return packet(typePublish, flags, body)
 }
@@ -791,7 +783,7 @@ func handshake(bc *brokerConn, version mqtt.Version, props []byte) (connectInfo,
 		return info, err
 	}
 
-	err = bc.writePacket(connAck(version, 0x00, props))
+	err = bc.writePacket(connAck(version, props))
 	if err != nil {
 		return info, err
 	}

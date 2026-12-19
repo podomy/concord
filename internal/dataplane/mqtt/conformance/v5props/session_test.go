@@ -28,6 +28,9 @@ import (
 const (
 	packetTypePublish      = 0x3
 	packetTypePubAck       = 0x4
+	packetTypePubRec       = 0x5
+	packetTypePubRel       = 0x6
+	packetTypePubComp      = 0x7
 	packetTypeSubscribe    = 0x8
 	packetTypeSubAck       = 0x9
 	packetTypeUnsubscribe  = 0xA
@@ -60,10 +63,24 @@ type scriptedBroker struct {
 	conn net.Conn
 	// ackProps selects property-carrying ack replies.
 	ackProps bool
+	// clientPubs, when non-nil, receives each decoded client publish.
+	clientPubs chan<- mqtt.PublishPacket
+	// pubAcks, when non-nil, receives packet ids from client PUBACKs.
+	pubAcks chan<- uint16
 }
 
 // startScriptedBroker listens on loopback and serves in background.
 func startScriptedBroker(t *testing.T, ackProps bool) *scriptedBroker {
+	t.Helper()
+
+	return startScriptedBrokerWithCapture(t, ackProps, nil, nil)
+}
+
+// startScriptedBrokerWithCapture is startScriptedBroker with client
+// publish and PUBACK capture for the Paho-mined session tests. Nil
+// channels disable capture. The capture channels are set before the
+// serve goroutine starts, so no lock is needed to read them.
+func startScriptedBrokerWithCapture(t *testing.T, ackProps bool, pubs chan<- mqtt.PublishPacket, acks chan<- uint16) *scriptedBroker {
 	t.Helper()
 
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -71,7 +88,7 @@ func startScriptedBroker(t *testing.T, ackProps bool) *scriptedBroker {
 		t.Fatalf("listen: %v", err)
 	}
 
-	broker := &scriptedBroker{listener: listener, ackProps: ackProps}
+	broker := &scriptedBroker{listener: listener, ackProps: ackProps, clientPubs: pubs, pubAcks: acks}
 
 	t.Cleanup(func() {
 		if err := listener.Close(); err != nil {
@@ -140,6 +157,12 @@ func (b *scriptedBroker) answer(frame []byte) bool {
 	switch frame[0] >> 4 {
 	case packetTypePublish:
 		return b.answerPublish(frame)
+	case packetTypePubAck:
+		return b.answerPubAck(frame)
+	case packetTypePubRec:
+		return b.answerPubRec(frame)
+	case packetTypePubRel:
+		return b.answerPubRel(frame)
 	case packetTypeSubscribe:
 		return b.answerSubscribe(frame)
 	case packetTypeUnsubscribe:
@@ -153,15 +176,77 @@ func (b *scriptedBroker) answer(frame []byte) bool {
 	}
 }
 
-// answerPublish acks QoS 1 publishes (with ack properties on request).
-func (b *scriptedBroker) answerPublish(frame []byte) bool {
-	decoded, _, err := mqtt.DecodePublish(mqtt.Version5, frame)
-	if err != nil || decoded.QoS != 1 {
+// answerPubAck captures one client PUBACK id when capture is on.
+func (b *scriptedBroker) answerPubAck(frame []byte) bool {
+	id, ok := framePacketID(frame)
+	if ok && b.pubAcks != nil {
+		select {
+		case b.pubAcks <- id:
+		default:
+		}
+	}
+
+	return true
+}
+
+// answerPubRec answers a client PUBREC for a broker QoS 2 publish
+// with PUBREL (reserved flags 0010).
+func (b *scriptedBroker) answerPubRec(frame []byte) bool {
+	id, ok := framePacketID(frame)
+	if !ok {
 		return true
 	}
 
+	pubrel := []byte{0x62, 0x02, byte(id >> 8), byte(id)} //nolint:gosec // G115: packet id halves always fit in one byte
+
+	return b.writeFrame(pubrel) == nil
+}
+
+// answerPubRel answers a client PUBREL for a client QoS 2 publish
+// with PUBCOMP so the client publish call completes.
+func (b *scriptedBroker) answerPubRel(frame []byte) bool {
+	id, ok := framePacketID(frame)
+	if !ok {
+		return true
+	}
+
+	body := []byte{byte(id >> 8), byte(id)} //nolint:gosec // G115: packet id halves always fit in one byte
+
+	return b.writeFrame(framedPacket(packetTypePubComp, body)) == nil
+}
+
+// answerPublish captures client publishes when capture is on, acks
+// QoS 1 publishes (with ack properties on request), and answers
+// QoS 2 publishes with PUBREC.
+func (b *scriptedBroker) answerPublish(frame []byte) bool {
+	decoded, _, err := mqtt.DecodePublish(mqtt.Version5, frame)
+	if err != nil {
+		return true
+	}
+
+	if b.clientPubs != nil {
+		select {
+		case b.clientPubs <- decoded:
+		default:
+		}
+	}
+
+	switch decoded.QoS {
+	case 1:
+		return b.answerPublishQoS1(decoded.PacketID)
+	case 2:
+		body := []byte{byte(decoded.PacketID >> 8), byte(decoded.PacketID)} //nolint:gosec // G115: packet id halves always fit in one byte
+
+		return b.writeFrame(framedPacket(packetTypePubRec, body)) == nil
+	default:
+		return true
+	}
+}
+
+// answerPublishQoS1 PUBACKs one client QoS 1 publish by packet id.
+func (b *scriptedBroker) answerPublishQoS1(packetID uint16) bool {
 	if !b.ackProps {
-		ack, err := mqtt.EncodePubAck(decoded.PacketID)
+		ack, err := mqtt.EncodePubAck(packetID)
 		if err != nil {
 			return true
 		}
@@ -169,7 +254,7 @@ func (b *scriptedBroker) answerPublish(frame []byte) bool {
 		return b.writeFrame(ack) == nil
 	}
 
-	body := []byte{byte(decoded.PacketID >> 8), byte(decoded.PacketID), 0x00} //nolint:gosec // G115: packet id halves always fit in one byte
+	body := []byte{byte(packetID >> 8), byte(packetID), 0x00} //nolint:gosec // G115: packet id halves always fit in one byte
 	body = append(body, b.ackPropsField()...)
 
 	return b.writeFrame(framedPacket(packetTypePubAck, body)) == nil

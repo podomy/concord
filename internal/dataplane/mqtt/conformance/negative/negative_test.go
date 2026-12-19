@@ -109,7 +109,7 @@ func scriptBadPubAckThenGood(rb *broker) error {
 			return ferr
 		}
 
-		pub, perr := parsePublish(mqtt.Version5, frame)
+		pub, perr := parsePublish(frame)
 		if perr != nil {
 			return perr
 		}
@@ -149,7 +149,7 @@ func scriptBadPubRelThenPublish(rb *broker) error {
 		return err
 	}
 
-	if err := bc.writeFrame(publishBytes(mqtt.Version5, "conf/rt/x", []byte("alive"))); err != nil {
+	if err := bc.writeFrame(publishBytes(mqtt.Version5, []byte("alive"))); err != nil {
 		return err
 	}
 
@@ -320,7 +320,7 @@ func scriptBadUnsubAckThenPublish(rb *broker, pubs chan<- pubCap) error {
 		return err
 	}
 
-	pub, err := parsePublish(mqtt.Version5, frame)
+	pub, err := parsePublish(frame)
 	if err != nil {
 		return err
 	}
@@ -447,7 +447,7 @@ func scriptBadThenGoodPublish(rb *broker, badFrame []byte) error {
 		return err
 	}
 
-	if err := bc.writeFrame(publishBytes(mqtt.Version5, "conf/rt/x", []byte("good"))); err != nil {
+	if err := bc.writeFrame(publishBytes(mqtt.Version5, []byte("good"))); err != nil {
 		return err
 	}
 
@@ -554,7 +554,7 @@ func scriptTruncatedThenResubscribe(rb *broker, pubs chan<- pubCap) error {
 		return err
 	}
 
-	pub, err := parsePublish(mqtt.Version5, frame)
+	pub, err := parsePublish(frame)
 	if err != nil {
 		return err
 	}
@@ -619,7 +619,7 @@ func scriptGarbageThenPublish(rb *broker) error {
 		return err
 	}
 
-	if err := bc.writeFrame(publishBytes(mqtt.Version311, "conf/rt/x", []byte("after-garbage"))); err != nil {
+	if err := bc.writeFrame(publishBytes(mqtt.Version311, []byte("after-garbage"))); err != nil {
 		return err
 	}
 
