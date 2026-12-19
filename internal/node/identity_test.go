@@ -4,6 +4,8 @@
 package node
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -257,6 +259,124 @@ func TestInstallNodeConfigDirSyncFailureStillInstalls(t *testing.T) {
 	}
 }
 
+// completeDDSSecurity returns a complete Secure DDS config fixture.
+func completeDDSSecurity() *DDSSecurityConfig {
+	return &DDSSecurityConfig{
+		Enabled:                 true,
+		CertPath:                "/pki/discovery-cert.pem",
+		KeyPath:                 "/pki/discovery-key.pem",
+		HintCertPath:            "/pki/hint-cert.pem",
+		HintKeyPath:             "/pki/hint-key.pem",
+		IdentityCAPath:          "/pki/ca.pem",
+		GovernancePath:          "/pki/governance.xml",
+		PermissionsDocumentPath: "/pki/permissions.xml",
+		CRLPath:                 "/pki/crl.pem",
+	}
+}
+
+// DDSSecurity round-trips through JSON with every field intact, and
+// an old config without it decodes nil (tolerance preserved).
+func TestDDSSecurityRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	config := &NodeConfig{ID: uuid.New(), DDSSecurity: completeDDSSecurity()}
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeNodeConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DDSSecurity == nil || *got.DDSSecurity != *config.DDSSecurity {
+		t.Fatalf("round trip = %+v, want %+v", got.DDSSecurity, config.DDSSecurity)
+	}
+	if !got.DDSSecurity.Active() {
+		t.Fatal("complete enabled config should be active")
+	}
+
+	old, err := decodeNodeConfig(strings.NewReader(`{
+		"memberlist_address": "0.0.0.0:7946",
+		"id": "3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.DDSSecurity != nil {
+		t.Fatalf("old config DDSSecurity = %+v, want nil", old.DDSSecurity)
+	}
+}
+
+// A partial Secure DDS config is rejected at decode and at persist:
+// enabling without the hint pair (or any required shared path), or
+// setting any path while disabled, fails closed instead of minting a
+// half-secure node. Nil and all-zero configs stay valid.
+func TestDDSSecurityValidation(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct {
+		name string
+		sec  *DDSSecurityConfig
+	}{
+		{name: "nil", sec: nil},
+		{name: "all zero", sec: &DDSSecurityConfig{}},
+		{name: "complete", sec: completeDDSSecurity()},
+		{name: "complete without crl", sec: func() *DDSSecurityConfig {
+			sec := completeDDSSecurity()
+			sec.CRLPath = ""
+			return sec
+		}()},
+	}
+	for _, tc := range accepted {
+		if err := validateNodeConfig(&NodeConfig{ID: uuid.New(), DDSSecurity: tc.sec}); err != nil {
+			t.Fatalf("%s: expected accept, got %v", tc.name, err)
+		}
+	}
+
+	rejected := []struct {
+		name   string
+		mutate func(*DDSSecurityConfig)
+	}{
+		{name: "enabled cert only", mutate: func(sec *DDSSecurityConfig) {
+			*sec = DDSSecurityConfig{Enabled: true, CertPath: "/pki/c.pem"}
+		}},
+		{name: "complete paths but disabled", mutate: func(sec *DDSSecurityConfig) {
+			sec.Enabled = false
+		}},
+		{name: "missing hint pair", mutate: func(sec *DDSSecurityConfig) {
+			sec.HintCertPath = ""
+			sec.HintKeyPath = ""
+		}},
+		{name: "missing governance", mutate: func(sec *DDSSecurityConfig) {
+			sec.GovernancePath = ""
+		}},
+		{name: "partial path while disabled", mutate: func(sec *DDSSecurityConfig) {
+			*sec = DDSSecurityConfig{CertPath: "/pki/c.pem"}
+		}},
+		{name: "enabled with no paths", mutate: func(sec *DDSSecurityConfig) {
+			*sec = DDSSecurityConfig{Enabled: true}
+		}},
+	}
+	for _, tc := range rejected {
+		sec := completeDDSSecurity()
+		tc.mutate(sec)
+		if err := validateNodeConfig(&NodeConfig{ID: uuid.New(), DDSSecurity: sec}); err == nil {
+			t.Fatalf("%s: expected reject, got nil", tc.name)
+		}
+	}
+
+	// Decode enforces the same rule: a hand-edited partial file
+	// never loads.
+	partial, err := decodeNodeConfig(strings.NewReader(`{
+		"memberlist_address": "0.0.0.0:7946",
+		"id": "3a2fb4cf-e9d0-4b80-bc1b-c6448c938a77",
+		"dds_security": {"enabled": true, "cert_path": "/pki/c.pem"}
+	}`))
+	if err == nil {
+		t.Fatalf("partial dds_security decoded to %+v, want error", partial)
+	}
+}
+
 // PersistPosition stores the fix for the next boot and preserves the
 // rest of the config: anchors and identity survive the rewrite.
 func TestPersistPosition(t *testing.T) {
@@ -267,6 +387,7 @@ func TestPersistPosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	old.Anchors = []AnchorEntry{{Name: "depot", Addr: netip.MustParseAddrPort("192.168.100.10:7946")}}
+	old.DDSSecurity = completeDDSSecurity()
 	if _, err := UpdateNodeConfig(old); err != nil {
 		t.Fatal(err)
 	}
@@ -284,5 +405,8 @@ func TestPersistPosition(t *testing.T) {
 	}
 	if len(got.Anchors) != 1 || got.ID != old.ID {
 		t.Fatalf("config not preserved: %+v", got)
+	}
+	if got.DDSSecurity == nil || *got.DDSSecurity != *old.DDSSecurity {
+		t.Fatalf("dds security not preserved: %+v", got.DDSSecurity)
 	}
 }

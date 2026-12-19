@@ -121,26 +121,19 @@ func Run(ctx context.Context, logger *logs.Logger) error {
 	publishPosition(nodeConfig, peerService, sampler)
 	peerService.SetAnchor(nodeConfig.Anchor)
 
-	err = dnsserver.Start(runCtx, peerService, logger, "")
-	if err != nil {
-		abort()
-		return fmt.Errorf(
-			"dns server start failed: %w",
-			err,
-		)
-	}
-	logger.Info("DNS server started")
-
-	client, err := setupSyncTransport(runCtx, logger, *nodeConfig, staticKey, noiseIdentity, st.journal, views, pinned, st.kv, &bg)
+	client, err := startDNSAndSyncTransport(runCtx, logger, peerService, nodeConfig, staticKey, noiseIdentity, st, views, pinned, &bg)
 	if err != nil {
 		abort()
 		return err
 	}
-	hintCh, cleanupHints := attachHintBus(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, nodeConfig.MQTTBroker, &bg)
-	defer cleanupHints()
 	localAddr, _ := peerService.LocalAddr() //nolint:errcheck // invalid address disables announcements until the first round refreshes it
-	busSources, cleanupDiscovery := attachBusDiscovery(runCtx, logger, nodeConfig.ID, nodeConfig.Anchors, nodeConfig.MQTTBroker, localAddr)
+	hintCh, cleanupHints, busSources, cleanupDiscovery, err := attachDaemonBuses(runCtx, logger, nodeConfig, localAddr, &bg)
+	defer cleanupHints()
 	defer cleanupDiscovery()
+	if err != nil {
+		abort()
+		return err
+	}
 	// Peerdiscovery is split: ObserveMemberlistPeers is
 	// passive, it only polls the already-joined memberlist
 	// and records peer.seen/updated/lost. runDiscoveryLoop
@@ -612,6 +605,36 @@ func startTransport(
 		logs.String("addr", ":"+transport.Port),
 	)
 
+	return client, nil
+}
+
+// startDNSAndSyncTransport starts the DNS server, then builds the
+// pinning verifier and starts the Noise transport plus sync client.
+func startDNSAndSyncTransport(
+	runCtx context.Context,
+	logger *logs.Logger,
+	peerService *peerdiscovery.MemberService,
+	nodeConfig *node.NodeConfig,
+	static transport.StaticKey,
+	identity peerdiscovery.NoiseIdentity,
+	st *stores,
+	views []journalview.View,
+	pinned *journalview.PinnedKeys,
+	bg *sync.WaitGroup,
+) (*transport.Client, error) {
+	err := dnsserver.Start(runCtx, peerService, logger, "")
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dns server start failed: %w",
+			err,
+		)
+	}
+	logger.Info("DNS server started")
+
+	client, err := setupSyncTransport(runCtx, logger, *nodeConfig, static, identity, st.journal, views, pinned, st.kv, bg)
+	if err != nil {
+		return nil, err
+	}
 	return client, nil
 }
 

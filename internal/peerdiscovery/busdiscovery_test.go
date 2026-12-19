@@ -519,7 +519,7 @@ func TestBusDiscoveryDDSRoundTrip(t *testing.T) {
 	idA, idB := uuid.New(), uuid.New()
 	addrA := netip.MustParseAddrPort("127.0.0.1:19446")
 	addrB := netip.MustParseAddrPort("127.0.0.1:19447")
-	bdA, err := OpenDDSBusDiscovery(ctx, logs.NewNop(), idA, addrA, nil)
+	bdA, err := OpenDDSBusDiscovery(ctx, logs.NewNop(), idA, addrA, nil, bus.DDSSecurityConfig{})
 	if err != nil {
 		t.Fatalf("open dds A: %v", err)
 	}
@@ -528,7 +528,7 @@ func TestBusDiscoveryDDSRoundTrip(t *testing.T) {
 			t.Errorf("close A: %v", err)
 		}
 	})
-	bdB, err := OpenDDSBusDiscovery(ctx, logs.NewNop(), idB, addrB, nil)
+	bdB, err := OpenDDSBusDiscovery(ctx, logs.NewNop(), idB, addrB, nil, bus.DDSSecurityConfig{})
 	if err != nil {
 		t.Fatalf("open dds B: %v", err)
 	}

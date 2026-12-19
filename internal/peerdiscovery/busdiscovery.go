@@ -214,10 +214,13 @@ func NewBusDiscovery(backend bus.Backend, selfID uuid.UUID, selfAddr netip.AddrP
 
 // OpenDDSBusDiscovery opens a DDS backend scoped like the hint bus
 // (localhost, plus anchor unicast when anchors exist) and starts
-// discovery over it. A backend failure degrades to no DDS candidates:
-// the caller logs and continues with the remaining sources.
-func OpenDDSBusDiscovery(ctx context.Context, logger *logs.Logger, selfID uuid.UUID, selfAddr netip.AddrPort, anchors []nodepackage.AnchorEntry) (*BusDiscovery, error) {
-	backend, err := OpenDDSBackend(ctx, "concord-discover-"+selfID.String(), anchors)
+// discovery over it with the discovery plane's security config. A
+// backend failure degrades to no DDS candidates: the caller logs
+// and continues with the remaining sources, unless Secure DDS is
+// configured, in which case the caller fails startup instead (see
+// runtime attachBusDiscovery).
+func OpenDDSBusDiscovery(ctx context.Context, logger *logs.Logger, selfID uuid.UUID, selfAddr netip.AddrPort, anchors []nodepackage.AnchorEntry, security bus.DDSSecurityConfig) (*BusDiscovery, error) {
+	backend, err := OpenDDSBackend(ctx, "concord-discover-"+selfID.String(), anchors, security)
 	if err != nil {
 		return nil, fmt.Errorf("open dds discovery backend: %w", err)
 	}
@@ -352,6 +355,27 @@ func (bd *BusDiscovery) Close() error {
 		return fmt.Errorf("close discovery backend: %w", err)
 	}
 	return nil
+}
+
+// SecureGUIDPrefix returns the secure GUID prefix of the wrapped
+// backend when it is a secure DDS backend.
+//
+// The second result is false for tolerance DDS backends, MQTT
+// backends, and nil receivers. The daemon startup collision check
+// compares the discovery plane's prefix against the hint plane's:
+// two secure planes sharing one identity certificate derive the
+// same prefix and collide on the wire.
+func (bd *BusDiscovery) SecureGUIDPrefix() ([12]byte, bool) {
+	if bd == nil {
+		return [12]byte{}, false
+	}
+
+	prefixer, ok := bd.backend.(interface{ SecureGUIDPrefix() ([12]byte, bool) })
+	if !ok {
+		return [12]byte{}, false
+	}
+
+	return prefixer.SecureGUIDPrefix()
 }
 
 // runAnnouncer asserts our endpoint every interval plus once
