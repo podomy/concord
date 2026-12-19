@@ -126,7 +126,7 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 		return
 	}
 
-	events, nextCursor, err := loadSyncPage(r.Context(), index, req.Cursor, limit)
+	events, nextCursor, err := loadSyncPageLogged(r.Context(), index, req.Cursor, limit, logger)
 	if err != nil {
 		writeSyncLoadError(w, logger, req.Cursor, err)
 		return
@@ -196,18 +196,29 @@ var openJournalReader = journalreader.OpenJSONLReader
 // instead of one per tick. Indexed seeks are cheap and never gated.
 const minFullScanInterval = 30 * time.Second
 
+// scanGateWarnInterval bounds denial logging process-wide: at most
+// one Warn per interval when a full scan is denied, so a peer stuck
+// on a bogus cursor cannot spam the log once per tick, and distinct
+// bogus cursors share the same global budget as the gate itself.
+const scanGateWarnInterval = time.Minute
+
 // scanGate throttles full journal scans process-wide. Unknown
 // cursors are the expensive path (a full scan to EOF), and an
 // authenticated peer minting a fresh cursor per request would walk
 // straight past a per-cursor gate, so the throttle is global: one
-// full scan per interval regardless of cursor. The zero value is
+// full scan per interval regardless of cursor. It also rate-limits
+// the denial Warn globally (see warnThrottled). The zero value is
 // not usable; build one with newScanGate. It is safe for concurrent use.
 type scanGate struct {
-	mu       sync.Mutex
-	last     time.Time
-	hasRun   bool
-	interval time.Duration
-	now      func() time.Time
+	mu     sync.Mutex
+	last   time.Time
+	hasRun bool
+	// lastDenyLog stamps the most recent denial Warn; hasDenyLogged
+	// guards the zero value. Global by design, matching last/hasRun.
+	lastDenyLog   time.Time
+	hasDenyLogged bool
+	interval      time.Duration
+	now           func() time.Time
 }
 
 // newScanGate builds a throttle with the given minimum interval and clock.
@@ -234,6 +245,35 @@ func (g *scanGate) allow(cursor string) bool {
 	g.last = now
 	g.hasRun = true
 	return true
+}
+
+// warnThrottled logs a scan denial at most once per
+// scanGateWarnInterval process-wide. The budget is global, like
+// allow itself: a flood of distinct bogus cursors shares one line
+// per interval instead of one per cursor, and a denied scan (which
+// serves an empty echo indistinguishable from up-to-date) stays
+// observable without spamming. A nil logger stays a no-op and
+// stamps nothing, matching the postSync path that logs nothing.
+// The denied cursor and the gate interval ride along so throttled
+// peers are distinguishable in the log.
+func (g *scanGate) warnThrottled(logger *logs.Logger, cursor string) {
+	if logger == nil {
+		return
+	}
+	g.mu.Lock()
+	now := g.now()
+	if g.hasDenyLogged && now.Sub(g.lastDenyLog) < scanGateWarnInterval {
+		g.mu.Unlock()
+		return
+	}
+	g.lastDenyLog = now
+	g.hasDenyLogged = true
+	interval := g.interval
+	g.mu.Unlock()
+	logger.Warn("sync full scan throttled",
+		logs.String("cursor", cursor),
+		logs.Int("gate_interval_seconds", int(interval/time.Second)),
+	)
 }
 
 // fullScanGate is the process-wide throttle for repeat full scans.
@@ -278,54 +318,106 @@ func checkOutboundPage(events []journal.Event, next string) (filtered []journal.
 }
 
 // loadSyncPage opens the journal once and returns one page after cursor.
-// A usable index entry seeks straight to the cursor; any miss or mismatch
-// falls back to a full scan on the same handle after rewinding, never a
-// second open. A nil index scans directly. An unknown cursor falls back to
-// a from-start page so clients cannot stick on a bogus or obsolete cursor.
+// See loadSyncPageLogged; this wrapper drops denial logging entirely.
+//
+//nolint:unparam // the wrapper shape is pinned by existing tests; production passes the request limit through serveSyncPage.
+func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
+	return loadSyncPageLogged(ctx, index, cursor, limit, nil)
+}
+
+// loadSyncPageLogged returns one page after cursor, with a logger for
+// scan-gate denials. A usable index entry seeks straight to the cursor;
+// any miss or mismatch falls back to a full scan on the same handle
+// after rewinding, never a second open. A nil index scans directly. An
+// unknown cursor falls back to a from-start page so clients cannot
+// stick on a bogus or obsolete cursor.
 //
 // Cursor shape is validated first: a non-UUID cursor can never match an
 // event id, so it serves from the start in a single pass with no
-// miss-discovery scan. Repeat full scans for one cursor are throttled by
-// fullScanGate; a denied scan serves an empty echo in canonical
-// (normalizeCursor) form, so a non-canonical valid UUID echoes its
-// lowercase unbraced spelling. The
-// gate sees the raw cursor before normalization, so a stream of fresh
-// bogus cursors cannot bypass the throttle by collapsing to the empty
-// cursor that always passes. The HTTP layer rejects such cursors with
-// 400 outright; this gate is defense in depth for internal callers.
-func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
+// miss-discovery scan. Repeat full scans are throttled by fullScanGate;
+// a denied scan serves an empty echo in canonical (normalizeCursor)
+// form, so a non-canonical valid UUID echoes its lowercase unbraced
+// spelling. The gate sees the raw cursor before normalization, so a
+// stream of fresh bogus cursors cannot bypass the throttle by
+// collapsing to the empty cursor that always passes. The HTTP layer
+// rejects such cursors with 400 outright; this gate is defense in
+// depth for internal callers.
+//
+// The full-scan gate is consulted before the journal reader opens
+// whenever the request cannot be served by the offset index: a denied
+// scan never touches the journal file. The one exception is an index
+// probe miss on the indexed path, where the reader had to open to
+// verify the (stale) entry; the fallback scan on that handle is still
+// gated before it runs. Denials serve an empty echo (reading exactly
+// like an up-to-date peer, hence the rate-limited Warn that keeps
+// throttled peers distinguishable).
+func loadSyncPageLogged(ctx context.Context, index *offsetIndex, cursor string, limit int, logger *logs.Logger) ([]journal.Event, string, error) {
 	rawCursor := cursor
 	cursor = normalizeCursor(cursor)
 
-	reader, err := openJournalReader()
-	if err != nil {
-		// A missing journal means no local events yet: serve an empty
-		// page (200 with Events:[] and empty NextCursor) instead of a
-		// 500. Only not-exist takes this path; real open errors such
-		// as permissions still fail with 500 below. errors.Is is used
-		// because the reader wraps the open error and os.IsNotExist
-		// does not traverse wrap chains.
-		if errors.Is(err, os.ErrNotExist) {
-			return []journal.Event{}, "", nil
+	// Indexed seeks are cheap and never gated: only peek whether an
+	// index entry exists (no reader needed for the lookup itself).
+	_, indexed := indexEntry(index, cursor)
+	if !indexed {
+		if !fullScanGate.allow(rawCursor) {
+			fullScanGate.warnThrottled(logger, rawCursor)
+			return []journal.Event{}, cursor, nil
 		}
-		return nil, "", fmt.Errorf("open journal: %w", err)
+		return loadSyncPageScan(ctx, index, cursor, limit)
+	}
+
+	reader, empty, err := openSyncJournal()
+	if err != nil {
+		return nil, "", err
+	}
+	if empty {
+		return []journal.Event{}, "", nil
 	}
 	defer func() { _ = reader.Close() }() //nolint:errcheck // best-effort
 
-	if index != nil && cursor != "" {
-		events, next, ok, err := probeIndex(ctx, reader, index, cursor, limit)
-		if err != nil {
-			return nil, "", err
-		}
-		if ok {
-			return events, next, nil
-		}
+	events, next, ok, err := probeIndex(ctx, reader, index, cursor, limit)
+	if err != nil {
+		return nil, "", err
+	}
+	if ok {
+		return events, next, nil
 	}
 
+	// Index miss: the fallback full scan is gated before it runs.
 	if !fullScanGate.allow(rawCursor) {
-		return []journal.Event{}, normalizeCursor(rawCursor), nil
+		fullScanGate.warnThrottled(logger, rawCursor)
+		return []journal.Event{}, cursor, nil
 	}
+	return scanPageOnReader(ctx, reader, index, cursor, limit)
+}
 
+// indexEntry peeks one offset-index entry without opening the reader.
+// A nil index or an empty cursor never has an entry.
+func indexEntry(index *offsetIndex, cursor string) (int64, bool) {
+	if index == nil || cursor == "" {
+		return 0, false
+	}
+	return index.lookup(cursor)
+}
+
+// loadSyncPageScan opens the journal and serves one full-scan page on
+// it. The caller already passed the scan gate.
+func loadSyncPageScan(ctx context.Context, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
+	reader, empty, err := openSyncJournal()
+	if err != nil {
+		return nil, "", err
+	}
+	if empty {
+		return []journal.Event{}, "", nil
+	}
+	defer func() { _ = reader.Close() }() //nolint:errcheck // best-effort
+	return scanPageOnReader(ctx, reader, index, cursor, limit)
+}
+
+// scanPageOnReader serves one full-scan page on an already open
+// reader, falling back to from-start on the same handle when a
+// non-empty cursor never appears.
+func scanPageOnReader(ctx context.Context, reader *journalreader.JSONLReader, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
 	events, next, found, observed, err := readJournalPage(ctx, reader, cursor, limit)
 	if err != nil {
 		return nil, "", err
@@ -338,6 +430,23 @@ func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit 
 	// Valid-but-unknown cursor: the first scan proved the miss, so serve
 	// from the start on this same handle.
 	return serveUnknownFromStart(ctx, reader, index, limit)
+}
+
+// openSyncJournal opens the journal for one page serve. A missing
+// journal reports empty=true with no error: no local events yet means
+// an empty page (200 with Events:[] and empty NextCursor) instead of
+// a 500. Only not-exist takes that path; real open errors such as
+// permissions still fail. errors.Is is used because the reader wraps
+// the open error and os.IsNotExist does not traverse wrap chains.
+func openSyncJournal() (reader *journalreader.JSONLReader, empty bool, err error) {
+	reader, err = openJournalReader()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("open journal: %w", err)
+	}
+	return reader, false, nil
 }
 
 // serveUnknownFromStart pages from the start on an already open reader
