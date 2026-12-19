@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 // Integration test for the bridge networking layer. Requires root.
-// Run with: sudo go test ./src/cn/ -v.
+// Run with: sudo go test ./internal/cn/ -v.
 package cn
 
 import (

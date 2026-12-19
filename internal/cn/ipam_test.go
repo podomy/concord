@@ -4,6 +4,7 @@
 package cn
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -66,7 +67,7 @@ func TestAdoptedIPNotReallocated(t *testing.T) {
 func TestExhaustionMessageMentionsRemediation(t *testing.T) {
 	SetNodeSubnet(9)
 	t.Cleanup(func() { SetNodeSubnet(0) })
-	for range 254 {
+	for range 253 {
 		if _, err := AllocateIP(); err != nil {
 			t.Fatalf("allocation: %v", err)
 		}
@@ -80,5 +81,85 @@ func TestExhaustionMessageMentionsRemediation(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "reclaim") {
 		t.Fatalf("exhaustion error names no remediation: %v", err)
+	}
+}
+
+// The allocatable predicate is the single gate for every pool path:
+// usable .2-.254 inside a valid prefix only.
+func TestIsAllocatableIP(t *testing.T) {
+	subnet := netip.MustParsePrefix("10.0.7.0/24")
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"10.0.7.0", false},
+		{"10.0.7.1", false},
+		{"10.0.7.2", true},
+		{"10.0.7.254", true},
+		{"10.0.7.255", false},
+		{"10.0.8.2", false},
+	}
+	for _, tc := range cases {
+		if got := isAllocatableIP(subnet, netip.MustParseAddr(tc.ip)); got != tc.want {
+			t.Fatalf("isAllocatableIP(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+	if isAllocatableIP(netip.Prefix{}, netip.MustParseAddr("10.0.7.2")) {
+		t.Fatal("invalid prefix must allocate nothing")
+	}
+}
+
+// Reserved addresses never come out of the pool, and adopting or
+// releasing them cannot resurrect one after exhaustion. Usable
+// release still recycles a real address.
+func TestReservedAddrsNeverAllocatedOrRecycled(t *testing.T) {
+	SetNodeSubnet(7)
+	t.Cleanup(func() { SetNodeSubnet(0) })
+
+	AdoptIP("10.0.7.0/24")
+	AdoptIP("10.0.7.1/24")
+	AdoptIP("10.0.7.255/24")
+	ReleaseIP("10.0.7.0/24")
+	ReleaseIP("10.0.7.1/24")
+	ReleaseIP("10.0.7.255/24")
+
+	seen := map[string]bool{}
+	var last string
+	for range 253 {
+		got, err := AllocateIP()
+		if err != nil {
+			t.Fatalf("allocate: %v", err)
+		}
+		if got == "10.0.7.0/24" || got == "10.0.7.1/24" || got == "10.0.7.255/24" {
+			t.Fatalf("allocated reserved address %s", got)
+		}
+		if seen[got] {
+			t.Fatalf("allocated %s twice", got)
+		}
+		seen[got] = true
+		last = got
+	}
+	if last != "10.0.7.254/24" {
+		t.Fatalf("last allocatable = %s, want 10.0.7.254/24", last)
+	}
+	if _, err := AllocateIP(); err == nil {
+		t.Fatal("expected exhaustion after .2-.254, got an address")
+	}
+
+	// Releasing reserved addresses after exhaustion changes nothing.
+	ReleaseIP("10.0.7.255/24")
+	ReleaseIP("10.0.7.1/24")
+	if _, err := AllocateIP(); err == nil {
+		t.Fatal("reserved release resurrected an address")
+	}
+
+	// Releasing a usable address recycles exactly that address.
+	ReleaseIP("10.0.7.200/24")
+	got, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate after usable release: %v", err)
+	}
+	if got != "10.0.7.200/24" {
+		t.Fatalf("recycled = %s, want 10.0.7.200/24", got)
 	}
 }

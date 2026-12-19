@@ -4,6 +4,7 @@
 package cn
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -47,6 +48,83 @@ func TestBridgeGateway(t *testing.T) {
 	if _, err := bridgeGateway("not-a-cidr"); err == nil {
 		t.Fatal("bridgeGateway accepted garbage input")
 	}
+}
+
+// A failed host-end delete must retain the allocated IP: releasing
+// it would hand an address still held by a live link to another
+// workload. Both cleanup paths (post-setup and interior) share the
+// rule, exercised here with stub deleters.
+func TestFailVethRetainsIPOnDeleteFailure(t *testing.T) {
+	cause := errors.New("boom")
+	delErr := errors.New("link delete failed")
+	failing := func(string) error { return delErr } //nolint:wrapcheck // test sentinel, no wrap target
+
+	SetNodeSubnet(7)
+	ip1, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate ip1: %v", err)
+	}
+	wrapped := failCreateVethWith("link set master", cause, "veth-deadbeefaa", ip1, failing)
+	if wrapped == nil || !strings.Contains(wrapped.Error(), "cleanup") {
+		t.Fatalf("expected cleanup error, got %v", wrapped)
+	}
+	next, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate next: %v", err)
+	}
+	if next == ip1 {
+		t.Fatalf("failed delete released %s back to the pool for reuse", ip1)
+	}
+
+	// Interior path: same retention rule.
+	wrapped = failVethReleaseIPWith("link set ns pid", "veth-deadbeefaa", next, cause, failing)
+	if wrapped == nil || !strings.Contains(wrapped.Error(), "cleanup") {
+		t.Fatalf("expected cleanup error, got %v", wrapped)
+	}
+	after, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate after: %v", err)
+	}
+	if after == next {
+		t.Fatalf("failed interior delete released %s back to the pool for reuse", next)
+	}
+	SetNodeSubnet(0)
+}
+
+// A successful delete releases the IP for reuse on both paths.
+func TestFailVethReleasesIPOnDeleteSuccess(t *testing.T) {
+	cause := errors.New("boom")
+	succeeding := func(string) error { return nil }
+
+	SetNodeSubnet(8)
+	ip1, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate ip1: %v", err)
+	}
+	wrapped := failCreateVethWith("link set master", cause, "veth-deadbeefaa", ip1, succeeding)
+	if wrapped == nil || strings.Contains(wrapped.Error(), "cleanup") {
+		t.Fatalf("expected plain wrapped cause, got %v", wrapped)
+	}
+	reused, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate reused: %v", err)
+	}
+	if reused != ip1 {
+		t.Fatalf("successful delete did not release %s for reuse, got %s", ip1, reused)
+	}
+
+	wrapped = failVethReleaseIPWith("link set ns pid", "veth-deadbeefaa", reused, cause, succeeding)
+	if wrapped == nil || strings.Contains(wrapped.Error(), "cleanup") {
+		t.Fatalf("expected plain wrapped cause, got %v", wrapped)
+	}
+	reused2, err := AllocateIP()
+	if err != nil {
+		t.Fatalf("allocate reused2: %v", err)
+	}
+	if reused2 != reused {
+		t.Fatalf("successful interior delete did not release %s, got %s", reused, reused2)
+	}
+	SetNodeSubnet(0)
 }
 
 func TestVethHostNameShortID(t *testing.T) {
