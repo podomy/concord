@@ -25,7 +25,11 @@ const (
 )
 
 var (
-	nextWorkloadIP = netip.MustParseAddr("10.0.0.0")
+	// nextWorkloadIP starts at the first allocatable address (.2):
+	// .0 (network), .1 (bridge gateway), and .255 (broadcast) are
+	// reserved and must never be handed out, including before the
+	// first SetNodeSubnet call.
+	nextWorkloadIP = netip.MustParseAddr("10.0.0.2")
 	// nodeSubnet is the /24 this node may allocate from, set by
 	// SetNodeSubnet from the deterministic memberlist index. AllocateIP
 	// fails closed outside it so one node can never spill into another
@@ -105,9 +109,11 @@ func CreateBridge(ctx context.Context, nodeIndex int) error {
 		return fmt.Errorf("netlink addr add: %w", err)
 	}
 
-	// Drop stale gateway addrs from a previous index. Best-effort: a
-	// list failure leaves old addrs for the next call, never fails boot.
-	if err := reconcileBridgeAddrs(linkDevice, ip+mask); err != nil {
+	// Drop stale gateway addrs from a previous index. A failure
+	// returns from CreateBridge (fail closed) rather than proceeding
+	// with two gateway addresses on the bridge.
+	err = reconcileBridgeAddrs(linkDevice, ip+mask)
+	if err != nil {
 		return fmt.Errorf("reconcile bridge addrs: %w", err)
 	}
 
@@ -200,32 +206,47 @@ func isBridgeGateway(ip string, mask int) bool {
 		return false
 	}
 	var a, b, c, d int
-	if _, err := fmt.Sscanf(ip, "%d.%d.%d.%d", &a, &b, &c, &d); err != nil {
+	_, err := fmt.Sscanf(ip, "%d.%d.%d.%d", &a, &b, &c, &d)
+	if err != nil {
 		return false
 	}
 	return a == 10 && b == 0 && c >= 0 && c <= 255 && d == 1
 }
 
-// findOrCreateBridgeLinkDevice returns the existing cn0 link device or
-// creates it via netlink if it does not already exist.
-func findOrCreateBridgeLinkDevice(ctx context.Context, bridge *netlink.Bridge) (netlink.Link, error) {
+// findOrCreateTypedLink returns the existing device with link's name
+// when matches accepts its netlink type, or creates link via
+// netlink. A same-named device whose type does not match is refused,
+// never adopted: name-only ownership would let a foreign device be
+// configured and deleted as if it were ours.
+func findOrCreateTypedLink(ctx context.Context, link netlink.Link, wantType string, matches func(netlink.Link) bool) (netlink.Link, error) {
 	err := ctx.Err()
 	if err != nil {
 		return nil, fmt.Errorf("context cancellation: %w", err)
 	}
+	name := link.Attrs().Name
 
 	// Search for the interface first, if it exists do not add it.
-	linkDevice, errLinkByName := netlink.LinkByName(bridge.Name)
+	linkDevice, errLinkByName := netlink.LinkByName(name)
 	if errLinkByName != nil {
-		// Add the interface to the system.
-		errLinkAdd := netlink.LinkAdd(bridge)
-		if errLinkAdd != nil {
-			return nil, fmt.Errorf("netlink link add: %w", errLinkAdd)
+		err = netlink.LinkAdd(link)
+		if err != nil {
+			return nil, fmt.Errorf("link add %s: %w", name, err)
 		}
-		linkDevice = bridge
+		return link, nil
 	}
-
+	if !matches(linkDevice) {
+		return nil, fmt.Errorf("link %s has type %T, want %s", name, linkDevice, wantType)
+	}
 	return linkDevice, nil
+}
+
+// findOrCreateBridgeLinkDevice returns the existing cn0 link device or
+// creates it via netlink if it does not already exist.
+func findOrCreateBridgeLinkDevice(ctx context.Context, bridge *netlink.Bridge) (netlink.Link, error) {
+	return findOrCreateTypedLink(ctx, bridge, "bridge", func(link netlink.Link) bool {
+		_, isBridge := link.(*netlink.Bridge)
+		return isBridge
+	})
 }
 
 // BridgeExists reports whether the cn0 bridge device is present.
@@ -233,15 +254,24 @@ func findOrCreateBridgeLinkDevice(ctx context.Context, bridge *netlink.Bridge) (
 // manager owns bridge lifecycle.
 func BridgeExists() bool {
 	link, err := netlink.LinkByName(bridgeName)
-	return err == nil && link != nil
+	if err != nil || link == nil {
+		return false
+	}
+	_, isBridge := link.(*netlink.Bridge)
+	return isBridge
 }
 
 // DeleteBridge removes the cn0 bridge on daemon shutdown. A missing
-// bridge is success; other failures are wrapped for the caller to log.
+// bridge is success; a same-named non-bridge device is refused, never
+// deleted. Other failures are wrapped for the caller to log.
 func DeleteBridge() error {
 	link, err := netlink.LinkByName(bridgeName)
 	if err != nil {
 		return nil //nolint:nilerr // a missing bridge is success on shutdown
+	}
+	_, isBridge := link.(*netlink.Bridge)
+	if !isBridge {
+		return fmt.Errorf("delete bridge %s: link has type %T, want bridge", bridgeName, link)
 	}
 	err = netlink.LinkDel(link)
 	if err != nil {
@@ -307,28 +337,52 @@ func SubnetIndexFor(members []peerdiscovery.Node, nodeID uuid.UUID) (int, error)
 	return 0, fmt.Errorf("node %s not in member list (%d members)", nodeID, len(members))
 }
 
+// isAllocatableIP reports whether ip may be handed to a workload
+// from subnet: inside the prefix and in the usable host range
+// .2 through .254. The network address (.0), bridge gateway (.1),
+// and broadcast (.255) are reserved. An invalid prefix (before any
+// SetNodeSubnet, or after an out-of-range index) allocates nothing.
+func isAllocatableIP(subnet netip.Prefix, ip netip.Addr) bool {
+	if !subnet.IsValid() || !ip.Is4() {
+		return false
+	}
+	if !subnet.Contains(ip) {
+		return false
+	}
+	last := ip.As4()[3]
+	return last >= 2 && last <= 254
+}
+
 // AllocateIP allocates an available IP address and returns that as a string of IP + CIDR.
 // Freed IPs reuse first, then the cursor advances past used (adopted)
-// addresses. It fails closed with an exhaustion error once the node's /24
-// is spent, instead of spilling Next() into the next node's subnet and
-// overlapping workload IPs across the cluster.
+// addresses. Reserved addresses (.0, .1, .255) are never returned.
+// It fails closed with an exhaustion error once the node's /24
+// usable range (.2-.254) is spent, instead of spilling Next() into
+// the next node's subnet and overlapping workload IPs across the
+// cluster.
 func AllocateIP() (string, error) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
 	for len(freeIPs) > 0 {
 		ip := freeIPs[len(freeIPs)-1]
 		freeIPs = freeIPs[:len(freeIPs)-1]
-		if !nodeSubnet.Contains(ip) {
+		if !isAllocatableIP(nodeSubnet, ip) {
 			continue
 		}
-		if _, dup := usedIPs[ip]; dup {
+		_, dup := usedIPs[ip]
+		if dup {
 			continue
 		}
 		usedIPs[ip] = struct{}{}
 		return ip.String() + "/24", nil
 	}
 	for nodeSubnet.Contains(nextWorkloadIP) {
-		if _, dup := usedIPs[nextWorkloadIP]; dup {
+		if !isAllocatableIP(nodeSubnet, nextWorkloadIP) {
+			nextWorkloadIP = nextWorkloadIP.Next()
+			continue
+		}
+		_, dup := usedIPs[nextWorkloadIP]
+		if dup {
 			nextWorkloadIP = nextWorkloadIP.Next()
 			continue
 		}
@@ -341,8 +395,9 @@ func AllocateIP() (string, error) {
 }
 
 // ReleaseIP returns a workload CIDR to the free pool for reuse. Unknown,
-// unparsable, or out-of-subnet CIDRs are ignored: cleanup paths call this
-// best-effort and must never fail teardown on an IP parse.
+// unparsable, out-of-subnet, or reserved CIDRs are ignored: cleanup
+// paths call this best-effort and must never fail teardown on an IP
+// parse, and a reserved address must never enter the reusable pool.
 func ReleaseIP(cidr string) {
 	ip, ok := parsePoolAddr(cidr)
 	if !ok {
@@ -350,7 +405,7 @@ func ReleaseIP(cidr string) {
 	}
 	ipMu.Lock()
 	defer ipMu.Unlock()
-	if !nodeSubnet.Contains(ip) {
+	if !isAllocatableIP(nodeSubnet, ip) {
 		return
 	}
 	delete(usedIPs, ip)
@@ -360,8 +415,9 @@ func ReleaseIP(cidr string) {
 }
 
 // AdoptIP records a known-live CIDR as used so the cursor skips
-// it instead of handing it out twice. Unknown or out-of-subnet CIDRs are
-// ignored; callers already warn those paths may leak on cleanup.
+// it instead of handing it out twice. Unknown, out-of-subnet, or
+// reserved CIDRs are ignored; callers already warn those paths may
+// leak on cleanup.
 func AdoptIP(cidr string) {
 	ip, ok := parsePoolAddr(cidr)
 	if !ok {
@@ -369,7 +425,7 @@ func AdoptIP(cidr string) {
 	}
 	ipMu.Lock()
 	defer ipMu.Unlock()
-	if !nodeSubnet.Contains(ip) {
+	if !isAllocatableIP(nodeSubnet, ip) {
 		return
 	}
 	usedIPs[ip] = struct{}{}

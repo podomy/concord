@@ -14,10 +14,11 @@ import (
 
 // xtbFakeIptables installs a PATH stub named iptables for exact argv tests.
 // The stub records each argv line to a log file and answers -C probes from
-// XTB_IPTABLES_PRESENT (1 means present). Setting XTB_IPTABLES_FAIL to 1
-// makes every call print to stderr and exit 2. Setting XTB_IPTABLES_NOCHAIN
-// to 1 makes -C print No chain and exit 1. Setting XTB_IPTABLES_BADOPT to 1
-// makes -C print unknown option and exit 1. It returns the log path.
+// a count file seeded by XTB_IPTABLES_PRESENT (the seeded copy count;
+// each -D decrements it). Setting XTB_IPTABLES_FAIL to 1 makes every call
+// print to stderr and exit 2. Setting XTB_IPTABLES_NOCHAIN to 1 makes -C
+// print No chain and exit 1. Setting XTB_IPTABLES_BADOPT to 1 makes -C
+// print unknown option and exit 1. It returns the log path.
 // Env names and log file differ from existing tests to avoid collisions.
 func xtbFakeIptables(t *testing.T) string {
 	t.Helper()
@@ -26,7 +27,19 @@ if [ "$XTB_IPTABLES_FAIL" = "1" ]; then
 	echo "iptables: xtb probe broke." >&2
 	exit 2
 fi
+COUNT="$XTB_IPTABLES_LOG.count"
+if [ "$XTB_IPTABLES_PRESENT" != "" ] && [ ! -f "$COUNT" ]; then
+	echo "$XTB_IPTABLES_PRESENT" > "$COUNT"
+fi
 echo "$@" >> "$XTB_IPTABLES_LOG"
+for a in "$@"; do
+	if [ "$a" = "-D" ] && [ -f "$COUNT" ]; then
+		n=$(cat "$COUNT")
+		n=$((n - 1))
+		if [ "$n" -lt 0 ]; then n=0; fi
+		echo "$n" > "$COUNT"
+	fi
+done
 for a in "$@"; do
 	if [ "$a" = "-C" ]; then
 		if [ "$XTB_IPTABLES_NOCHAIN" = "1" ]; then
@@ -37,7 +50,7 @@ for a in "$@"; do
 			echo "iptables: unknown option \"--bad-opt\"." >&2
 			exit 1
 		fi
-		if [ "$XTB_IPTABLES_PRESENT" = "1" ]; then
+		if [ -f "$COUNT" ] && [ "$(cat "$COUNT")" -gt 0 ]; then
 			exit 0
 		fi
 		echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
@@ -154,17 +167,20 @@ func TestXtbExactArgvTable(t *testing.T) {
 				return SetupMasquerade(context.Background())
 			},
 			want: []string{
+				"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+				"-w -t nat -A POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
 				"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
-				"-w -t nat -A POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
 			},
 		},
 		{
-			name:    "teardown probe plus delete",
+			name:    "teardown probe plus delete plus probes",
 			present: "1",
 			run:     TeardownMasquerade,
 			want: []string{
+				"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+				"-w -t nat -D POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+				"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
 				"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
-				"-w -t nat -D POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
 			},
 		},
 		{
@@ -179,7 +195,7 @@ func TestXtbExactArgvTable(t *testing.T) {
 			},
 		},
 		{
-			name:    "remove probe plus delete",
+			name:    "remove probe plus delete plus probe",
 			present: "1",
 			run: func() error {
 				return RemovePortMapping(context.Background(), 8080, "10.0.0.5/24", 80)
@@ -187,6 +203,7 @@ func TestXtbExactArgvTable(t *testing.T) {
 			want: []string{
 				"-w -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 10.0.0.5:80",
 				"-w -t nat -D PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 10.0.0.5:80",
+				"-w -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 10.0.0.5:80",
 			},
 		},
 	}

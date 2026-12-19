@@ -36,11 +36,74 @@ func TestBuildPortRulespec(t *testing.T) {
 			want:          []string{"-p", "tcp", "--dport", "65535", "-j", "DNAT", "--to-destination", "10.0.0.1:65535"},
 		},
 		{
-			name:          "zero ports",
-			cidr:          "10.0.0.1/16",
+			name:          "zero host port",
+			cidr:          "10.0.0.5/24",
 			hostPort:      0,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "zero target port",
+			cidr:          "10.0.0.5/24",
+			hostPort:      8080,
 			containerPort: 0,
-			want:          []string{"-p", "tcp", "--dport", "0", "-j", "DNAT", "--to-destination", "10.0.0.1:0"},
+			wantErr:       true,
+		},
+		{
+			name:          "outside overlay",
+			cidr:          "192.168.1.5/24",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "loopback target",
+			cidr:          "127.0.0.1/8",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "link-local target",
+			cidr:          "169.254.1.5/16",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "multicast target",
+			cidr:          "224.0.0.5/32",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "unspecified target",
+			cidr:          "0.0.0.0/32",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "trailing garbage",
+			cidr:          "10.0.0.5/24junk",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "double slash garbage",
+			cidr:          "10.0.0.5/24/8",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
+		},
+		{
+			name:          "ipv6 target",
+			cidr:          "[2001:db8::5]/64",
+			hostPort:      8080,
+			containerPort: 80,
+			wantErr:       true,
 		},
 		{
 			name:          "missing slash",
@@ -98,9 +161,13 @@ func installIptablesStub(t *testing.T, stub, logFile, envLog, envFail, envPresen
 }
 
 // fakeIptables installs a stub iptables on PATH. The stub appends each
-// argv line to a log file and answers -C probes from
-// FAKE_IPTABLES_RULE_PRESENT (1 means present). Setting
-// FAKE_IPTABLES_FAIL to 1 makes every call exit 2. It returns the log path.
+// argv line to a log file and answers -C probes from a per-rulespec
+// count file: the rulespec (argv after the chain) keys the count, so
+// seeding one spec never makes another spec look present. Seed a spec
+// with seedFakeIptablesRule (FAKE_IPTABLES_SEED_SPEC/COUNT; each -D
+// decrements that spec's count, each -A increments it). Setting
+// FAKE_IPTABLES_FAIL to 1 makes every call exit 2. It returns the log
+// path.
 func fakeIptables(t *testing.T) string {
 	t.Helper()
 	stub := `#!/bin/sh
@@ -109,18 +176,60 @@ if [ "$FAKE_IPTABLES_FAIL" = "1" ]; then
 	exit 2
 fi
 echo "$@" >> "$FAKE_IPTABLES_LOG"
+op=""
+state=0
+spec=""
 for a in "$@"; do
-	if [ "$a" = "-C" ]; then
-		if [ "$FAKE_IPTABLES_RULE_PRESENT" = "1" ]; then
-			exit 0
-		fi
-		echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
-		exit 1
+	if [ "$state" = "0" ]; then
+		case "$a" in
+		-C|-D|-A) op="$a"; state=1 ;;
+		esac
+	elif [ "$state" = "1" ]; then
+		state=2
+	else
+		if [ -z "$spec" ]; then spec="$a"; else spec="$spec $a"; fi
 	fi
 done
+key=$(printf %s "$spec" | tr -c 'A-Za-z0-9._-' '_')
+COUNT="$FAKE_IPTABLES_LOG.$key.count"
+if [ "$FAKE_IPTABLES_SEED_SPEC" != "" ] && [ "$spec" = "$FAKE_IPTABLES_SEED_SPEC" ] && [ ! -f "$COUNT" ]; then
+	echo "$FAKE_IPTABLES_SEED_COUNT" > "$COUNT"
+fi
+if [ "$op" = "-D" ] && [ -f "$COUNT" ]; then
+	n=$(cat "$COUNT")
+	n=$((n - 1))
+	if [ "$n" -lt 0 ]; then n=0; fi
+	echo "$n" > "$COUNT"
+fi
+if [ "$op" = "-A" ]; then
+	n=0
+	if [ -f "$COUNT" ]; then n=$(cat "$COUNT"); fi
+	n=$((n + 1))
+	echo "$n" > "$COUNT"
+fi
+if [ "$op" = "-C" ]; then
+	if [ -f "$COUNT" ] && [ "$(cat "$COUNT")" -gt 0 ]; then
+		exit 0
+	fi
+	echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
+	exit 1
+fi
 exit 0
 `
-	return installIptablesStub(t, stub, "argv.log", "FAKE_IPTABLES_LOG", "FAKE_IPTABLES_FAIL", "FAKE_IPTABLES_RULE_PRESENT")
+	logPath := installIptablesStub(t, stub, "argv.log", "FAKE_IPTABLES_LOG", "FAKE_IPTABLES_FAIL", "FAKE_IPTABLES_RULE_PRESENT")
+	t.Setenv("FAKE_IPTABLES_SEED_SPEC", "")
+	t.Setenv("FAKE_IPTABLES_SEED_COUNT", "")
+	return logPath
+}
+
+// seedFakeIptablesRule seeds count copies of one exact rulespec
+// (space-joined argv tokens) in the fakeIptables stub. Other specs
+// stay absent, so a test proves the seeded spec itself was probed
+// and deleted, not merely that some count drained.
+func seedFakeIptablesRule(t *testing.T, count, spec string) {
+	t.Helper()
+	t.Setenv("FAKE_IPTABLES_SEED_COUNT", count)
+	t.Setenv("FAKE_IPTABLES_SEED_SPEC", spec)
 }
 
 // loggedLines reads stub argv lines, returning nil when nothing ran.
@@ -157,10 +266,10 @@ func TestSetupMasqueradeRuleBytes(t *testing.T) {
 		t.Fatalf("setup masquerade: %v", err)
 	}
 	lines := loggedLines(t, logPath)
-	if len(lines) != 2 {
-		t.Fatalf("expected -C probe plus -A append, got %v", lines)
+	if len(lines) != 3 {
+		t.Fatalf("expected -C probe plus -A append plus legacy -C probe, got %v", lines)
 	}
-	want := "-w -t nat -A POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE"
+	want := "-w -t nat -A POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE"
 	if lines[1] != want {
 		t.Fatalf("expected %q, got %q", want, lines[1])
 	}
@@ -169,16 +278,16 @@ func TestSetupMasqueradeRuleBytes(t *testing.T) {
 
 func TestTeardownMasqueradeDeletesPresent(t *testing.T) {
 	logPath := fakeIptables(t)
-	t.Setenv("FAKE_IPTABLES_RULE_PRESENT", "1")
+	seedFakeIptablesRule(t, "1", strings.Join(masqueradeRulespec(), " "))
 	err := TeardownMasquerade()
 	if err != nil {
 		t.Fatalf("teardown masquerade: %v", err)
 	}
 	lines := loggedLines(t, logPath)
-	if len(lines) != 2 {
-		t.Fatalf("expected -C probe plus -D delete, got %v", lines)
+	if len(lines) != 4 {
+		t.Fatalf("expected new-rule probe/delete/probe plus legacy probe, got %v", lines)
 	}
-	want := "-w -t nat -D POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE"
+	want := "-w -t nat -D POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE"
 	if lines[1] != want {
 		t.Fatalf("expected %q, got %q", want, lines[1])
 	}
@@ -204,7 +313,7 @@ func TestAddPortMappingRuleBytes(t *testing.T) {
 
 func TestAppendUniqueSkipsExisting(t *testing.T) {
 	logPath := fakeIptables(t)
-	t.Setenv("FAKE_IPTABLES_RULE_PRESENT", "1")
+	seedFakeIptablesRule(t, "1", strings.Join(legacyMasqueradeRulespec(), " "))
 	err := appendUnique(context.Background(), "nat", "POSTROUTING",
 		"-s", "10.0.0.0/16", "!", "-o", "cn0", "-j", "MASQUERADE")
 	if err != nil {
@@ -260,14 +369,14 @@ func TestDeleteIfExistsSkipsMissing(t *testing.T) {
 
 func TestDeleteIfExistsDeletesPresent(t *testing.T) {
 	logPath := fakeIptables(t)
-	t.Setenv("FAKE_IPTABLES_RULE_PRESENT", "1")
+	seedFakeIptablesRule(t, "1", "-j MASQUERADE")
 	err := deleteIfExists(context.Background(), "nat", "POSTROUTING", "-j", "MASQUERADE")
 	if err != nil {
 		t.Fatalf("delete if exists: %v", err)
 	}
 	lines := loggedLines(t, logPath)
-	if len(lines) != 2 {
-		t.Fatalf("expected -C probe plus -D delete, got %v", lines)
+	if len(lines) != 3 {
+		t.Fatalf("expected -C probe plus -D delete plus final -C probe, got %v", lines)
 	}
 	if !strings.Contains(lines[1], "-D") {
 		t.Fatalf("expected a -D delete, got %q", lines[1])
@@ -354,5 +463,105 @@ func TestPortMappingTargetCancelled(t *testing.T) {
 	_, err := PortMappingTarget(ctx, 8080)
 	if err == nil {
 		t.Fatal("expected context error, got nil")
+	}
+}
+
+// Setup deletes a legacy rule left by a previous build: without
+// ! -d it would still masquerade WireGuard-overlay traffic. The stub
+// is keyed by rulespec and only the legacy spec is seeded present, so
+// this proves setup appends the new spec (absent) and deletes the
+// legacy spec (present) by its exact argv.
+func TestSetupMasqueradeDeletesLegacy(t *testing.T) {
+	logPath := fakeIptables(t)
+	seedFakeIptablesRule(t, "1", strings.Join(legacyMasqueradeRulespec(), " "))
+	err := SetupMasquerade(context.Background())
+	if err != nil {
+		t.Fatalf("setup masquerade: %v", err)
+	}
+	want := []string{
+		"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+		"-w -t nat -A POSTROUTING -s 10.0.0.0/16 ! -d 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+		"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+		"-w -t nat -D POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+		"-w -t nat -C POSTROUTING -s 10.0.0.0/16 ! -o cn0 -j MASQUERADE",
+	}
+	lines := loggedLines(t, logPath)
+	if len(lines) != len(want) {
+		t.Fatalf("expected %v, got %v", want, lines)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("line %d: expected %q, got %q (all: %v)", i, want[i], lines[i], lines)
+		}
+	}
+}
+
+// A duplicated masquerade rule drains fully: three seeded copies take
+// three -D deletes interleaved with probes, ending on an absent probe.
+func TestDeleteIfExistsDrainsDuplicates(t *testing.T) {
+	logPath := fakeIptables(t)
+	seedFakeIptablesRule(t, "3", strings.Join(masqueradeRulespec(), " "))
+	err := deleteIfExists(context.Background(), "nat", "POSTROUTING", masqueradeRulespec()...)
+	if err != nil {
+		t.Fatalf("delete duplicates: %v", err)
+	}
+	lines := loggedLines(t, logPath)
+	deletes := 0
+	for _, line := range lines {
+		if strings.Contains(" "+line+" ", " -D ") {
+			deletes++
+		}
+	}
+	if deletes != 3 {
+		t.Fatalf("expected 3 -D deletes, got %d in %v", deletes, lines)
+	}
+	if len(lines) != 7 {
+		t.Fatalf("expected probe/delete x3 plus final probe, got %v", lines)
+	}
+	if !strings.Contains(lines[len(lines)-1], "-C") {
+		t.Fatalf("expected final absent probe, got %q", lines[len(lines)-1])
+	}
+}
+
+// A rule that never drains fails closed at the bound instead of
+// looping forever or reporting success with a live duplicate.
+func TestDeleteIfExistsBounded(t *testing.T) {
+	logPath := fakeIptables(t)
+	seedFakeIptablesRule(t, "1000", "-j MASQUERADE")
+	err := deleteIfExists(context.Background(), "nat", "POSTROUTING", "-j", "MASQUERADE")
+	if err == nil {
+		t.Fatal("expected still-exists error at the deletion bound, got nil")
+	}
+	if !strings.Contains(err.Error(), "still exists after") {
+		t.Fatalf("expected bound error, got %v", err)
+	}
+	deletes := 0
+	for _, line := range loggedLines(t, logPath) {
+		if strings.Contains(" "+line+" ", " -D ") {
+			deletes++
+		}
+	}
+	if deletes != maxRuleDeletions {
+		t.Fatalf("expected %d -D deletes, got %d", maxRuleDeletions, deletes)
+	}
+}
+
+// The resolved iptables binary is an absolute system path or absent:
+// a bare PATH name would let a writable PATH entry hijack the daemon.
+func TestResolveIptablesBinNeverBare(t *testing.T) {
+	got := resolveIptablesBin()
+	if got == "iptables" {
+		t.Fatal("resolveIptablesBin returned the bare PATH name")
+	}
+	if got != "" && !filepath.IsAbs(got) {
+		t.Fatalf("resolveIptablesBin = %q, want absolute path or empty", got)
+	}
+}
+
+// Port zero is refused at the inspection entry point too.
+func TestPortMappingTargetZeroPort(t *testing.T) {
+	_, err := PortMappingTarget(context.Background(), 0)
+	if err == nil {
+		t.Fatal("expected error for host port 0, got nil")
 	}
 }

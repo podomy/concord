@@ -5,13 +5,16 @@ package cn
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -81,34 +84,21 @@ func EnsureWGKeys() (Key, error) {
 	if err != nil {
 		return Key{}, fmt.Errorf("create wireguard dir: %w", err)
 	}
+	err = ensurePrivateDir(wgDir)
+	if err != nil {
+		return Key{}, err
+	}
 
 	keyPath := filepath.Join(wgDir, "wg.key")
-	info, err := os.Stat(keyPath)
+	// O_NOFOLLOW: a symlink planted at the key path must fail closed
+	// (ELOOP) instead of redirecting the read or the create outside
+	// the wireguard directory.
+	keyFile, err := os.OpenFile(keyPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // keyPath is within controlled user config dir
 	if err == nil {
-		if perm := info.Mode().Perm(); perm&0o077 != 0 {
-			return Key{}, fmt.Errorf(
-				"refusing wireguard key %s with mode %04o: want 0600 (group and others must have no access)",
-				keyPath,
-				perm,
-			)
-		}
-		// #nosec G304 -- keyPath is within controlled user config dir
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
-			return Key{}, fmt.Errorf("read wireguard key %s: %w", keyPath, err)
-		}
-		privStr := strings.TrimSpace(string(data))
-		privKey, parseErr := wgtypes.ParseKey(privStr)
-		if parseErr != nil {
-			return Key{}, fmt.Errorf("wireguard key %s is corrupt: %w", keyPath, parseErr)
-		}
-		return Key{
-			Private: privKey.String(),
-			Public:  privKey.PublicKey().String(),
-		}, nil
+		return readOpenedWGKey(keyFile, keyPath)
 	}
 	if !os.IsNotExist(err) {
-		return Key{}, fmt.Errorf("stat wireguard key %s: %w", keyPath, err)
+		return Key{}, fmt.Errorf("open wireguard key %s: %w", keyPath, err)
 	}
 
 	privKey, err := wgtypes.GeneratePrivateKey()
@@ -116,11 +106,150 @@ func EnsureWGKeys() (Key, error) {
 		return Key{}, fmt.Errorf("generate private key: %w", err)
 	}
 
-	err = os.WriteFile(keyPath, []byte(privKey.String()+"\n"), 0o600)
+	// O_EXCL with 0600: never overwrite a key that appeared (or was
+	// planted) after the existence check; a racing creator's key
+	// wins and this caller reads the winner's file instead of
+	// failing (two daemons racing at first boot must converge on
+	// one key, not error the loser out).
+	newFile, err := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600) //nolint:gosec // keyPath is within controlled user config dir
 	if err != nil {
-		return Key{}, fmt.Errorf("write wireguard key: %w", err)
+		if os.IsExist(err) {
+			return readWGKeyWithRetry(keyPath)
+		}
+		return Key{}, fmt.Errorf("create wireguard key %s: %w", keyPath, err)
+	}
+	_, writeErr := newFile.WriteString(privKey.String() + "\n")
+	closeErr := newFile.Close()
+	if writeErr != nil {
+		return Key{}, fmt.Errorf("write wireguard key %s: %w", keyPath, writeErr)
+	}
+	if closeErr != nil {
+		return Key{}, fmt.Errorf("close wireguard key %s: %w", keyPath, closeErr)
 	}
 
+	return Key{
+		Private: privKey.String(),
+		Public:  privKey.PublicKey().String(),
+	}, nil
+}
+
+// ensurePrivateDir verifies dir is a directory with mode exactly
+// 0700, tightening a pre-existing loose mode (MkdirAll does not
+// change an existing directory) and re-verifying after the chmod,
+// so the key never sits in a group-traversable directory.
+func ensurePrivateDir(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("stat wireguard dir %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("wireguard dir %s is not a directory", dir)
+	}
+	if info.Mode().Perm() == 0o700 {
+		return nil
+	}
+	err = os.Chmod(dir, 0o700) //nolint:gosec // directory must be owner-only 0700
+	if err != nil {
+		return fmt.Errorf("chmod wireguard dir %s: %w", dir, err)
+	}
+	info, err = os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("stat wireguard dir %s after chmod: %w", dir, err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("wireguard dir %s has mode %04o after chmod: want 0700", dir, info.Mode().Perm())
+	}
+	return nil
+}
+
+// maxWGKeyFileBytes caps an existing key file read: a WireGuard
+// private key is 44 base64 characters, so anything past this bound
+// is corrupt by construction and never worth loading unbounded into
+// memory.
+const maxWGKeyFileBytes = 4096
+
+// errWGKeyUnparseable marks key contents that do not parse as a
+// private key. An empty or partial file from a racing creator hits
+// the same marker, so only this failure retries briefly; a file that
+// stays unparseable fails closed through the same marker.
+var errWGKeyUnparseable = errors.New("unparseable contents")
+
+// readOpenedWGKey reads the initially opened key file and closes
+// it. A racing creator may sit between O_EXCL create and write, so
+// an empty or partial file here is the winner gap, not necessarily
+// corruption: an unparseable read retries through the bounded read,
+// which still fails closed if the file stays corrupt. Definitive
+// failures (mode, size, type) do not retry.
+func readOpenedWGKey(keyFile *os.File, keyPath string) (Key, error) {
+	key, readErr := readExistingWGKey(keyFile, keyPath)
+	_ = keyFile.Close() //nolint:errcheck // read-only key descriptor
+	if readErr == nil {
+		return key, nil
+	}
+	if !errors.Is(readErr, errWGKeyUnparseable) {
+		return Key{}, readErr
+	}
+	return readWGKeyWithRetry(keyPath)
+}
+
+// readWGKeyWithRetry reads an existing key file a racing creator
+// may still be writing: the initial-open path can catch it between
+// create and write, and the O_EXCL loser path catches the winner in
+// the same gap. A parse failure retries briefly before surfacing;
+// a genuinely corrupt file still fails closed with its error.
+func readWGKeyWithRetry(keyPath string) (Key, error) {
+	var lastErr error
+	for range 50 {
+		keyFile, err := os.OpenFile(keyPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // keyPath is within controlled user config dir
+		if err != nil {
+			if os.IsNotExist(err) {
+				lastErr = fmt.Errorf("open wireguard key %s: %w", keyPath, err)
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			return Key{}, fmt.Errorf("open wireguard key %s: %w", keyPath, err)
+		}
+		key, readErr := readExistingWGKey(keyFile, keyPath)
+		_ = keyFile.Close() //nolint:errcheck // read-only key descriptor
+		if readErr == nil {
+			return key, nil
+		}
+		lastErr = readErr
+		time.Sleep(10 * time.Millisecond)
+	}
+	return Key{}, lastErr
+}
+
+// readExistingWGKey validates and parses an opened key file: regular
+// file, mode 0600 or stricter, parseable private key, capped size.
+// Every failure is returned and the file left untouched.
+func readExistingWGKey(keyFile *os.File, keyPath string) (Key, error) {
+	info, err := keyFile.Stat()
+	if err != nil {
+		return Key{}, fmt.Errorf("stat wireguard key %s: %w", keyPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return Key{}, fmt.Errorf("wireguard key %s is not a regular file", keyPath)
+	}
+	perm := info.Mode().Perm()
+	if perm&0o077 != 0 {
+		return Key{}, fmt.Errorf(
+			"refusing wireguard key %s with mode %04o: want 0600 (group and others must have no access)",
+			keyPath,
+			perm,
+		)
+	}
+	data, err := io.ReadAll(io.LimitReader(keyFile, maxWGKeyFileBytes+1))
+	if err != nil {
+		return Key{}, fmt.Errorf("read wireguard key %s: %w", keyPath, err)
+	}
+	if len(data) > maxWGKeyFileBytes {
+		return Key{}, fmt.Errorf("wireguard key %s exceeds %d bytes: corrupt", keyPath, maxWGKeyFileBytes)
+	}
+	privKey, err := wgtypes.ParseKey(strings.TrimSpace(string(data)))
+	if err != nil {
+		return Key{}, fmt.Errorf("wireguard key %s is corrupt: %w: %w", keyPath, errWGKeyUnparseable, err)
+	}
 	return Key{
 		Private: privKey.String(),
 		Public:  privKey.PublicKey().String(),
@@ -234,26 +363,49 @@ func findDesiredPeers(members []peerdiscovery.Node, nodeID uuid.UUID) (map[strin
 
 // cleanupStaleLinks enumerates all host network interfaces with the "wg-" prefix and deletes
 // any links that do not correspond to an active desired cluster peer.
+// Deletion failures are collected (joined) and returned so a partially
+// stale cleanup is visible to the sync caller, mirroring
+// syncDesiredTunnels; the loop continues past each failure so every
+// other stale link is still attempted.
 func cleanupStaleLinks(desired map[string]peerdiscovery.Node, logger *logs.Logger) error {
-	links, err := netlink.LinkList()
+	return cleanupStaleLinksWith(desired, logger, netlink.LinkList, netlink.LinkDel)
+}
+
+// cleanupStaleLinksWith is cleanupStaleLinks with injectable link
+// enumeration/deletion for tests.
+func cleanupStaleLinksWith(desired map[string]peerdiscovery.Node, logger *logs.Logger, listLinks func() ([]netlink.Link, error), deleteLink func(netlink.Link) error) error {
+	links, err := listLinks()
 	if err != nil {
 		return fmt.Errorf("list network links: %w", err)
 	}
 
+	var errs []error
 	for _, link := range links {
 		name := link.Attrs().Name
 		if !isConcordWGName(name) {
 			continue
 		}
+		// Name-only ownership is not enough: a foreign device squatting
+		// on a Concord-shaped name is left alone, never deleted.
+		_, isWG := link.(*netlink.Wireguard)
+		if !isWG {
+			logger.Warn("wireguard-named link is not a wireguard device, skipping", logs.String("link", name), logs.String("type", fmt.Sprintf("%T", link)))
+			continue
+		}
 		// If the link is not in the desired set, remove it from the system.
-		if _, ok := desired[name]; !ok {
-			delErr := netlink.LinkDel(link)
+		_, isDesired := desired[name]
+		if !isDesired {
+			delErr := deleteLink(link)
 			if delErr != nil {
 				logger.Warn("failed to delete stale wireguard link", logs.String("link", name), logs.Error(delErr))
+				errs = append(errs, fmt.Errorf("delete stale wireguard link %s: %w", name, delErr))
 			} else {
 				logger.Info("removed wireguard link", logs.String("link", name))
 			}
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...) //nolint:wrapcheck // Join preserves each wrapped cause by construction
 	}
 	return nil
 }
@@ -283,13 +435,20 @@ func syncDesiredTunnels(
 		listenPort = DefaultWGPort
 	}
 
-	// Reconcile each individual peer tunnel.
+	// Reconcile each individual peer tunnel. Failures are collected
+	// and returned (joined) so the caller logs a failed sync instead
+	// of mistaking a partially converged mesh for a clean one.
+	var errs []error
 	for ifName, peer := range desired {
 		peerIdx := desiredSubnets[ifName]
-		tunnelErr := syncSingleTunnel(ctx, logger, wgClient, ifName, peer, peerIdx, privKey, listenPort)
+		tunnelErr := syncSingleTunnel(ctx, wgClient, ifName, peer, peerIdx, privKey, listenPort)
 		if tunnelErr != nil {
 			logger.Error("failed to sync wireguard tunnel", logs.String("link", ifName), logs.String("peer_id", peer.ID.String()), logs.Error(tunnelErr))
+			errs = append(errs, fmt.Errorf("sync tunnel %s for peer %s: %w", ifName, peer.ID, tunnelErr))
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...) //nolint:wrapcheck // Join preserves each wrapped cause by construction
 	}
 	return nil
 }
@@ -297,7 +456,6 @@ func syncDesiredTunnels(
 // syncSingleTunnel provisions and configures a single WireGuard point-to-point interface.
 func syncSingleTunnel(
 	ctx context.Context,
-	logger *logs.Logger,
 	wgClient *wgctrl.Client,
 	ifName string,
 	peer peerdiscovery.Node,
@@ -328,13 +486,19 @@ func syncSingleTunnel(
 	}
 
 	// Configure WireGuard device crypto keys, remote UDP endpoint, keepalives, and kernel routes.
-	return configureWGTunnelDevice(logger, wgClient, ifName, link, privKey, peerPubKey, peer.Address.Addr(), listenPort, peerIdx)
+	return configureWGTunnelDevice(wgClient, ifName, link, privKey, peerPubKey, peer.Address.Addr(), listenPort, peerIdx)
 }
 
 // getOrCreateWGLink searches for an existing interface by name or creates a new WireGuard link.
+// An existing same-named device of another type is refused, never
+// reconfigured as WireGuard.
 func getOrCreateWGLink(ifName string) (netlink.Link, error) {
 	link, err := netlink.LinkByName(ifName)
 	if err == nil {
+		_, isWG := link.(*netlink.Wireguard)
+		if !isWG {
+			return nil, fmt.Errorf("link %s has type %T, want wireguard", ifName, link)
+		}
 		return link, nil
 	}
 
@@ -345,13 +509,22 @@ func getOrCreateWGLink(ifName string) (netlink.Link, error) {
 	if err != nil {
 		return nil, fmt.Errorf("link add %s: %w", ifName, err)
 	}
-	return wgLink, nil
+	// Re-fetch by name: a just-created link struct carries no kernel
+	// index, and route installation needs the real one.
+	link, err = netlink.LinkByName(ifName)
+	if err != nil {
+		return nil, fmt.Errorf("link by name %s after add: %w", ifName, err)
+	}
+	_, isWG := link.(*netlink.Wireguard)
+	if !isWG {
+		return nil, fmt.Errorf("link %s has type %T, want wireguard", ifName, link)
+	}
+	return link, nil
 }
 
 // configureWGTunnelDevice configures cryptographic keys, peer endpoint, allowed IPs,
 // and installs the destination subnet route into the host routing table.
 func configureWGTunnelDevice(
-	logger *logs.Logger,
 	wgClient *wgctrl.Client,
 	ifName string,
 	link netlink.Link,
@@ -395,37 +568,150 @@ func configureWGTunnelDevice(
 		return fmt.Errorf("configure device %s: %w", ifName, err)
 	}
 
-	// Install a route directing traffic for the remote subnet into this WireGuard interface.
-	route := &netlink.Route{
-		LinkIndex: link.Attrs().Index,
-		Dst:       peerSubnetNet,
-	}
-	err = netlink.RouteAdd(route)
-	if err != nil && !os.IsExist(err) {
-		logger.Debug("wireguard route add notice", logs.String("link", ifName), logs.Error(err))
+	// Install a route directing traffic for the remote subnet into this
+	// WireGuard interface, replacing any route the device previously
+	// held for a shifted peer subnet and deleting stale overlay
+	// routes, so a subnet-index shift never leaves traffic aimed at
+	// the peer's old /24. Failures are returned, not logged away.
+	err = reconcileWGRoute(link, peerSubnetNet)
+	if err != nil {
+		return fmt.Errorf("reconcile route on %s: %w", ifName, err)
 	}
 
 	return nil
 }
 
+// staleWGRoutes returns the existing overlay routes on one device that
+// are not the desired route: the device must carry exactly the peer's
+// current /24, so any other masked /24 destination inside
+// 10.0.0.0/16 (a stale shift target, crossed with another device's
+// subnet) is deleted. Host routes (/32), supernets and subnets
+// (/25, /16, ...), and routes outside the overlay are never touched:
+// only the /24 overlay prefixes this reconciler owns are stale.
+// Duplicate destinations collapse to one planned deletion.
+func staleWGRoutes(desired netip.Prefix, existing []netip.Prefix) []netip.Prefix {
+	desiredMasked := desired.Masked()
+	var stale []netip.Prefix
+	seen := make(map[netip.Prefix]bool, len(existing))
+	for _, dst := range existing {
+		if !dst.IsValid() {
+			continue
+		}
+		masked := dst.Masked()
+		if masked.Bits() != 24 || !overlayPrefix.Contains(masked.Addr()) {
+			continue
+		}
+		if masked == desiredMasked || seen[masked] {
+			continue
+		}
+		seen[masked] = true
+		stale = append(stale, masked)
+	}
+	return stale
+}
+
+// ipNetToPrefix converts a netlink route destination to a masked
+// netip prefix. ok is false for nil or non-IPv4 destinations.
+func ipNetToPrefix(dst *net.IPNet) (netip.Prefix, bool) {
+	if dst == nil || dst.IP == nil {
+		return netip.Prefix{}, false
+	}
+	addr, ok := netip.AddrFromSlice(dst.IP)
+	if !ok || !addr.Is4() {
+		return netip.Prefix{}, false
+	}
+	ones, bits := dst.Mask.Size()
+	if bits != 32 {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(addr, ones).Masked(), true
+}
+
+// prefixToIPNet converts a masked IPv4 prefix back to a netlink route
+// destination.
+func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
+	addr := prefix.Masked().Addr()
+	return &net.IPNet{
+		IP:   net.IP(addr.AsSlice()),
+		Mask: net.CIDRMask(prefix.Bits(), 32),
+	}
+}
+
+// reconcileWGRoute replaces the desired overlay route on link and
+// deletes stale overlay routes the link still carries. Every failure
+// is returned wrapped so a partially converged routing table is
+// visible to the sync caller, except ESRCH on a stale delete: the
+// route is already gone, which is the desired end state.
+func reconcileWGRoute(link netlink.Link, desired *net.IPNet) error {
+	desiredPrefix, ok := ipNetToPrefix(desired)
+	if !ok {
+		return fmt.Errorf("desired route %s is not an IPv4 prefix", desired)
+	}
+	ifName := link.Attrs().Name
+
+	err := netlink.RouteReplace(&netlink.Route{
+		LinkIndex: link.Attrs().Index,
+		Dst:       desired,
+	})
+	if err != nil {
+		return fmt.Errorf("route replace %s on %s: %w", desiredPrefix, ifName, err)
+	}
+
+	routes, err := netlink.RouteList(link, netlink.FAMILY_V4)
+	if err != nil {
+		return fmt.Errorf("list routes on %s: %w", ifName, err)
+	}
+	var existing []netip.Prefix
+	for i := range routes {
+		prefix, ok := ipNetToPrefix(routes[i].Dst)
+		if ok {
+			existing = append(existing, prefix)
+		}
+	}
+	for _, stale := range staleWGRoutes(desiredPrefix, existing) {
+		err = netlink.RouteDel(&netlink.Route{
+			LinkIndex: link.Attrs().Index,
+			Dst:       prefixToIPNet(stale),
+		})
+		if err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("delete stale route %s on %s: %w", stale, ifName, err)
+		}
+	}
+	return nil
+}
+
 // TeardownAllTunnels removes all Concord-managed WireGuard interfaces.
+// Deletion failures are collected (joined) and returned so shutdown
+// logs a partial teardown instead of mistaking it for clean; the loop
+// continues past each failure so every other link is still attempted.
 func TeardownAllTunnels(logger *logs.Logger) error {
-	links, err := netlink.LinkList()
+	return teardownAllTunnelsWith(logger, netlink.LinkList, netlink.LinkDel)
+}
+
+// teardownAllTunnelsWith is TeardownAllTunnels with injectable link
+// enumeration/deletion for tests.
+func teardownAllTunnelsWith(logger *logs.Logger, listLinks func() ([]netlink.Link, error), deleteLink func(netlink.Link) error) error {
+	links, err := listLinks()
 	if err != nil {
 		return fmt.Errorf("list network links: %w", err)
 	}
 
+	var errs []error
 	for _, link := range links {
 		name := link.Attrs().Name
-		if isConcordWGName(name) {
-			delErr := netlink.LinkDel(link)
+		_, isWG := link.(*netlink.Wireguard)
+		if isConcordWGName(name) && isWG {
+			delErr := deleteLink(link)
 			if delErr != nil {
 				if logger != nil {
 					logger.Warn("failed to delete wireguard link during teardown", logs.String("link", name), logs.Error(delErr))
 				}
+				errs = append(errs, fmt.Errorf("delete wireguard link %s: %w", name, delErr))
 			}
 		}
 	}
-
+	if len(errs) > 0 {
+		return errors.Join(errs...) //nolint:wrapcheck // Join preserves each wrapped cause by construction
+	}
 	return nil
 }

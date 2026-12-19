@@ -50,6 +50,10 @@ func CreateVethPair(ctx context.Context, containerID string, namespacePID int) (
 	if err != nil {
 		return "", failCreateVeth("link by name", err, vethA, ipAndCIDRstring)
 	}
+	_, isBridge := bridgeLink.(*netlink.Bridge)
+	if !isBridge {
+		return "", failCreateVeth("link by name type", fmt.Errorf("link %s has type %T, want bridge", bridgeName, bridgeLink), vethA, ipAndCIDRstring)
+	}
 
 	// Attach vethA to the bridge.
 	err = netlink.LinkSetMaster(vethALink, bridgeLink)
@@ -67,46 +71,48 @@ func CreateVethPair(ctx context.Context, containerID string, namespacePID int) (
 }
 
 // failCreateVeth cleans up after a post-setup CreateVethPair
-// failure: the allocated IP is released (deleting the host end
-// removes the pair) and the host end is removed best-effort, so
-// neither leaks into the unattended retry tick.
+// failure: the host end is deleted first (deleting it removes the
+// pair) and only then is the allocated IP released, so the address
+// never returns to the pool while a live link still holds it.
 func failCreateVeth(op string, err error, vethA, ipAndCIDR string) error {
-	ReleaseIP(ipAndCIDR)
-	delErr := DeleteLink(vethA)
+	return failCreateVethWith(op, err, vethA, ipAndCIDR, DeleteLink)
+}
+
+// failCreateVethWith is failCreateVeth with an injectable deleter for
+// tests. The IP is released only when deletion succeeds; on failure
+// the address stays in usedIPs (leak-safe: never handed to another
+// workload while the link may still hold it) and the caller sees the
+// cleanup error.
+func failCreateVethWith(op string, err error, vethA, ipAndCIDR string, deleter func(string) error) error {
+	delErr := deleter(vethA)
 	if delErr != nil {
 		return fmt.Errorf("%s: %w (cleanup %s: %w)", op, err, vethA, delErr)
 	}
+	ReleaseIP(ipAndCIDR)
 	return fmt.Errorf("%s: %w", op, err)
 }
 
 // findOrCreateVethLinkDevice returns the existing veth link or creates it
-// via netlink if it does not already exist.
+// via netlink if it does not already exist. An existing same-named
+// device of another type is refused, never adopted as the host end.
 func findOrCreateVethLinkDevice(ctx context.Context, veth *netlink.Veth) (netlink.Link, error) {
-	err := ctx.Err()
-	if err != nil {
-		return nil, fmt.Errorf("context cancellation: %w", err)
-	}
-
-	// Search for the interface first, if it exists do not add it.
-	linkDevice, errLinkByName := netlink.LinkByName(veth.Name)
-	if errLinkByName != nil {
-		// Add the interface to the system.
-		errLinkAdd := netlink.LinkAdd(veth)
-		if errLinkAdd != nil {
-			return nil, fmt.Errorf("link add: %w", errLinkAdd)
-		}
-		linkDevice = veth
-	}
-
-	return linkDevice, nil
+	return findOrCreateTypedLink(ctx, veth, "veth", func(link netlink.Link) bool {
+		_, isVeth := link.(*netlink.Veth)
+		return isVeth
+	})
 }
 
 // DeleteLink removes the host end of a veth pair from the system. The
 // peer end is cleaned up by the kernel when the network namespace dies.
+// A same-named device of another type is refused, never deleted.
 func DeleteLink(linkName string) error {
 	linkDevice, err := netlink.LinkByName(linkName)
 	if err != nil {
 		return fmt.Errorf("link by name: %w", err)
+	}
+	_, isVeth := linkDevice.(*netlink.Veth)
+	if !isVeth {
+		return fmt.Errorf("link %s has type %T, want veth", linkName, linkDevice)
 	}
 
 	err = netlink.LinkDel(linkDevice)
@@ -146,6 +152,10 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 	if err != nil {
 		return nil, "", failVeth("link by name", vethA, err)
 	}
+	_, isVethB := vethBLink.(*netlink.Veth)
+	if !isVethB {
+		return nil, "", failVeth("link by name type", vethA, fmt.Errorf("link %s has type %T, want veth", vethB, vethBLink))
+	}
 
 	ipAndCIDRString, err := AllocateIP()
 	if err != nil {
@@ -153,15 +163,15 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 	}
 	addr, err := netlink.ParseAddr(ipAndCIDRString)
 	if err != nil {
-		// The IP is allocated but unusable: return it before the veth
-		// cleanup so a failed setup does not burn one address per tick.
-		ReleaseIP(ipAndCIDRString)
-		return nil, "", failVeth("netlink parse addr", vethA, err)
+		// The IP is allocated but unusable: failVethReleaseIP deletes
+		// the host end first and releases the IP only when that
+		// succeeds, so a failed setup does not burn one address per
+		// tick while a live link still holds it.
+		return nil, "", failVethReleaseIP("netlink parse addr", vethA, ipAndCIDRString, err)
 	}
 	err = netlink.LinkSetNsPid(vethBLink, namespacePID)
 	if err != nil {
-		ReleaseIP(ipAndCIDRString)
-		return nil, "", failVeth("link set ns pid", vethA, err)
+		return nil, "", failVethReleaseIP("link set ns pid", vethA, ipAndCIDRString, err)
 	}
 
 	// Address and routes must be configured after the move, inside
@@ -174,8 +184,7 @@ func setupVethLink(ctx context.Context, vethA, vethB string, namespacePID int) (
 	// outbound traffic already assumes.
 	err = configureContainerLink(namespacePID, vethB, addr, ipAndCIDRString)
 	if err != nil {
-		ReleaseIP(ipAndCIDRString)
-		return nil, "", failVeth("configure container link", vethA, err)
+		return nil, "", failVethReleaseIP("configure container link", vethA, ipAndCIDRString, err)
 	}
 
 	return vethALink, ipAndCIDRString, nil
@@ -207,6 +216,10 @@ func configureContainerLink(pid int, dev string, addr *netlink.Addr, ipCIDR stri
 	link, err := handle.LinkByName(dev)
 	if err != nil {
 		return fmt.Errorf("link %s in container netns: %w", dev, err)
+	}
+	_, isVeth := link.(*netlink.Veth)
+	if !isVeth {
+		return fmt.Errorf("link %s in container netns has type %T, want veth", dev, link)
 	}
 	err = handle.LinkSetUp(link)
 	if err != nil {
@@ -241,6 +254,25 @@ func bridgeGateway(ipCIDR string) (net.IP, error) {
 		return nil, fmt.Errorf("bridge gateway from %q", ipCIDR)
 	}
 	return net.IP(gateway.AsSlice()), nil
+}
+
+// failVethReleaseIP cleans up an interior failure that already owns
+// an allocated IP: the host end is deleted first and the IP released
+// only when that deletion succeeds, mirroring failCreateVeth. On
+// deletion failure the IP stays allocated (see failCreateVethWith).
+func failVethReleaseIP(op, vethA, ipAndCIDR string, err error) error {
+	return failVethReleaseIPWith(op, vethA, ipAndCIDR, err, DeleteLink)
+}
+
+// failVethReleaseIPWith is failVethReleaseIP with an injectable
+// deleter for tests.
+func failVethReleaseIPWith(op, vethA, ipAndCIDR string, err error, deleter func(string) error) error {
+	delErr := deleter(vethA)
+	if delErr != nil {
+		return fmt.Errorf("%s: %w (cleanup %s: %w)", op, err, vethA, delErr)
+	}
+	ReleaseIP(ipAndCIDR)
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 // failVeth wraps an interior veth failure with best-effort vethA cleanup.
