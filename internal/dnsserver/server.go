@@ -272,7 +272,9 @@ func takeDNSServer() *dns.Server {
 }
 
 // Start launches an embedded DNS server that serves Concord peer membership.
-// Empty addr binds to ":"+DNSPort. Bind is checked before return so a second
+// Empty addr binds to loopback on DNSPort: workloads run on this host
+// and query it locally, so the fleet topology never answers LAN
+// senders. Bind is checked before return so a second
 // instance fails fast if the port is taken. The server runs until ctx is done.
 //
 // Serves UDP only: no TCP listener and no EDNS. Oversized answers truncate
@@ -282,7 +284,7 @@ func Start(ctx context.Context, memberService *peerdiscovery.MemberService, logg
 		return fmt.Errorf("dns start: %w", err)
 	}
 	if addr == "" {
-		addr = ":" + DNSPort
+		addr = "127.0.0.1:" + DNSPort
 	}
 
 	var lc net.ListenConfig

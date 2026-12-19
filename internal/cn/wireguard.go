@@ -39,9 +39,29 @@ type Key struct {
 }
 
 // WGInterfaceName computes a deterministic interface name for a peer UUID
-// that conforms to Linux's 15-character IFNAMSIZ limit (e.g., "wg-a1b2c3d4").
+// that conforms to Linux's 15-character IFNAMSIZ limit (e.g., "wg-a1b2c3d4e5f6").
+// Twelve hex digits (48 bits) keep collisions negligible at fleet scale.
 func WGInterfaceName(id uuid.UUID) string {
-	return fmt.Sprintf("%s%s", wgInterfacePrefix, id.String()[:8])
+	hexID := strings.ReplaceAll(id.String(), "-", "")
+	return fmt.Sprintf("%s%s", wgInterfacePrefix, hexID[:12])
+}
+
+// isConcordWGName reports whether name matches a Concord-managed
+// WireGuard interface: the wg- prefix plus 8 (legacy) or 12 (current)
+// hex digits. Teardown only ever deletes interfaces matching this
+// pattern, never foreign wg-* devices.
+func isConcordWGName(name string) bool {
+	rest, ok := strings.CutPrefix(name, wgInterfacePrefix)
+	if !ok || (len(rest) != 8 && len(rest) != 12) {
+		return false
+	}
+	for _, c := range rest {
+		isHex := c >= '0' && c <= '9' || c >= 'a' && c <= 'f'
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 // EnsureWGKeys reads or generates persistent WireGuard keys under ~/.config/concord/wireguard/wg.key.
@@ -222,7 +242,7 @@ func cleanupStaleLinks(desired map[string]peerdiscovery.Node, logger *logs.Logge
 
 	for _, link := range links {
 		name := link.Attrs().Name
-		if !strings.HasPrefix(name, wgInterfacePrefix) {
+		if !isConcordWGName(name) {
 			continue
 		}
 		// If the link is not in the desired set, remove it from the system.
@@ -388,7 +408,7 @@ func configureWGTunnelDevice(
 	return nil
 }
 
-// TeardownAllTunnels removes all active WireGuard interfaces starting with the "wg-" prefix.
+// TeardownAllTunnels removes all Concord-managed WireGuard interfaces.
 func TeardownAllTunnels(logger *logs.Logger) error {
 	links, err := netlink.LinkList()
 	if err != nil {
@@ -397,7 +417,7 @@ func TeardownAllTunnels(logger *logs.Logger) error {
 
 	for _, link := range links {
 		name := link.Attrs().Name
-		if strings.HasPrefix(name, wgInterfacePrefix) {
+		if isConcordWGName(name) {
 			delErr := netlink.LinkDel(link)
 			if delErr != nil {
 				if logger != nil {

@@ -68,6 +68,9 @@ func CreateBridge(ctx context.Context, nodeIndex int) error {
 	if err != nil {
 		return fmt.Errorf("context cancellation: %w", err)
 	}
+	if nodeIndex < 0 || nodeIndex > 255 {
+		return fmt.Errorf("node subnet index %d out of range 0-255 (fleet exceeds /24 capacity)", nodeIndex)
+	}
 
 	ip := fmt.Sprintf("10.0.%d.1", nodeIndex)
 	mask := "/24"
@@ -233,6 +236,20 @@ func BridgeExists() bool {
 	return err == nil && link != nil
 }
 
+// DeleteBridge removes the cn0 bridge on daemon shutdown. A missing
+// bridge is success; other failures are wrapped for the caller to log.
+func DeleteBridge() error {
+	link, err := netlink.LinkByName(bridgeName)
+	if err != nil {
+		return nil //nolint:nilerr // a missing bridge is success on shutdown
+	}
+	err = netlink.LinkDel(link)
+	if err != nil {
+		return fmt.Errorf("delete bridge %s: %w", bridgeName, err)
+	}
+	return nil
+}
+
 // SetNodeSubnet configures the base workload IP allocation pool for this node
 // using its deterministic cluster-wide subnet index (10.0.<index>.2 onwards).
 // It also records the index for drift detection and resets the free and
@@ -242,6 +259,17 @@ func SetNodeSubnet(index int) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
 	nodeSubnetIndex = index
+	if index < 0 || index > 255 {
+		// Record the index for drift detection but leave the pool
+		// invalid instead of panicking in MustParsePrefix:
+		// CreateBridge refuses out-of-range indexes at boot, and
+		// AllocateIP finds no valid prefix to allocate from.
+		nodeSubnet = netip.Prefix{}
+		nextWorkloadIP = netip.Addr{}
+		freeIPs = nil
+		usedIPs = map[netip.Addr]struct{}{}
+		return
+	}
 	nodeSubnet = netip.MustParsePrefix(fmt.Sprintf("10.0.%d.0/24", index))
 	nextWorkloadIP = netip.MustParseAddr(fmt.Sprintf("10.0.%d.2", index))
 	freeIPs = nil
@@ -270,6 +298,9 @@ func SubnetIndexFor(members []peerdiscovery.Node, nodeID uuid.UUID) (int, error)
 	})
 	for i, m := range ordered {
 		if m.ID == nodeID {
+			if i > 255 {
+				return 0, fmt.Errorf("node %s subnet index %d exceeds 255-node /24 capacity (%d members)", nodeID, i, len(members))
+			}
 			return i, nil
 		}
 	}

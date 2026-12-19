@@ -9,14 +9,30 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// iptablesBin is the iptables binary name resolved via PATH.
-const iptablesBin = "iptables"
+// iptablesBin is the iptables binary the root daemon executes. It
+// is resolved from absolute system paths only, never the inherited
+// PATH, so a writable PATH entry cannot hijack masquerade setup.
+var iptablesBin = resolveIptablesBin()
+
+// resolveIptablesBin picks the first executable iptables among the
+// standard absolute locations, falling back to the bare name only
+// when none exists (the exec then fails loudly at setup).
+func resolveIptablesBin() string {
+	for _, candidate := range []string{"/usr/sbin/iptables", "/sbin/iptables"} {
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return "iptables"
+}
 
 // iptablesWaitTimeout bounds TeardownMasquerade when no caller context
 // exists. It is a var so tests can shrink it.
@@ -28,7 +44,7 @@ var iptablesWaitTimeout = 15 * time.Second
 // of passing --wait. Global -w parses on legacy getopt and nf_tables.
 func execIptables(ctx context.Context, args []string) (string, error) {
 	withWait := append([]string{"-w"}, args...)
-	cmd := exec.CommandContext(ctx, iptablesBin, withWait...) //nolint:gosec // iptablesBin is a fixed binary name resolved via PATH
+	cmd := exec.CommandContext(ctx, iptablesBin, withWait...) //nolint:gosec // iptablesBin resolves from absolute system paths only
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()

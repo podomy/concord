@@ -91,6 +91,9 @@ func installIptablesStub(t *testing.T, stub, logFile, envLog, envFail, envPresen
 	t.Setenv(envFail, "")
 	t.Setenv(envPresent, "")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	oldBin := iptablesBin
+	iptablesBin = stubPath
+	t.Cleanup(func() { iptablesBin = oldBin })
 	return logPath
 }
 

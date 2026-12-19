@@ -176,6 +176,14 @@ func New(store blobIface, members *peerdiscovery.MemberService, logger *logs.Log
 	}
 }
 
+// SetAuthToken sets the registry credential presented to peers.
+// Empty leaves requests unauthenticated (loopback-only tests).
+func (b *BlobSyncer) SetAuthToken(token []byte) {
+	if b != nil && b.client != nil {
+		b.client.SetAuthToken(token)
+	}
+}
+
 // AttachCursorStore wires bbolt persistence for fetch cursors. Call once
 // before Run with the shared KVStore; a nil argument keeps RAM-only
 // cursors for tests. Entries saved between New and Attach carry over
@@ -1138,6 +1146,15 @@ func (b *BlobSyncer) publishFetchedManifest(ctx context.Context, peer blobPeer, 
 	}
 	if manifestRoot != root {
 		verr := verifyBlobContent(ctx, b.store, chunks, root)
+		if verr != nil {
+			return verr
+		}
+	} else {
+		// True roots verify by chunk: a cursor that claims complete
+		// chunks whose bytes were corrupted in place must not
+		// publish. verifyTrueChunks re-reads every chunk (digest
+		// checked by the store) before the tag goes out.
+		verr := b.verifyTrueChunks(ctx, chunks)
 		if verr != nil {
 			return verr
 		}

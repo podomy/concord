@@ -59,6 +59,7 @@ func Start(
 		parcel:   parcel,
 		verify:   verify,
 		logger:   logger,
+		sem:      make(chan struct{}, maxConcurrentHandshakes),
 	}
 
 	// Fill the index in the background: one full scan in small batches.
@@ -178,12 +179,21 @@ func (e *handshakeError) Temporary() bool {
 // One deliberate tradeoff: the handshake clears the preset deadline on
 // success, which also clears any http.Server read deadline set before the
 // first Read. Server timeouts re-apply to later I/O on that conn.
+// maxConcurrentHandshakes bounds simultaneous responder handshakes.
+// Connections beyond it are closed with a temporary error so
+// http.Serve backs off instead of piling up goroutines behind a
+// connection or DH flood from the LAN.
+const maxConcurrentHandshakes = 32
+
 type noiseListener struct {
 	net.Listener
 	static StaticKey
 	parcel []byte
 	verify Verifier
 	logger *logs.Logger
+	// sem bounds concurrent handshakes; nil disables the bound
+	// (tests construct listeners directly).
+	sem chan struct{}
 }
 
 // Accept accepts one TCP connection and presets the handshake deadline.
@@ -196,19 +206,35 @@ func (l *noiseListener) Accept() (net.Conn, error) {
 		return nil, err //nolint:wrapcheck // see above
 	}
 
+	if l.sem != nil {
+		select {
+		case l.sem <- struct{}{}:
+		default:
+			_ = raw.Close() //nolint:errcheck // best-effort close on rejected accept
+			return nil, &handshakeError{err: errors.New("too many concurrent handshakes")}
+		}
+	}
+
 	err = raw.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err != nil {
 		_ = raw.Close() //nolint:errcheck // best-effort close on failed accept
+		if l.sem != nil {
+			<-l.sem
+		}
 		return nil, fmt.Errorf("set handshake deadline: %w", err)
 	}
 
-	return &deferredNoiseConn{
+	conn := &deferredNoiseConn{
 		raw:    raw,
 		static: l.static,
 		parcel: l.parcel,
 		verify: l.verify,
 		logger: l.logger,
-	}, nil
+	}
+	if l.sem != nil {
+		conn.semRelease = func() { <-l.sem }
+	}
+	return conn, nil
 }
 
 // deferredNoiseConn runs the Noise responder handshake on first I/O and
@@ -225,6 +251,10 @@ type deferredNoiseConn struct {
 	once         sync.Once
 	conn         *noiseConn
 	handshakeErr error
+	// semRelease returns the handshake semaphore slot; set by
+	// Accept when the listener bounds concurrent handshakes.
+	semRelease  func()
+	releaseOnce sync.Once
 }
 
 // ensure runs the responder handshake once and reports its outcome. The
@@ -234,6 +264,7 @@ type deferredNoiseConn struct {
 // class, never peer bytes.
 func (c *deferredNoiseConn) ensure() error {
 	c.once.Do(func() {
+		defer c.releaseSem()
 		conn, err := serveHandshake(c.raw, c.static, c.parcel, c.verify)
 		if err != nil {
 			remote := c.raw.RemoteAddr()
@@ -293,7 +324,16 @@ func (c *deferredNoiseConn) Write(p []byte) (int, error) {
 }
 
 // Close closes the underlying connection.
+// releaseSem returns the handshake semaphore slot exactly once.
+func (c *deferredNoiseConn) releaseSem() {
+	if c.semRelease == nil {
+		return
+	}
+	c.releaseOnce.Do(c.semRelease)
+}
+
 func (c *deferredNoiseConn) Close() error {
+	c.releaseSem()
 	err := c.raw.Close()
 	if err != nil {
 		return fmt.Errorf("close deferred noise conn: %w", err)
