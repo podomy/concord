@@ -1621,6 +1621,7 @@ func buildStartConfig(spec workload.Spec, binPath string, sampler *node.Sampler)
 
 	cfg := proc.StartConfig{
 		ID:      spec.ID,
+		Epoch:   spec.AssignmentEpoch,
 		BinPath: binPath,
 		Args:    args,
 		Env:     env,

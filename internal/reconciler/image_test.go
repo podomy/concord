@@ -344,7 +344,7 @@ func TestStartImageProcessUsesInjectedLauncher(t *testing.T) {
 	fake := &proc.FakeLauncher{Status: proc.ExitStatus{Code: 0}}
 	var gotRoot string
 	var gotMem int64
-	newSandboxLauncher = func(root string, memMB int64) proc.Launcher {
+	newSandboxLauncher = func(root string, memMB int64, _ *logs.Logger) proc.Launcher {
 		gotRoot, gotMem = root, memMB
 		return fake
 	}

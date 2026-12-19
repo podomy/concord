@@ -673,3 +673,93 @@ func TestScheduleBurstableDisplacesBestEffort(t *testing.T) {
 	}
 	checkPreemptOutcome(t, view, victim, arrival)
 }
+
+// A zero-memory batch spreads across equal nodes within one tick:
+// each assignment reserves one unit against its node, so the next
+// pick sees the earlier placements instead of re-picking the same
+// static tie-break winner for the whole batch.
+func TestScheduleZeroMemoryBatchSpreads(t *testing.T) {
+	t.Parallel()
+
+	nodeA := aliveSchedulerNode(0)
+	nodeB := aliveSchedulerNode(0)
+	view := newSchedulerWorkloads(t)
+	const batch = 4
+	specs := make([]workload.Spec, 0, batch)
+	for range batch {
+		spec := workload.Spec{ID: uuid.New(), Image: "x"}
+		seedSchedulerSpec(t, view, spec)
+		specs = append(specs, spec)
+	}
+
+	rec := &recordingJournal{}
+	runScheduler(t, view, rec, []peerdiscovery.Node{nodeA, nodeB})
+
+	if len(rec.events) != batch {
+		t.Fatalf("expected %d assignment events, got %d", batch, len(rec.events))
+	}
+	perNode := map[uuid.UUID]int{}
+	for _, spec := range specs {
+		got, err := view.Get(t.Context(), spec.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			t.Fatalf("spec %s missing after scheduling", spec.ID)
+		}
+		perNode[got.AssignedNodeID]++
+	}
+	if len(perNode) != 2 {
+		t.Fatalf("zero-memory batch landed on %d nodes (%v), want spread over both", len(perNode), perNode)
+	}
+	for _, node := range []peerdiscovery.Node{nodeA, nodeB} {
+		if perNode[node.ID] != batch/2 {
+			t.Fatalf("node %s got %d of %d, want an even spread (%v)", node.ID, perNode[node.ID], batch, perNode)
+		}
+	}
+}
+
+// A zero-memory batch still round-robins when gossip counts are
+// unequal: the assignments-this-tick count is consulted before the
+// gossiped workload count, so the node gossiping 5 workloads does not
+// lose the whole batch to the node gossiping 0. (The first pick goes
+// to the 0-gossip node on the count tie; after that the counts
+// alternate the batch evenly.)
+func TestScheduleZeroMemoryBatchSpreadsUnequalGossip(t *testing.T) {
+	t.Parallel()
+
+	busy := aliveSchedulerNode(5)
+	idle := aliveSchedulerNode(0)
+	view := newSchedulerWorkloads(t)
+	const batch = 4
+	specs := make([]workload.Spec, 0, batch)
+	for range batch {
+		spec := workload.Spec{ID: uuid.New(), Image: "x"}
+		seedSchedulerSpec(t, view, spec)
+		specs = append(specs, spec)
+	}
+
+	rec := &recordingJournal{}
+	runScheduler(t, view, rec, []peerdiscovery.Node{busy, idle})
+
+	if len(rec.events) != batch {
+		t.Fatalf("expected %d assignment events, got %d", batch, len(rec.events))
+	}
+	perNode := map[uuid.UUID]int{}
+	for _, spec := range specs {
+		got, err := view.Get(t.Context(), spec.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			t.Fatalf("spec %s missing after scheduling", spec.ID)
+		}
+		perNode[got.AssignedNodeID]++
+	}
+	for _, node := range []peerdiscovery.Node{busy, idle} {
+		if perNode[node.ID] != batch/2 {
+			t.Fatalf("node gossiping %d workloads got %d of %d, want an even round-robin spread (%v)",
+				node.Metadata.Workloads, perNode[node.ID], batch, perNode)
+		}
+	}
+}
