@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/logs"
 	"github.com/podomy/concord/internal/proc"
 	"github.com/podomy/concord/internal/sandbox"
 )
@@ -195,8 +196,10 @@ func checkSandboxSpecShape(t *testing.T, captured sandbox.Spec) {
 	if !slices.Equal(captured.Args, []string{"a"}) {
 		t.Errorf("Args = %q, want [a]", captured.Args)
 	}
-	if !slices.Equal(captured.Env, []string{"A=1"}) {
-		t.Errorf("Env = %q, want [A=1]", captured.Env)
+	// Contains, not exact: the identity case appends workload env
+	// entries after cfg env (see TestSandboxLauncherIdentityEnv).
+	if !slices.Contains(captured.Env, "A=1") {
+		t.Errorf("Env = %q, want it to carry A=1 (identity entries append after it)", captured.Env)
 	}
 	if captured.Root != "/rootfs" {
 		t.Errorf("Root = %q, want /rootfs", captured.Root)
@@ -231,17 +234,21 @@ func waitSandboxStatus(t *testing.T, handle proc.Handle) proc.ExitStatus {
 func TestSandboxLauncherSpecShape(t *testing.T) {
 	fake := &fakeSandbox{status: sandbox.ExitStatus{Code: 3}}
 	var captured sandbox.Spec
+	testLogger := logs.NewNop()
 	launcher := proc.SandboxLauncher{
 		Root:     "/rootfs",
 		MemoryMB: 256,
 		Network:  true,
+		Logger:   testLogger,
 		NewSandbox: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
 			captured = spec
 			return fake, nil
 		},
 	}
+	id := uuid.New()
 	cfg := proc.StartConfig{
-		ID:      uuid.New(),
+		ID:      id,
+		Epoch:   7,
 		BinPath: "/entry",
 		Args:    []string{"a"},
 		Env:     []string{"A=1"},
@@ -252,6 +259,21 @@ func TestSandboxLauncherSpecShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSandboxSpecShape(t, captured)
+	if captured.WorkloadID != id.String() {
+		t.Errorf("WorkloadID = %q, want %q (config ID plumbing)", captured.WorkloadID, id)
+	}
+	if captured.AssignmentEpoch != 7 {
+		t.Errorf("AssignmentEpoch = %d, want 7 (config Epoch plumbing)", captured.AssignmentEpoch)
+	}
+	if captured.Logger != testLogger {
+		t.Errorf("Logger = %v, want the launcher logger forwarded into the spec", captured.Logger)
+	}
+	// Identity contract: with an ID set the payload env always carries
+	// the workload ID and epoch, leaf or no leaf on the host.
+	wantEnv := []string{"A=1", "CONCORD_WORKLOAD_ID=" + id.String(), "CONCORD_ASSIGNMENT_EPOCH=7"}
+	if !slices.Equal(captured.Env, wantEnv) {
+		t.Errorf("Env = %q, want %q (identity env appended after cfg env)", captured.Env, wantEnv)
+	}
 	if handle.PID() != 0 {
 		t.Errorf("PID = %d, want 0 (pid stays behind the boundary)", handle.PID())
 	}
@@ -261,6 +283,62 @@ func TestSandboxLauncherSpecShape(t *testing.T) {
 	}
 	if fake.destroyed != 1 {
 		t.Errorf("destroyed = %d, want 1 after reap", fake.destroyed)
+	}
+}
+
+// TestSandboxLauncherIdentityEnv verifies the identity environment
+// contract: a nil ID adds no identity entries and leaves cfg env
+// untouched, while a set ID overrides any same-named cfg entries so
+// exactly one workload ID and epoch reach the payload. The epoch entry
+// rides along even at zero.
+func TestSandboxLauncherIdentityEnv(t *testing.T) {
+	var captured sandbox.Spec
+	launcher := proc.SandboxLauncher{
+		Root: "/rootfs",
+		NewSandbox: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+			captured = spec
+			return &fakeSandbox{}, nil
+		},
+	}
+
+	handle, err := launcher.Start(t.Context(), proc.StartConfig{
+		ID: uuid.Nil, Epoch: 9, BinPath: "/entry", Dir: "/", Env: []string{"A=1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitSandboxStatus(t, handle)
+	if captured.WorkloadID != "" {
+		t.Errorf("WorkloadID = %q, want empty for nil config ID", captured.WorkloadID)
+	}
+	// A nil ID carries no identity at all: the epoch stays zero too,
+	// even when the config carries a stray one.
+	if captured.AssignmentEpoch != 0 {
+		t.Errorf("AssignmentEpoch = %d, want 0 for nil config ID", captured.AssignmentEpoch)
+	}
+	if !slices.Equal(captured.Env, []string{"A=1"}) {
+		t.Errorf("Env = %q, want cfg env untouched with no identity entries", captured.Env)
+	}
+
+	id := uuid.New()
+	handle, err = launcher.Start(t.Context(), proc.StartConfig{
+		ID:      id,
+		Epoch:   0,
+		BinPath: "/entry",
+		Dir:     "/",
+		Env: []string{
+			"CONCORD_WORKLOAD_ID=spoofed",
+			"A=1",
+			"CONCORD_ASSIGNMENT_EPOCH=99",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitSandboxStatus(t, handle)
+	wantEnv := []string{"A=1", "CONCORD_WORKLOAD_ID=" + id.String(), "CONCORD_ASSIGNMENT_EPOCH=0"}
+	if !slices.Equal(captured.Env, wantEnv) {
+		t.Errorf("Env = %q, want %q (launcher identity wins, epoch present at zero)", captured.Env, wantEnv)
 	}
 }
 
@@ -383,7 +461,10 @@ func TestSandboxLiveTinyRootfs(t *testing.T) {
 	rootfs := assembleHelloRootfs(t, ctx)
 	launcher := proc.SandboxLauncher{Root: rootfs}
 	var out bytes.Buffer
-	handle, err := launcher.Start(ctx, proc.StartConfig{ID: uuid.New(), BinPath: "/hello", Dir: "/", Stdout: &out})
+	// Nil ID on purpose: this live run checks sandbox mechanics only.
+	// Identity leaves and their fail-soft fallback are covered by the
+	// sandbox plan tests and the spec-shape test above.
+	handle, err := launcher.Start(ctx, proc.StartConfig{ID: uuid.Nil, BinPath: "/hello", Dir: "/", Stdout: &out})
 	if err != nil {
 		if hostErr, ok := errors.AsType[*sandbox.HostError](err); ok {
 			t.Skipf("host refused isolation at start, skipping live run: %v", hostErr)

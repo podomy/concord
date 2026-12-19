@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/podomy/concord/internal/logs"
 )
 
 // accountingMode selects how a memory bound is enforced.
@@ -88,9 +90,23 @@ var delegationCache = make(map[string]delegationCacheEntry)
 // delete it when the workload ends. In rlimits mode the lease is nil and the
 // caller applies RLIMIT_AS late in init when memBytes is positive. A non-nil
 // error means the caller must abort the start. A stated memory bound is never
-// silently dropped: rlimits fallback is the floor.
-func planBounds(ctx context.Context, memBytes uint64, pidsMax int) (*cgroupLease, accountingMode, error) {
-	lease, mode := planBoundsMode(ctx, memBytes, pidsMax)
+// silently dropped: rlimits fallback is the floor, and a pids bound with
+// only rlimits enforcement available still fails the start, as before.
+//
+// The named identity leaf is best-effort: when workloadID is set but the
+// leaf cannot be created (no cgroup2 mount, controllers unavailable,
+// delegation denied, subtree_control write fails, or clone-into missing in
+// delegated mode), planning falls back to the legacy accounting an unnamed
+// workload would get, with no error, so daemons running without root or
+// cgroup delegation can still start named workloads. The launcher preserves
+// the identity on that path through the CONCORD_WORKLOAD_ID and
+// CONCORD_ASSIGNMENT_EPOCH environment entries (see Spec); the environment
+// is set whether or not the leaf was created.
+func planBounds(ctx context.Context, memBytes uint64, pidsMax int, workloadID string, epoch uint64, logger *logs.Logger) (*cgroupLease, accountingMode, error) {
+	lease, mode, err := planBoundsMode(ctx, memBytes, pidsMax, workloadID, epoch, logger)
+	if err != nil {
+		return nil, mode, err
+	}
 	if pidsMax > 0 && mode == accountingRlimits {
 		return nil, mode, fmt.Errorf("sandbox: pids bound %d requested but only rlimits enforcement is available", pidsMax)
 	}
@@ -98,27 +114,36 @@ func planBounds(ctx context.Context, memBytes uint64, pidsMax int) (*cgroupLease
 }
 
 // planBoundsMode selects the enforcement mechanism for one request.
-func planBoundsMode(ctx context.Context, memBytes uint64, pidsMax int) (*cgroupLease, accountingMode) {
-	if memBytes == 0 && pidsMax == 0 {
-		return nil, accountingNone
+// A named workload tries the cgroup path first, even with no bounds
+// requested: the leaf is its identity lease when the host provides one.
+// When the leaf cannot be produced, planning falls back to the legacy
+// accounting an unnamed workload would get (see planBounds): identity
+// survives through the launcher environment, not the cgroup path. An
+// empty workloadID keeps the legacy fallbacks unchanged. On the first
+// call that finds a mount, empty leftover identity leaves from a prior
+// daemon run are swept best-effort (see sweepIdentityLeavesOnce).
+func planBoundsMode(ctx context.Context, memBytes uint64, pidsMax int, workloadID string, epoch uint64, logger *logs.Logger) (*cgroupLease, accountingMode, error) {
+	if memBytes == 0 && pidsMax == 0 && workloadID == "" {
+		return nil, accountingNone, nil
 	}
-	if memBytes > 0 && memBytes < 32<<20 {
-		return nil, accountingRlimits
+	if memBytes > 0 && memBytes < 32<<20 && workloadID == "" {
+		return nil, accountingRlimits, nil
 	}
 	mnt, ok := findCgroup2Mount()
 	if !ok {
 		mnt, ok = ensureCgroup2Mount()
 	}
 	if !ok {
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
+	sweepIdentityLeavesOnce(mnt, logger)
 	needed := neededControllers(memBytes, pidsMax)
 	if os.Geteuid() == 0 {
-		lease, mode := planRoot(ctx, mnt, memBytes, pidsMax, needed)
-		return lease, mode
+		lease, mode, err := planRoot(ctx, mnt, memBytes, pidsMax, needed, workloadID, epoch)
+		return lease, mode, err
 	}
-	lease, mode := planDelegated(ctx, mnt, memBytes, pidsMax, needed)
-	return lease, mode
+	lease, mode, err := planDelegated(ctx, mnt, memBytes, pidsMax, needed, workloadID, epoch)
+	return lease, mode, err
 }
 
 // useCgroupFD reports whether the parent should set UseCgroupFD with fd().
@@ -247,72 +272,185 @@ func (l *cgroupLease) closeFD() error {
 	return nil
 }
 
+// legacyFallback is the plan outcome when no cgroup lease can be
+// produced, named workload or not: no lease and no error, falling back
+// to the accounting an unnamed workload gets today. Nothing requested
+// means no accounting; anything requested means rlimits (planBounds
+// still rejects a pids bound on this path, as before). A named
+// workload that lands here loses only the cgroup-path identity: the
+// launcher still delivers CONCORD_WORKLOAD_ID and
+// CONCORD_ASSIGNMENT_EPOCH in its environment.
+func legacyFallback(memBytes uint64, pidsMax int) (*cgroupLease, accountingMode, error) {
+	if memBytes == 0 && pidsMax == 0 {
+		return nil, accountingNone, nil
+	}
+	return nil, accountingRlimits, nil
+}
+
 // planRoot creates a leaf directly under the cgroup2 mountpoint.
 // Root can do this without systemd delegation, and a leaf there is
 // outside the daemon unit, so a payload OOM stays local to the leaf
 // instead of triggering the unit OOM policy. Enabling controllers
 // at the root is a persistent host-global side effect, normally a
 // no-op under systemd which pre-enables them. Any failure cleans up
-// the leaf and falls back to rlimits with no error.
-func planRoot(ctx context.Context, mnt string, memBytes uint64, pidsMax int, needed []string) (*cgroupLease, accountingMode) {
-	if !ensureRootControllers(mnt, needed) {
-		return nil, accountingRlimits
+// the leaf and falls back to the legacy accounting with no error,
+// named workload or not (see legacyFallback). When clone-into is
+// unavailable the lease is kept for the migration path, as before.
+func planRoot(ctx context.Context, mnt string, memBytes uint64, pidsMax int, needed []string, workloadID string, epoch uint64) (*cgroupLease, accountingMode, error) {
+	if !enableSubtreeControllers(mnt, needed) {
+		return legacyFallback(memBytes, pidsMax)
 	}
-	leaf, err := createLeaf(mnt)
+	leaf, err := createLeaf(mnt, workloadID, epoch, needed)
 	if err != nil {
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	err = writeMemoryLimits(leaf, memBytes)
 	if err != nil {
 		removeLeaf(leaf)
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	lease := &cgroupLease{path: leaf, pidsMax: pidsMax}
 	if !probeCloneInto(ctx, mnt) {
-		return lease, accountingCgroups
+		return lease, accountingCgroups, nil
 	}
 	f, err := openCgroupDir(leaf)
 	if err != nil {
 		removeLeaf(leaf)
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	lease.useFD = true
 	lease.fdFile = f
-	return lease, accountingCgroups
+	return lease, accountingCgroups, nil
 }
 
 // planDelegated creates a leaf beside the processes of a delegated unit.
-// Any failure cleans up the leaf and falls back to rlimits with no error.
-func planDelegated(ctx context.Context, mnt string, memBytes uint64, pidsMax int, needed []string) (*cgroupLease, accountingMode) {
+// Any failure cleans up the leaf and falls back to the legacy accounting
+// with no error, named workload or not (see legacyFallback). That includes
+// clone-into missing in delegated mode: unlike the root path there is no
+// migration fallback here, so the start proceeds on rlimits and the
+// launcher environment carries the identity instead. The root path keeps
+// its lease for migration where that is applicable (see planRoot).
+func planDelegated(ctx context.Context, mnt string, memBytes uint64, pidsMax int, needed []string, workloadID string, epoch uint64) (*cgroupLease, accountingMode, error) {
 	unit, unitDir, userFlag, ok := selfUnitInfo(mnt)
 	if !ok {
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	if !delegationAllowed(ctx, unit, userFlag, needed) {
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	if !subtreeControlHas(unitDir, needed) {
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
-	leaf, err := createLeaf(unitDir)
+	leaf, err := createLeaf(unitDir, workloadID, epoch, needed)
 	if err != nil {
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	err = writeMemoryLimits(leaf, memBytes)
 	if err != nil {
 		removeLeaf(leaf)
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	if !probeCloneInto(ctx, unitDir) {
 		removeLeaf(leaf)
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
 	f, err := openCgroupDir(leaf)
 	if err != nil {
 		removeLeaf(leaf)
-		return nil, accountingRlimits
+		return legacyFallback(memBytes, pidsMax)
 	}
-	return &cgroupLease{path: leaf, pidsMax: pidsMax, useFD: true, fdFile: f}, accountingCgroups
+	return &cgroupLease{path: leaf, pidsMax: pidsMax, useFD: true, fdFile: f}, accountingCgroups, nil
+}
+
+// identitySweepOnce runs the leftover-leaf sweep once per process, on
+// the first plan that finds a cgroup2 mount (the daemon startup path
+// where ensureCgroup2Mount is consulted). Later plans in the same
+// process never sweep again, so a leaf created empty by a concurrent
+// start is never a sweep candidate mid-launch.
+var identitySweepOnce sync.Once
+
+// sweepIdentityLeavesOnce sweeps empty leftover identity leaves under
+// mnt exactly once per process.
+func sweepIdentityLeavesOnce(mnt string, logger *logs.Logger) {
+	identitySweepOnce.Do(func() {
+		sweepEmptyLeaves(mnt, logger)
+	})
+}
+
+// leafIsRemovable reports whether a leaf dir holds no live workload:
+// no child cgroups and, on cgroupfs, an empty cgroup.procs (interface
+// files like cgroup.kill always list, so a plain empty-dir check would
+// never match a real cgroupfs leaf). Without cgroup.procs (plain
+// filesystem, tests) only a completely empty dir qualifies.
+func leafIsRemovable(leaf string) bool {
+	entries, err := os.ReadDir(leaf)
+	if err != nil {
+		return false
+	}
+	hasProcs := false
+	procsEmpty := true
+	for _, entry := range entries {
+		if entry.IsDir() {
+			return false
+		}
+		if entry.Name() == "cgroup.procs" {
+			hasProcs = true
+			data, rerr := readTextFile(filepath.Join(leaf, entry.Name()))
+			if rerr != nil {
+				return false
+			}
+			procsEmpty = strings.TrimSpace(data) == ""
+		}
+	}
+	if hasProcs {
+		return procsEmpty
+	}
+	return len(entries) == 0
+}
+
+// sweepEmptyLeaves removes empty leftover leaves under <mnt>/concord
+// and reports how many were removed. Only leaves with no live
+// workload are removed (see leafIsRemovable): a populated leaf, a
+// plain file, or a cgroup holding processes stays. Best-effort
+// throughout: a missing concord parent removes nothing, and per-leaf
+// failures skip that leaf. The removed count logs at Info on every
+// sweep so a cleanup is visible without being chatty per plan.
+// removeLeafIfRemovable removes one leaf iff leafIsRemovable holds.
+// Cgroupfs leaves list interface files, so plain Remove reports
+// ENOTEMPTY there; after removability is proved (no subdirs, no live
+// processes), clearing regular files and rmdir is safe.
+func removeLeafIfRemovable(leaf string) bool {
+	if !leafIsRemovable(leaf) {
+		return false
+	}
+	rerr := os.Remove(leaf)
+	if rerr == nil {
+		return true
+	}
+	_ = os.RemoveAll(leaf) //nolint:errcheck // best-effort after removability is proved; stat check below decides
+	_, serr := os.Lstat(leaf)
+	return os.IsNotExist(serr)
+}
+
+func sweepEmptyLeaves(mnt string, logger *logs.Logger) int {
+	dir := filepath.Join(mnt, "concord")
+	entries, err := os.ReadDir(dir)
+	removed := 0
+	if err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			if removeLeafIfRemovable(filepath.Join(dir, entry.Name())) {
+				removed++
+			}
+		}
+	}
+	logger.Info("swept empty identity cgroup leaves",
+		logs.Int("removed", removed),
+		logs.String("dir", dir),
+	)
+	return removed
 }
 
 // findCgroup2Mount scans /proc/mounts for a cgroup2 mountpoint.
@@ -408,24 +546,33 @@ func neededControllers(memBytes uint64, pidsMax int) []string {
 	return needed
 }
 
-// ensureRootControllers enables any missing needed controllers at the mountpoint root.
-func ensureRootControllers(mnt string, needed []string) bool {
-	present := readControllerNames(filepath.Join(mnt, "cgroup.subtree_control"))
-	var missing []string
-	for _, name := range needed {
-		if !present["+"+name] && !present[name] {
-			missing = append(missing, name)
+// enableSubtreeControllers enables any missing needed controllers in
+// dir's cgroup.subtree_control. A failed write retries once after a
+// re-read: the kernel can refuse a concurrent enable transiently
+// (EBUSY), and the re-read also catches a partial first write that
+// already landed. Bounded at one retry.
+func enableSubtreeControllers(dir string, needed []string) bool {
+	for range 2 {
+		present := readControllerNames(filepath.Join(dir, "cgroup.subtree_control"))
+		var missing []string
+		for _, name := range needed {
+			if !present["+"+name] && !present[name] {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) == 0 {
+			return true
+		}
+		tokens := make([]string, 0, len(missing))
+		for _, name := range missing {
+			tokens = append(tokens, "+"+name)
+		}
+		err := writeTextFile(filepath.Join(dir, "cgroup.subtree_control"), strings.Join(tokens, " "))
+		if err == nil {
+			return true
 		}
 	}
-	if len(missing) == 0 {
-		return true
-	}
-	tokens := make([]string, 0, len(missing))
-	for _, name := range missing {
-		tokens = append(tokens, "+"+name)
-	}
-	err := writeTextFile(filepath.Join(mnt, "cgroup.subtree_control"), strings.Join(tokens, " "))
-	return err == nil
+	return false
 }
 
 // subtreeControlHas reports whether dir already enables every needed controller.
@@ -477,8 +624,19 @@ func kernelCanSwap() bool {
 	return err == nil
 }
 
-// createLeaf makes one concord leaf directory under parent.
-func createLeaf(parent string) (string, error) {
+// createLeaf makes one leaf directory under parent. An empty
+// workloadID keeps the legacy random name directly under parent:
+// concord-<pid>-<hex>. A named workload leaf instead lives under a
+// concord parent directory as <workloadID>-<epoch>-<6 random hex>,
+// so the workload UUID reads straight out of the payload cgroup
+// path. The random suffix keeps a leftover leaf from a killed run
+// from colliding with the retry. needed lists the controllers the
+// concord parent must enable for the leaf to carry them; it is
+// unused for legacy leaves.
+func createLeaf(parent, workloadID string, epoch uint64, needed []string) (string, error) {
+	if workloadID != "" {
+		return createNamedLeaf(parent, workloadID, epoch, needed)
+	}
 	var raw [6]byte
 	_, err := rand.Read(raw[:])
 	if err != nil {
@@ -490,6 +648,45 @@ func createLeaf(parent string) (string, error) {
 		return "", fmt.Errorf("create cgroup leaf %s: %w", leaf, err)
 	}
 	return leaf, nil
+}
+
+// namedLeafMkdir creates one leaf directory. It is a variable so tests
+// can force EEXIST collisions and prove the retry without depending on
+// random suffix luck.
+var namedLeafMkdir = os.Mkdir
+
+// createNamedLeaf makes one identity leaf for workloadID under the
+// concord parent directory of parent, creating that parent first
+// and tolerating a concurrent or earlier start having made it. A
+// leaf-name collision (EEXIST) retries up to three times with a fresh
+// random suffix; any other failure returns at once.
+func createNamedLeaf(parent, workloadID string, epoch uint64, needed []string) (string, error) {
+	namedParent := filepath.Join(parent, "concord")
+	err := os.MkdirAll(namedParent, 0o755) //nolint:gosec // cgroup leaves use standard directory permissions
+	if err != nil && !errors.Is(err, syscall.EEXIST) {
+		return "", fmt.Errorf("create cgroup parent %s: %w", namedParent, err)
+	}
+	if !enableSubtreeControllers(namedParent, needed) {
+		return "", fmt.Errorf("enable controllers in cgroup parent %s", namedParent)
+	}
+	var lastErr error
+	for range 3 {
+		var raw [3]byte
+		_, err := rand.Read(raw[:])
+		if err != nil {
+			return "", fmt.Errorf("read random bytes for cgroup leaf: %w", err)
+		}
+		leaf := filepath.Join(namedParent, workloadID+"-"+strconv.FormatUint(epoch, 10)+"-"+hex.EncodeToString(raw[:]))
+		err = namedLeafMkdir(leaf, 0o755)
+		if err == nil {
+			return leaf, nil
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return "", fmt.Errorf("create cgroup leaf %s: %w", leaf, err)
+		}
+		lastErr = err
+	}
+	return "", fmt.Errorf("create cgroup leaf under %s: %w", namedParent, lastErr)
 }
 
 // removeLeaf best-effort removes an empty leaf directory.
@@ -532,7 +729,7 @@ func probeCloneInto(ctx context.Context, parent string) bool {
 // probeCloneIntoOnce execs a probe child cloned into a temporary leaf.
 // Definitive results are success and ENOSYS, EINVAL, or EOPNOTSUPP failures.
 func probeCloneIntoOnce(ctx context.Context, parent string) (bool, bool) {
-	leaf, err := createLeaf(parent)
+	leaf, err := createLeaf(parent, "", 0, nil)
 	if err != nil {
 		return false, false
 	}

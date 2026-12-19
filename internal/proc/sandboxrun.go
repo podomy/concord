@@ -12,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/blob"
+	"github.com/podomy/concord/internal/logs"
 	"github.com/podomy/concord/internal/sandbox"
 )
 
@@ -285,11 +287,24 @@ type SandboxLauncher struct {
 	// NewSandbox builds the sandbox. Nil means sandbox.New; tests
 	// substitute a fake.
 	NewSandbox func(sandbox.Spec) (sandbox.Sandbox, error)
+	// Logger receives sandbox diagnostics (the one-time empty
+	// identity-leaf sweep count). Nil discards those lines.
+	Logger *logs.Logger
 }
 
 // Start runs one process sandboxed under Root and reports its handle.
 // A host that cannot provide the isolation fails here loudly, never
 // silently.
+//
+// Identity contract: when cfg.ID is set, the payload environment always
+// carries CONCORD_WORKLOAD_ID=<cfg.ID> and
+// CONCORD_ASSIGNMENT_EPOCH=<cfg.Epoch> (decimal, epoch included even
+// when zero), whether or not the sandbox could create the named cgroup
+// identity leaf. The leaf is best-effort (see sandbox.Spec); the
+// environment is the channel that survives a host without cgroup
+// delegation, and entry-side consumption of these names lives with the
+// workload entrypoint. Launcher values win over any same-named entries
+// in cfg.Env so the contract resolves to exactly one value each.
 func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 	if l.Root == "" {
 		return nil, fmt.Errorf("sandbox start %s: empty root", cfg.ID)
@@ -301,17 +316,31 @@ func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, er
 	if newFn == nil {
 		newFn = sandbox.New
 	}
+	// A nil ID carries no workload identity: the sandbox then
+	// keeps its legacy leaf naming and fallbacks, and no identity
+	// environment entries are added.
+	workloadID := ""
+	epoch := uint64(0)
+	env := cfg.Env
+	if cfg.ID != uuid.Nil {
+		workloadID = cfg.ID.String()
+		epoch = cfg.Epoch
+		env = identityEnv(cfg.Env, workloadID, cfg.Epoch)
+	}
 	spec := sandbox.Spec{
-		Exec:        cfg.BinPath,
-		Args:        cfg.Args,
-		Env:         cfg.Env,
-		WorkDir:     cfg.Dir,
-		Root:        l.Root,
-		Network:     l.Network, // shared with the host when true: discovery traffic and loopback pulls keep working
-		MemoryBytes: MemBytes(l.MemoryMB),
-		PidsMax:     l.MaxProcs,
-		Stdout:      cfg.Stdout,
-		Stderr:      cfg.Stderr,
+		Exec:            cfg.BinPath,
+		Args:            cfg.Args,
+		Env:             env,
+		WorkDir:         cfg.Dir,
+		Root:            l.Root,
+		Network:         l.Network, // shared with the host when true: discovery traffic and loopback pulls keep working
+		MemoryBytes:     MemBytes(l.MemoryMB),
+		PidsMax:         l.MaxProcs,
+		WorkloadID:      workloadID,
+		AssignmentEpoch: epoch,
+		Logger:          l.Logger,
+		Stdout:          cfg.Stdout,
+		Stderr:          cfg.Stderr,
 	}
 	sb, err := newFn(spec)
 	if err != nil {
@@ -325,6 +354,25 @@ func (l SandboxLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, er
 	h := &sandboxHandle{sbox: sb, exited: make(chan ExitStatus, 1), id: cfg.ID}
 	go waitSandbox(sb, h.exited, cfg.ID)
 	return h, nil
+}
+
+// identityEnv returns env with the workload identity entries appended
+// last: CONCORD_WORKLOAD_ID and CONCORD_ASSIGNMENT_EPOCH (decimal, always
+// present together when an ID is set). Same-named entries already in env
+// drop out first so the launcher values are the only ones the payload
+// sees. The input slice is never mutated.
+func identityEnv(env []string, workloadID string, epoch uint64) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if key == "CONCORD_WORKLOAD_ID" || key == "CONCORD_ASSIGNMENT_EPOCH" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "CONCORD_WORKLOAD_ID="+workloadID)
+	out = append(out, "CONCORD_ASSIGNMENT_EPOCH="+strconv.FormatUint(epoch, 10))
+	return out
 }
 
 // sandboxHandle is the SandboxLauncher handle: the sandbox plus a

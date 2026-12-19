@@ -451,7 +451,7 @@ func (s *impl) prepareLaunch(ctx context.Context) (string, bool, *cgroupLease, a
 	if err != nil {
 		return "", false, nil, accountingNone, err
 	}
-	lease, mode, err := planBounds(ctx, s.spec.MemoryBytes, s.spec.PidsMax)
+	lease, mode, err := planBounds(ctx, s.spec.MemoryBytes, s.spec.PidsMax, s.spec.WorkloadID, s.spec.AssignmentEpoch, s.spec.Logger)
 	if err != nil {
 		return "", false, nil, accountingNone, err
 	}

@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/podomy/concord/internal/logs"
 )
 
 // ErrUnsupported is returned by New and Probe on non-Linux builds.
@@ -76,6 +78,33 @@ type Spec struct {
 	// It is enforced only on the cgroup path: requesting it where
 	// only rlimits enforcement is available fails Start.
 	PidsMax int
+	// WorkloadID is the workload UUID string naming the cgroup leaf
+	// as <parent>/concord/<WorkloadID>-<AssignmentEpoch>-<suffix>,
+	// so the workload identity stays visible in the payload cgroup
+	// path across rescheduling. Empty means no identity: leaf
+	// naming and accounting fallbacks are unchanged. The named leaf
+	// is best-effort: when the host cannot provide one (no cgroup2
+	// mount, no delegation, controllers unavailable), Start proceeds
+	// on the legacy accounting an unnamed workload would get and the
+	// identity travels through the environment instead. The launcher
+	// sets CONCORD_WORKLOAD_ID=<WorkloadID> and
+	// CONCORD_ASSIGNMENT_EPOCH=<AssignmentEpoch> in Env whenever
+	// WorkloadID is set, leaf or no leaf; entry-side consumption of
+	// that contract lives with the workload entrypoint. A stated
+	// PidsMax bound still fails where only rlimits enforcement is
+	// available.
+	WorkloadID string
+	// AssignmentEpoch counts reassignments of WorkloadID and rides
+	// into the leaf name so a reassigned workload lands on a fresh
+	// path instead of colliding with a leftover leaf from its
+	// previous placement. Meaningless when WorkloadID is empty. The
+	// launcher also carries it in CONCORD_ASSIGNMENT_EPOCH whenever
+	// WorkloadID is set.
+	AssignmentEpoch uint64
+	// Logger receives sandbox diagnostics (currently the one-time
+	// empty identity-leaf sweep count under the cgroup mount). Nil
+	// discards those lines.
+	Logger *logs.Logger
 	// Stdout and Stderr receive payload output; nil discards.
 	Stdout io.Writer
 	// Stderr receives payload diagnostics.
