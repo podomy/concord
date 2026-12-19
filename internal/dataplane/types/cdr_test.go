@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"strconv"
 	"testing"
 )
 
@@ -1870,18 +1871,26 @@ func checkEncoderUnboundedCap(t *testing.T) {
 }
 
 // checkEncoderOverflowWString verifies overflow and wstring checked.
+// The MaxUint32+1 construction needs a 64-bit int; on 32-bit builds
+// (linux/arm, linux/386) the conversion itself overflows at compile
+// time, so that sub-check is skipped there.
 func checkEncoderOverflowWString(t *testing.T) {
 	t.Helper()
-	enc5 := NewEncoder(true)
-	err := enc5.WriteSequenceLength(int(uint64(math.MaxUint32) + 1))
-	if err == nil {
-		t.Fatalf("expected overflow error on huge sequence length")
-	}
-	if enc5.Len() != HeaderSize {
-		t.Fatalf("overflow write mutated buffer")
+	if strconv.IntSize == 64 {
+		enc5 := NewEncoder(true)
+		// Via a uint64 variable: a direct constant conversion to int
+		// overflows at compile time on 32-bit even inside this guard.
+		huge := uint64(math.MaxUint32) + 1
+		err := enc5.WriteSequenceLength(int(huge))
+		if err == nil {
+			t.Fatalf("expected overflow error on huge sequence length")
+		}
+		if enc5.Len() != HeaderSize {
+			t.Fatalf("overflow write mutated buffer")
+		}
 	}
 	enc6 := NewEncoder(true)
-	err = enc6.WriteWStringChecked("hi")
+	err := enc6.WriteWStringChecked("hi")
 	if err != nil {
 		t.Fatalf("WriteWStringChecked valid failed: %v", err)
 	}

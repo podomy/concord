@@ -403,10 +403,12 @@ func signedValue(v any) (int64, bool) {
 // uint64Value converts any integer Go value to uint64, rejecting
 // negatives without reinterpreting them as two's complement.
 func uint64Value(v any) (uint64, bool) {
-	if u, ok := unsignedValue(v); ok {
+	u, ok := unsignedValue(v)
+	if ok {
 		return u, true
 	}
-	if i, ok := signedValue(v); ok && i >= 0 {
+	i, signedOK := signedValue(v)
+	if signedOK && i >= 0 {
 		return uint64(i), true
 	}
 	return 0, false
@@ -417,10 +419,12 @@ func uint64Value(v any) (uint64, bool) {
 // reinterpreting as negative. Signed inputs keep their value with
 // sign extension.
 func int64Value(v any) (int64, bool) {
-	if i, ok := signedValue(v); ok {
+	i, ok := signedValue(v)
+	if ok {
 		return i, true
 	}
-	if u, ok := unsignedValue(v); ok && u <= math.MaxInt64 {
+	u, unsignedOK := unsignedValue(v)
+	if unsignedOK && u <= math.MaxInt64 {
 		return int64(u), true
 	}
 	return 0, false

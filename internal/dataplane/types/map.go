@@ -273,7 +273,8 @@ func (d *Decoder) ReadMapKeysOrdered(kind RosTypeID, n int) ([]any, error) {
 	// Cap the allocation with a width-accurate floor: 64-bit keys need
 	// 8 wire bytes each, so a huge count on a short buffer fails here
 	// instead of allocating hundreds of megabytes of interfaces.
-	if err := d.CheckSequenceAllocation(n, mapKeyElemSize(kind)); err != nil {
+	err := d.CheckSequenceAllocation(n, mapKeyElemSize(kind))
+	if err != nil {
 		return nil, err
 	}
 	keys := make([]any, 0, n)
@@ -284,7 +285,7 @@ func (d *Decoder) ReadMapKeysOrdered(kind RosTypeID, n int) ([]any, error) {
 		}
 		keys = append(keys, key)
 	}
-	err := CheckMapEntriesxt6bOrdered(kind, keys)
+	err = CheckMapEntriesxt6bOrdered(kind, keys)
 	if err != nil {
 		d.drops++
 		return nil, fmt.Errorf("types: map keys out of order: %w", err)

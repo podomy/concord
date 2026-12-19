@@ -765,7 +765,8 @@ func (d *Decoder) ReadDHeaderWithBound(bound uint32) (uint32, error) {
 // inside the delimited body. This is the engine framing dispatcher so
 // production encoders never hard-code appendable.
 func (e *Encoder) WriteStructFramed(ext Extensibility, ver EncodingVersion, body func() error) error {
-	if err := ver.Validate(); err != nil {
+	err := ver.Validate()
+	if err != nil {
 		return err
 	}
 	if !ext.NeedsDHeader(ver) {
@@ -785,7 +786,8 @@ func (e *Encoder) WriteStructFramed(ext Extensibility, ver EncodingVersion, body
 // the content size. Unknown trailing members are skipped by the body via
 // SkipUnknownxt6bMember (V2) or SkipPIDMemberContent (V1).
 func (d *Decoder) ReadStructFramed(ext Extensibility, ver EncodingVersion, bound uint32, body func(size uint32) error) error {
-	if err := ver.Validate(); err != nil {
+	err := ver.Validate()
+	if err != nil {
 		return err
 	}
 	if !ext.NeedsDHeader(ver) {
