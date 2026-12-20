@@ -33,8 +33,38 @@ Provision the MQTT Broker
   concord --mqtt-broker mqtt://broker:1883
 
 The flag persists mqtt_broker into the node config; empty (the
-default) leaves the MQTT discovery source and MQTT hints off. See
-Multi-Node Cluster Discovery in docs/deployment.md.
+default) leaves the MQTT discovery source and MQTT hints off. While
+Secure DDS is active, the plain MQTT planes do not open even with a
+broker provisioned (no plain fallback), so discovery and hints ride
+DDS alone. See Multi-Node Cluster Discovery in docs/deployment.md.
+
+Secure DDS
+  # Provision Secure DDS paths for both planes, then start
+  concord --dds-security-cert /path/discovery.crt --dds-security-key /path/discovery.key --dds-security-hint-cert /path/hint.crt --dds-security-hint-key /path/hint.key --dds-security-ca /path/ca.crt --dds-security-governance /path/governance.xml --dds-security-permissions /path/permissions.xml [--dds-security-crl /path/crl.pem]
+
+Flags (all default ""):
+  --dds-security-cert: Secure DDS discovery-plane identity certificate path (provision all --dds-security-* paths together)
+  --dds-security-key: Secure DDS discovery-plane identity private key path
+  --dds-security-hint-cert: Secure DDS hint-plane identity certificate path (its own identity, distinct from the discovery cert)
+  --dds-security-hint-key: Secure DDS hint-plane identity private key path
+  --dds-security-ca: Secure DDS shared CA certificate path
+  --dds-security-governance: Secure DDS signed governance document path
+  --dds-security-permissions: Secure DDS signed permissions document path
+  --dds-security-crl: Secure DDS revocation list path (optional)
+
+The paths persist into config.json under dds_security; the daemon
+reads the files at startup and the CLI never reads them. Each plane
+needs its own cert/key pair: sharing one cert across both planes
+collides the GUID prefix, so both pairs are required explicitly
+(never defaulted). The CA, governance, and permissions paths are
+shared by both planes and are required; the CRL is optional and
+shared. Provision every required path in one invocation the first
+time: a partial set is rejected and nothing is stored. Later
+single-field edits work against the complete stored config. Passing
+a flag with an empty value clears that field; clearing every path
+together disables Secure DDS again. Provisioning detail and the
+secure startup behavior live under Secure DDS in
+docs/deployment.md.
 
 ---
 

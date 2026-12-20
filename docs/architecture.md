@@ -187,7 +187,9 @@ plane already reaches:
   configuration and follows the hint bus scoping (localhost, plus
   anchor unicast when anchors exist). MQTT needs a broker:
   provisioned once with concord --mqtt-broker, persisted in node
-  config, empty means the MQTT source stays off. Announcements are
+  config, empty means the MQTT source stays off. While Secure DDS is
+  active the plain MQTT source does not open even with a broker
+  provisioned. Announcements are
   advisory presence, not membership: every candidate still passes the
   self and joined-member filters, and one failing source never stops
   the others.
@@ -195,7 +197,8 @@ plane already reaches:
 Hints are a different channel for a different problem. An
 announcement names a memberlist endpoint for not-yet peers; a hint
 names a journal tip for already connected peers. Hints publish over
-DDS and, when a broker is provisioned, over MQTT as well, with one
+DDS and, when a broker is provisioned and Secure DDS is not active,
+over MQTT as well, with one
 relay per plane into a single coalesced channel: duplicates collapse
 and the pull loop stays idempotent. Publication is bounded per plane
 and any failure drops quietly, because the 5s ticker still converges
@@ -321,12 +324,15 @@ An epoch is a reassignment count. Every time the scheduler moves a workload to a
 
 Reconciliation rhythm
 
-Every loop in concord is a tick, not a subscription. Peer sync pulls
-every 5 seconds and the reconciler compares desired against running
-every 5 seconds, while health checks and pressure sampling run a local
+Every loop in concord is a tick, not a subscription, with one wakeup
+channel: journal applies (local records and peer-sync pulls) signal
+the reconciler to run promptly, while its 1s ticker stays as the
+fallback. Peer sync pulls every 5 seconds and the reconciler compares
+desired against running every 1 second and on each apply signal,
+while health checks and pressure sampling run a local
 500ms beat beside them (internal/reconciler/fastpath.go). Each pass
 looks at the actual state, looks at the desired state, and closes the
-gap. Nothing waits to be notified.
+gap. Apart from that apply wakeup, nothing waits to be notified.
 
 That is level-driven reconciliation, and it matches the failure model
 on purpose. A missed notification, a crashed handler, a partition
@@ -335,7 +341,7 @@ having to notice. Event-driven designs react faster but drift silently
 when a delivery drops, which is why even Kubernetes pairs watches with
 resync periods as a backstop. In a system built for partitions, event
 delivery is exactly what cannot be relied on, so the tick is the
-mechanism and five seconds is only its current tuning.
+mechanism and its intervals are only the current tuning.
 
 A faster loop does not change this, it nests inside it. Health checks
 and watchdogs that need millisecond reactions run on a short local
