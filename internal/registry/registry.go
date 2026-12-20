@@ -138,7 +138,13 @@ type Registry struct {
 	authMu sync.RWMutex
 	// authToken, when set, is required from non-loopback callers.
 	// Loopback clients (local SDK and CLI) are the operator's own
-	// machine and stay unauthenticated.
+	// machine and stay unauthenticated. The loopback bypass trusts
+	// the local machine, but host-networked sandbox workloads share
+	// that loopback: an untrusted payload can reach this port
+	// unauthenticated, move tags, or fill disk with pushes. Tag
+	// moves and disk fill from such payloads are the accepted cost;
+	// digest-addressed starts stay unaffected because content is
+	// verified by digest either way.
 	authToken string
 	// downloadSem bounds concurrent blob downloads.
 	downloadSem chan struct{}
@@ -219,7 +225,13 @@ func (r *Registry) currentLogger() *logs.Logger {
 // wrapAuth rejects non-loopback requests that do not present the
 // registry token. Digest verification protects integrity either
 // way; this gate protects push authorization and blob confidentiality
-// from anyone who can merely route to the port.
+// from anyone who can merely route to the port. Loopback requests
+// bypass the token because they come from the operator's own machine
+// (local SDK and CLI), but the bypass trusts the whole loopback:
+// host-networked sandbox workloads share it, so an untrusted payload
+// can move tags or fill disk unauthenticated. Digest-addressed
+// starts are unaffected either way, since content is verified by
+// digest before use.
 func (r *Registry) wrapAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if isLoopbackRemote(req.RemoteAddr) {

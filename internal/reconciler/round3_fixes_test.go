@@ -138,6 +138,64 @@ func TestProbeLaunchOrderRotatesAndDefers(t *testing.T) {
 	}
 }
 
+// rotationTargets builds size sorted targets, marking every
+// deferredEvery-th one deferred (0 marks none).
+func rotationTargets(size, deferredEvery int) []healthTarget {
+	targets := make([]healthTarget, size)
+	for i := range targets {
+		id := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", i))
+		targets[i] = healthTarget{id: id, entry: &WorkloadEntry{Spec: workload.Spec{ID: id}}}
+		if deferredEvery > 0 && i%deferredEvery == 0 {
+			targets[i].entry.probeDeferred = true
+		}
+	}
+	return targets
+}
+
+// stepwiseRotationWant is the reference launch order computed the
+// old way: deferred indexes first, then the rest rotated left by
+// repeated single-rotations, one concurrency window per beat.
+func stepwiseRotationWant(targets []healthTarget, beatSeq uint64) []int {
+	var deferred, rest []int
+	for i, tg := range targets {
+		if tg.entry.probeDeferred {
+			deferred = append(deferred, i)
+		} else {
+			rest = append(rest, i)
+		}
+	}
+	want := slices.Clone(deferred)
+	if len(rest) == 0 {
+		return want
+	}
+	n := uint64(len(rest))
+	steps := ((beatSeq % n) * (uint64(fastProbeConcurrency) % n)) % n
+	rotated := slices.Clone(rest)
+	for range steps {
+		first := rotated[0]
+		copy(rotated, rotated[1:])
+		rotated[len(rotated)-1] = first
+	}
+	return append(want, rotated...)
+}
+
+// The O(n) re-index rotation in probeLaunchOrder must match the old
+// repeated single-rotation semantics for every list size and beat,
+// with deferred targets still leading in sorted order.
+func TestProbeLaunchOrderMatchesStepwiseRotation(t *testing.T) {
+	for _, size := range []int{1, 2, 3, 7, 8, 9, 10, 16, 25} {
+		for _, deferredEvery := range []int{0, 3, 5} {
+			targets := rotationTargets(size, deferredEvery)
+			for beatSeq := range uint64(40) {
+				want := stepwiseRotationWant(targets, beatSeq)
+				if got := probeLaunchOrder(targets, beatSeq); !slices.Equal(got, want) {
+					t.Fatalf("size %d deferredEvery %d beat %d: order = %v, want stepwise %v", size, deferredEvery, beatSeq, got, want)
+				}
+			}
+		}
+	}
+}
+
 // probeCallCounter counts checkHealth calls per workload ID.
 type probeCallCounter struct {
 	mu    sync.Mutex

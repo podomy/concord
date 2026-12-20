@@ -8,12 +8,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1114,6 +1116,200 @@ func TestStageImageRootfsCachedCorruptedEntryEvictsAndHeals(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(rootfs, "entry")); err != nil {
 		t.Errorf("healed rootfs missing entry: %v", err)
+	}
+}
+
+// A spec command override naming a missing path against a healthy
+// cached tree is a spec error, not cache corruption: the stage
+// fails, the shared cache entry survives, and a sibling spec for
+// the same digest still stages from it with no refetch.
+func TestStageImageRootfsCachedSpecCommandMissKeepsCache(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	var manifestFetches, configFetches, layerFetches atomic.Int64
+	stubCountingImageFetch(t, configJSON, layer, &manifestFetches, &configFetches, &layerFetches)
+
+	parent := t.TempDir()
+	firstDir := filepath.Join(parent, "first")
+	_, _, cached, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached {
+		t.Error("first stage reported a cache hit, want a fresh assembly")
+	}
+	cacheDir, _, cacheOK := imageCachePaths(testManifestDigest, firstDir)
+	if !cacheOK {
+		t.Fatal("test manifest digest does not resolve to a cache path")
+	}
+
+	bogus := imageSpec()
+	bogus.Command = []string{"/bogus"}
+	_, _, _, err = stageImageRootfsCached(t.Context(), logs.NewTest(t), bogus, filepath.Join(parent, "second"))
+	if err == nil {
+		t.Fatal("stage with bogus spec command succeeded, want entrypoint refusal")
+	}
+	if _, statErr := os.Stat(cacheDir); statErr != nil {
+		t.Fatalf("cache dir stat err = %v, want shared tree kept after spec error", statErr)
+	}
+
+	rootfs, _, cached, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), filepath.Join(parent, "third"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cached {
+		t.Error("sibling stage after bogus spec did not report a cache hit")
+	}
+	if got := layerFetches.Load(); got != 1 {
+		t.Fatalf("layer fetches = %d, want 1 (cache kept, no reassembly)", got)
+	}
+	if _, err := os.Stat(filepath.Join(rootfs, "entry")); err != nil {
+		t.Errorf("sibling rootfs missing entry: %v", err)
+	}
+}
+
+// stubConcurrentImageFetch serves canned manifest, config, and
+// layer blobs from precomputed bytes, safe for concurrent staging
+// racers sharing one cache parent.
+func stubConcurrentImageFetch(t *testing.T, configJSON, layer, manifestJSON []byte) {
+	t.Helper()
+	old := stageFetch
+	stageFetch = func(_ context.Context, digest, dest string) error {
+		var raw []byte
+		switch digest {
+		case testManifestDigest:
+			raw = manifestJSON
+		case testConfigDigest:
+			raw = configJSON
+		case testLayerDigest:
+			raw = layer
+		default:
+			return os.ErrNotExist
+		}
+		return os.WriteFile(dest, raw, 0o600)
+	}
+	t.Cleanup(func() { stageFetch = old })
+}
+
+// raceImageStages stages racers specs for one digest under parent,
+// odd slots with a bogus spec command, and returns the per-slot
+// stage errors in slot order.
+func raceImageStages(parent string, racers int) []error {
+	errs := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := range racers {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			spec := imageSpec()
+			if slot%2 == 1 {
+				spec.Command = []string{"/bogus"}
+			}
+			stageDir := filepath.Join(parent, fmt.Sprintf("spec-%d", slot))
+			_, _, _, err := stageImageRootfsCached(context.Background(), logs.NewNop(), spec, stageDir)
+			errs[slot] = err
+		}(i)
+	}
+	wg.Wait()
+	return errs
+}
+
+// Concurrent stages for one digest, half with a bogus spec command
+// and half healthy: every healthy spec stages, every bogus spec
+// refuses, and the shared cache survives the race intact for
+// sequential reuse afterwards.
+func TestStageImageRootfsCachedConcurrentBogusAndHealthy(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	manifestJSON := imageManifestJSON(t, len(configJSON), len(layer))
+	stubConcurrentImageFetch(t, configJSON, layer, manifestJSON)
+
+	parent := t.TempDir()
+	errs := raceImageStages(parent, 8)
+
+	for i, err := range errs {
+		if i%2 == 1 {
+			if err == nil {
+				t.Errorf("bogus racer %d staged, want entrypoint refusal", i)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("healthy racer %d failed: %v, want staged from shared tree", i, err)
+		}
+	}
+
+	cacheDir, _, cacheOK := imageCachePaths(testManifestDigest, filepath.Join(parent, "after"))
+	if !cacheOK {
+		t.Fatal("test manifest digest does not resolve to a cache path")
+	}
+	if _, err := os.Stat(cacheDir); err != nil {
+		t.Fatalf("cache dir stat err = %v, want shared tree intact after concurrent bogus specs", err)
+	}
+	rootfs, _, cached, err := stageImageRootfsCached(t.Context(), logs.NewTest(t), imageSpec(), filepath.Join(parent, "after"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cached {
+		t.Error("stage after concurrent racers did not report a cache hit")
+	}
+	if _, err := os.Stat(filepath.Join(rootfs, "entry")); err != nil {
+		t.Errorf("post-race rootfs missing entry: %v", err)
+	}
+}
+
+// The cache-hit finish path holds the per-digest lock across
+// finishImageStage. If the peeked hit vanished before the lock was
+// taken (racing eviction, operator reclaim), finish takes the
+// assemble miss path under the held lock and must publish without
+// re-taking it: re-taking would self-deadlock the tick goroutine.
+func TestFinishImageStageOnCacheHitVanishedHitReassembles(t *testing.T) {
+	configJSON := imageConfigJSON(t, "", nil, []string{"/entry"}, nil, "")
+	layer := imageLayerTar(t)
+	stubImageFetch(t, configJSON, layer)
+
+	parent := t.TempDir()
+	firstDir := filepath.Join(parent, "first")
+	_, _, err := stageImageRootfs(t.Context(), logs.NewTest(t), imageSpec(), firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir, _, cacheOK := imageCachePaths(testManifestDigest, firstDir)
+	if !cacheOK {
+		t.Fatal("test manifest digest does not resolve to a cache path")
+	}
+	// Simulate the vanishing hit: the published tree is gone by the
+	// time the locked finish re-checks.
+	err = os.RemoveAll(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var manifest blob.ImageManifest
+	err = json.Unmarshal(imageManifestJSON(t, len(configJSON), len(layer)), &manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgCfg, err := blob.ParseImageConfig(configJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, ferr := finishImageStageOnCacheHit(context.Background(), logs.NewNop(), imageSpec(), manifest, imgCfg, configJSON, filepath.Join(parent, "second"), cacheDir)
+		done <- ferr
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("vanished-hit finish failed: %v, want fresh assembly under held lock", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("vanished-hit finish deadlocked re-taking the per-digest lock at publish")
+	}
+	if _, err := os.Stat(cacheDir); err != nil {
+		t.Fatalf("cache dir stat err = %v, want republished tree", err)
 	}
 }
 
