@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/podomy/concord/internal/dataplane/bus"
+	"github.com/podomy/concord/internal/dataplane/dds"
+	"github.com/podomy/concord/internal/hints"
 	nodepackage "github.com/podomy/concord/internal/node"
 )
 
@@ -26,6 +28,20 @@ func completeNodeDDSSecurity() *nodepackage.DDSSecurityConfig {
 		GovernancePath:          "/pki/governance.xml",
 		PermissionsDocumentPath: "/pki/permissions.xml",
 		CRLPath:                 "/pki/crl.pem",
+	}
+}
+
+// TestDDSFanoutTopicsMatchPlanes pins the dds-package fanout topic
+// constants to the hint and discovery plane topics, so configured
+// fanout scoping cannot drift from the topics the planes publish.
+func TestDDSFanoutTopicsMatchPlanes(t *testing.T) {
+	t.Parallel()
+
+	if dds.ConcordHintsTopic != hints.TopicName {
+		t.Fatalf("dds hint topic = %q, want hints.TopicName %q", dds.ConcordHintsTopic, hints.TopicName)
+	}
+	if dds.ConcordDiscoveryTopic != DiscoveryTopic {
+		t.Fatalf("dds discovery topic = %q, want DiscoveryTopic %q", dds.ConcordDiscoveryTopic, DiscoveryTopic)
 	}
 }
 
@@ -104,6 +120,25 @@ func TestBuildDDSOpenConfig(t *testing.T) {
 	cfg = buildDDSOpenConfig(nil, bus.DDSSecurityConfig{})
 	if cfg.Security.Enabled {
 		t.Fatal("zero security should stay disabled")
+	}
+}
+
+// buildDDSOpenConfig seeds every anchor host: the first rides
+// PeerAddress and the rest ride PeerAddresses.
+func TestBuildDDSOpenConfigMultiAnchor(t *testing.T) {
+	t.Parallel()
+
+	anchors := []nodepackage.AnchorEntry{
+		{Addr: netip.MustParseAddrPort("10.7.0.9:7946")},
+		{Addr: netip.MustParseAddrPort("10.7.0.10:7946")},
+		{Addr: netip.MustParseAddrPort("127.0.0.1:7946")},
+	}
+	cfg := buildDDSOpenConfig(anchors, bus.DDSSecurityConfig{})
+	if cfg.PeerAddress != "10.7.0.9" {
+		t.Fatalf("peer = %q, want first anchor host", cfg.PeerAddress)
+	}
+	if len(cfg.PeerAddresses) != 1 || cfg.PeerAddresses[0] != "10.7.0.10" {
+		t.Fatalf("peers = %v, want second anchor host only", cfg.PeerAddresses)
 	}
 }
 

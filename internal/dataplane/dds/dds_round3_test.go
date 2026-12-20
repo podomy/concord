@@ -661,8 +661,9 @@ func TestRound3TamperedDatagramDoesNotBindHost(t *testing.T) {
 }
 
 // TestRound3GlobalHostsExcludedFromPrefixFanout pins that learned
-// global hosts stay out of per-prefix fanout while the
-// config-seeded legacy host remains.
+// global hosts stay out of per-prefix fanout, and that the
+// config-seeded legacy host stays out too for a prefix carrying no
+// hint or discovery endpoint.
 func TestRound3GlobalHostsExcludedFromPrefixFanout(t *testing.T) {
 	t.Parallel()
 
@@ -676,8 +677,8 @@ func TestRound3GlobalHostsExcludedFromPrefixFanout(t *testing.T) {
 	backend.notePeerHostForPrefix(prefix, "198.51.100.8")
 
 	hosts := backend.unicastSendHostsForPrefix(prefix)
-	if !slices.Contains(hosts, "192.0.2.1") {
-		t.Fatalf("prefix hosts = %v, want config legacy 192.0.2.1", hosts)
+	if slices.Contains(hosts, "192.0.2.1") {
+		t.Fatalf("prefix hosts = %v, config legacy 192.0.2.1 must stay out for a non-hint prefix", hosts)
 	}
 	if !slices.Contains(hosts, "198.51.100.8") {
 		t.Fatalf("prefix hosts = %v, want bound 198.51.100.8", hosts)

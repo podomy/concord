@@ -65,6 +65,157 @@ func TestInitialPeerHostSeeded(t *testing.T) {
 	}
 }
 
+// TestAdditionalPeerHostsSeeded pins that PeerAddresses entries seed
+// the global fanout set beside the primary peer, with loopback and
+// duplicates dropped. Guided per-prefix fanout excludes configured
+// hosts for a prefix carrying no hint or discovery endpoint; the
+// scoping test below pins the hint-prefix inclusion.
+func TestAdditionalPeerHostsSeeded(t *testing.T) {
+	t.Parallel()
+
+	backend := newTestBackend(t, PeerConfig{
+		DomainID:      0,
+		PeerAddress:   "192.0.2.1",
+		PeerAddresses: []string{"192.0.2.2", " 192.0.2.2 ", "127.0.0.1", "192.0.2.3"},
+	})
+	hosts := backend.snapshotPeerHosts()
+	for _, want := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"} {
+		if !slices.Contains(hosts, want) {
+			t.Fatalf("global hosts = %v, want %q included", hosts, want)
+		}
+	}
+	if len(hosts) != 3 {
+		t.Fatalf("global hosts = %v, want exactly the three configured hosts", hosts)
+	}
+
+	var zeroPrefix GUIDPrefix
+	guided := backend.unicastSendHostsForPrefix(zeroPrefix)
+	for _, unwanted := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"} {
+		if slices.Contains(guided, unwanted) {
+			t.Fatalf("guided hosts = %v, want configured %q excluded for non-hint prefix", guided, unwanted)
+		}
+	}
+	if !slices.Contains(guided, loopbackHost) {
+		t.Fatalf("guided hosts = %v, want loopback retained", guided)
+	}
+}
+
+// TestUnicastSendHostsForPrefixScopesConfiguredHosts pins the
+// configured-fanout scoping: a hint or discovery prefix receives
+// configured hosts (minus self, deduplicated against bound hosts),
+// while a data prefix and an unknown prefix get loopback plus
+// prefix-bound hosts only.
+func TestUnicastSendHostsForPrefixScopesConfiguredHosts(t *testing.T) {
+	t.Parallel()
+
+	backend := newTestBackend(t, PeerConfig{
+		DomainID:      0,
+		PeerAddress:   "192.0.2.1",
+		PeerAddresses: []string{"192.0.2.2", "192.0.2.9"},
+	})
+	backend.ownHost = "192.0.2.9"
+
+	var localPrefix SEDPGUIDPrefix
+	localPrefix[0] = 0xA1
+	idx, err := NewSEDPIndex(localPrefix, 0)
+	if err != nil {
+		t.Fatalf("sedp index: %v", err)
+	}
+	hintEp, err := idx.DeclareWriter(ConcordHintsTopic, "std_msgs__msg__String", StringTypeHash, nil)
+	if err != nil {
+		t.Fatalf("declare hint writer: %v", err)
+	}
+	backend.sedp = idx
+
+	hintPrefix := GUIDPrefix(hintEp.ID.Prefix)
+	backend.notePeerHostForPrefix(hintPrefix, "192.0.2.2")
+	backend.notePeerHostForPrefix(hintPrefix, "198.51.100.8")
+
+	hosts := backend.unicastSendHostsForPrefix(hintPrefix)
+	for _, want := range []string{loopbackHost, "192.0.2.1", "192.0.2.2", "198.51.100.8"} {
+		if !slices.Contains(hosts, want) {
+			t.Fatalf("hint hosts = %v, want %q included", hosts, want)
+		}
+	}
+	if slices.Contains(hosts, "192.0.2.9") {
+		t.Fatalf("hint hosts = %v, want self host excluded", hosts)
+	}
+	count := 0
+	for _, host := range hosts {
+		if host == "192.0.2.2" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("hint hosts = %v, want 192.0.2.2 exactly once", hosts)
+	}
+
+	declareRemote := func(topic string, first byte) GUIDPrefix {
+		t.Helper()
+		var prefix SEDPGUIDPrefix
+		prefix[0] = first
+		remoteIdx, err := NewSEDPIndex(prefix, 0)
+		if err != nil {
+			t.Fatalf("remote sedp index: %v", err)
+		}
+		ep, err := remoteIdx.DeclareWriter(topic, "std_msgs__msg__String", StringTypeHash, nil)
+		if err != nil {
+			t.Fatalf("declare remote writer: %v", err)
+		}
+		err = idx.UpsertRemote(ep)
+		if err != nil {
+			t.Fatalf("upsert remote: %v", err)
+		}
+		return GUIDPrefix(ep.ID.Prefix)
+	}
+
+	discoveryPrefix := declareRemote(ConcordDiscoveryTopic, 0xB1)
+	backend.notePeerHostForPrefix(discoveryPrefix, "198.51.100.10")
+	hosts = backend.unicastSendHostsForPrefix(discoveryPrefix)
+	for _, want := range []string{"192.0.2.1", "192.0.2.2", "198.51.100.10"} {
+		if !slices.Contains(hosts, want) {
+			t.Fatalf("discovery hosts = %v, want %q included", hosts, want)
+		}
+	}
+
+	dataPrefix := declareRemote("/bench/topic", 0xB2)
+	backend.notePeerHostForPrefix(dataPrefix, "198.51.100.9")
+	hosts = backend.unicastSendHostsForPrefix(dataPrefix)
+	for _, want := range []string{loopbackHost, "198.51.100.9"} {
+		if !slices.Contains(hosts, want) {
+			t.Fatalf("data hosts = %v, want %q included", hosts, want)
+		}
+	}
+	for _, unwanted := range []string{"192.0.2.1", "192.0.2.2"} {
+		if slices.Contains(hosts, unwanted) {
+			t.Fatalf("data hosts = %v, want configured %q excluded", hosts, unwanted)
+		}
+	}
+
+	var unknownPrefix GUIDPrefix
+	unknownPrefix[0] = 0xEE
+	hosts = backend.unicastSendHostsForPrefix(unknownPrefix)
+	if len(hosts) != 1 || hosts[0] != loopbackHost {
+		t.Fatalf("unknown hosts = %v, want loopback only", hosts)
+	}
+}
+
+// TestConfiguredPeerHostsTruncationCaps pins the configured-host
+// cap: entries past maxPeerHosts drop (the constructor call logs
+// one Warn naming the dropped count).
+func TestConfiguredPeerHostsTruncationCaps(t *testing.T) {
+	t.Parallel()
+
+	cfg := PeerConfig{DomainID: 0, PeerAddress: "192.0.2.1"}
+	for i := 2; i <= maxPeerHosts+10; i++ {
+		cfg.PeerAddresses = append(cfg.PeerAddresses, fmt.Sprintf("192.0.2.%d", i))
+	}
+	hosts := configuredPeerHosts(cfg)
+	if len(hosts) != maxPeerHosts {
+		t.Fatalf("configured hosts = %d, want cap %d", len(hosts), maxPeerHosts)
+	}
+}
+
 // TestNotePeerHostFiltersAndCaps pins loopback filtering and the host cap.
 func TestNotePeerHostFiltersAndCaps(t *testing.T) {
 	t.Parallel()

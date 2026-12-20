@@ -11,6 +11,18 @@ import (
 	"strings"
 )
 
+// Daemon plane topics whose participants may receive
+// operator-configured peer fanout (see unicastSendHostsForPrefix).
+// These mirror hints.TopicName (/concord/hints) and
+// peerdiscovery.DiscoveryTopic (/concord/discovery); the dds package
+// cannot import those packages without a cycle.
+const (
+	// ConcordHintsTopic is the ROS topic carrying pull hints.
+	ConcordHintsTopic = "/concord/hints"
+	// ConcordDiscoveryTopic is the ROS topic carrying presence announcements.
+	ConcordDiscoveryTopic = "/concord/discovery"
+)
+
 // Topic prefix constants for the DDS topic mapping.
 const (
 	// TopicPrefix carries normal topics such as rt/chatter.
