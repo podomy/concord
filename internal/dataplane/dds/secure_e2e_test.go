@@ -762,12 +762,12 @@ func (p *e2eProxy) disarm() {
 	p.arm(e2eProxyOff, nil, 0, false)
 }
 
-// counts returns active-phase tamper and drop counts.
-func (p *e2eProxy) counts() (int, int) {
+// droppedCount returns the active-phase drop count.
+func (p *e2eProxy) droppedCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return p.tampered, p.dropped
+	return p.dropped
 }
 
 // capturedDatagram returns a copy of the captured datagram.
@@ -861,22 +861,51 @@ type e2eProxySpec struct {
 	dropPayload string
 }
 
-// e2eRunTamper arms tamper mode, publishes, and asserts the sample
-// is not delivered while every matching datagram is flipped.
+// e2eRunTamper captures one valid sealed datagram, flips a byte
+// in a copy, injects it, and asserts nothing is delivered.
+//
+// Injection is route-independent by design: the older MITM-tamper
+// shape published through the proxy and relied on the port pincher
+// winning a race against SPDP route refresh every tick, which
+// intermittently let the publish slip out on the direct route
+// untampered and fail spuriously. Capturing first proves the
+// phase predicate engaged (the capture publish is delivered
+// normally through whichever route wins), and the flipped copy
+// is then delivered straight to the receiver port.
 func e2eRunTamper(t *testing.T, pair *e2ePair, proxy *e2eProxy, spec e2eProxySpec) {
 	t.Helper()
 
 	e2eDrain(t, pair.b)
-	proxy.arm(e2eProxyTamper, spec.marker, spec.minLen, spec.requireSec)
-	e2ePublishOnce(t, pair.a, spec.tamperPayload)
-	e2eExpectTimeout(t, pair.b, spec.tamperPayload, 900*time.Millisecond)
+	proxy.arm(e2eProxyCapture, spec.marker, spec.minLen, spec.requireSec)
 
-	tampered, _ := proxy.counts()
-	if tampered == 0 {
-		t.Fatalf("proxy tampered 0 datagrams, route bypass or predicate miss")
+	var captured []byte
+
+	deadline := time.Now().Add(15 * time.Second)
+	for captured == nil && time.Now().Before(deadline) {
+		e2ePublishOnce(t, pair.a, spec.tamperPayload)
+		if !e2eTakeUntil(t, pair.b, spec.tamperPayload, 2*time.Second) {
+			t.Fatalf("capture publish %q never delivered", spec.tamperPayload)
+		}
+		captured = proxy.capturedDatagram()
+	}
+
+	if len(captured) == 0 {
+		t.Fatalf("proxy captured 0 datagrams, route bypass or predicate miss")
 	}
 
 	proxy.disarm()
+	e2eDrain(t, pair.b)
+
+	offset := max(len(captured)/2, rtps.HeaderSize)
+	tampered := append([]byte(nil), captured...)
+	tampered[offset] ^= 0xFF
+	proxy.inject(tampered, pair.portB)
+
+	got, err := e2eTakeWithTimeout(pair.b, 900*time.Millisecond)
+	if err == nil {
+		t.Fatalf("tampered datagram delivered payload %q topic %q, want no delivery", got.Payload, got.TopicName)
+	}
+
 	e2ePublishOnce(t, pair.a, spec.cleanPayload)
 
 	if !e2eTakeUntil(t, pair.b, spec.cleanPayload, 15*time.Second) {
@@ -924,11 +953,10 @@ func e2eRunDropRepair(t *testing.T, pair *e2ePair, proxy *e2eProxy, spec e2eProx
 	e2ePublishOnce(t, pair.a, spec.dropPayload)
 
 	if !e2eTakeUntil(t, pair.b, spec.dropPayload, 15*time.Second) {
-		_, dropped := proxy.counts()
-		t.Fatalf("dropped sample never repaired: proxy dropped %d", dropped)
+		t.Fatalf("dropped sample never repaired: proxy dropped %d", proxy.droppedCount())
 	}
 
-	_, dropped := proxy.counts()
+	dropped := proxy.droppedCount()
 	if dropped == 0 {
 		t.Fatalf("proxy dropped 0 datagrams, drop predicate never hit")
 	}

@@ -280,6 +280,11 @@ func (i *IKInitiator) ReadResponse(msg []byte) (peerPayload []byte, send, recv *
 	}
 	k1, k2 := i.sym.Split()
 	i.eph.Zero()
+	// The static key has served its last DH (ss in WriteRequest, se
+	// above) before Split; nothing post-Split reads it. Wipe this
+	// copy so the discarded initiator cannot leak it. The caller's
+	// own StaticKey is a separate copy and stays untouched.
+	i.stat.Zero()
 	i.sym = symmetricState{}
 	i.done = true
 	send = &Transport{key: k1}
@@ -290,9 +295,11 @@ func (i *IKInitiator) ReadResponse(msg []byte) (peerPayload []byte, send, recv *
 	return peerPayload, send, recv, nil
 }
 
-// fail poisons the initiator and wipes handshake secrets.
+// fail poisons the initiator and wipes handshake secrets, including
+// this object's copy of the static keypair.
 func (i *IKInitiator) fail() {
 	i.eph.Zero()
+	i.stat.Zero()
 	i.sym = symmetricState{}
 	i.failed = true
 }
@@ -494,6 +501,12 @@ func (r *IKResponder) WriteResponse(payload []byte) (msg []byte, send, recv *Tra
 	msg = append(msg, eph.Public[:]...)
 	msg = append(msg, encPayload...)
 	k1, k2 := r.sym.Split()
+	// Mirror of the initiator success wipe: the responder static key
+	// last served DH in ReadRequest (es, ss), before WriteResponse's
+	// Split, and nothing post-Split reads it. Wipe this copy so the
+	// discarded responder cannot leak it; the caller's own StaticKey
+	// stays untouched.
+	r.stat.Zero()
 	r.sym = symmetricState{}
 	r.done = true
 	send = &Transport{key: k2}
@@ -504,8 +517,10 @@ func (r *IKResponder) WriteResponse(payload []byte) (msg []byte, send, recv *Tra
 	return msg, send, recv, nil
 }
 
-// fail poisons the responder and wipes handshake secrets.
+// fail poisons the responder and wipes handshake secrets, including
+// this object's copy of the static keypair.
 func (r *IKResponder) fail() {
+	r.stat.Zero()
 	r.sym = symmetricState{}
 	r.failed = true
 }

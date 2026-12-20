@@ -56,7 +56,10 @@ type Server struct {
 	generation uint64
 	// submitMu serializes explicit-ID submits so the duplicate-ID check
 	// and append cannot interleave: without it two concurrent submits
-	// with the same ID both observe Get==nil and both append.
+	// with the same ID both observe Get==nil and both append. It also
+	// serializes image updates and deletes (Get -> mutate -> record)
+	// so concurrent local updates cannot both read the same epoch and
+	// lose one another's fields.
 	submitMu sync.Mutex
 }
 
@@ -213,7 +216,15 @@ func (s *Server) Start(ctx context.Context, socketPath string) error {
 
 	// Bind under a restrictive umask so the socket file is born
 	// 0600 instead of relying on the post-listen chmod in
-	// restrictSocket (which leaves a connectable window).
+	// restrictSocket (which leaves a connectable window). The umask
+	// is process-global: every file this process creates in the
+	// window between setting and restoring it inherits the tighter
+	// mask, whatever goroutine creates it. The window is a single
+	// listen call, and the paths this server cares about re-chmod
+	// explicitly afterwards (restrictSocket on the socket, the 0700
+	// chmod on its directory above), so the side effect costs other
+	// creators at most group/other bits for that instant and never
+	// loosens anything.
 	oldUmask := syscall.Umask(0o077)
 	var lc net.ListenConfig
 	l, err := lc.Listen(ctx, "unix", socketPath)

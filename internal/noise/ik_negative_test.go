@@ -364,6 +364,65 @@ func TestIKNegativeZeroStaticKeys(t *testing.T) {
 	}
 }
 
+// assertStatZeroed fails unless both halves of k are wiped.
+func assertStatZeroed(t *testing.T, k *StaticKey, what string) {
+	t.Helper()
+	if !ikIsZero(&k.Private) || !ikIsZero(&k.Public) {
+		t.Fatalf("%s: static key copy not wiped after handshake end", what)
+	}
+}
+
+// assertStatIntact fails if k was wiped prematurely.
+func assertStatIntact(t *testing.T, k *StaticKey, what string) {
+	t.Helper()
+	if ikIsZero(&k.Private) {
+		t.Fatalf("%s: static private key wiped before handshake end", what)
+	}
+}
+
+// TestIKStaticWipedOnFailAndSuccess checks that each side's copy of its
+// static keypair is zeroed when its handshake ends: responder fail(),
+// initiator fail(), and the success path after Split on both sides.
+// The keys are intact mid-handshake, so the wipe is the only thing
+// that zeroes them. Callers' own StaticKey copies are untouched.
+func TestIKStaticWipedOnFailAndSuccess(t *testing.T) {
+	// Responder failure wipes the responder copy.
+	init, resp := negPair(t, negPrologue)
+	assertStatIntact(t, &resp.stat, "responder before ReadRequest")
+	req := mustWriteRequest(t, init, []byte("hello"))
+	bad := negFlip(req, 10)
+	_, _, err := resp.ReadRequest(bad)
+	if err == nil {
+		t.Fatal("ReadRequest with tampered byte succeeded, want error")
+	}
+	assertStatZeroed(t, &resp.stat, "responder after failed ReadRequest")
+
+	// Initiator failure wipes the initiator copy.
+	init2, resp2 := negPair(t, negPrologue)
+	req2 := mustWriteRequest(t, init2, []byte("hello"))
+	mustReadRequest(t, resp2, req2)
+	respMsg, _, _ := mustWriteResponse(t, resp2, []byte("world"))
+	assertStatIntact(t, &init2.stat, "initiator before ReadResponse")
+	badResp := negFlip(respMsg, len(respMsg)-1)
+	_, _, _, err = init2.ReadResponse(badResp)
+	if err == nil {
+		t.Fatal("ReadResponse with tampered byte succeeded, want error")
+	}
+	assertStatZeroed(t, &init2.stat, "initiator after failed ReadResponse")
+
+	// Success wipes both copies after Split (stat is not needed
+	// post-Split on either side).
+	init3, resp3 := negPair(t, negPrologue)
+	req3 := mustWriteRequest(t, init3, []byte("hello"))
+	mustReadRequest(t, resp3, req3)
+	assertStatIntact(t, &resp3.stat, "responder before WriteResponse")
+	respMsg3, _, _ := mustWriteResponse(t, resp3, []byte("world"))
+	assertStatZeroed(t, &resp3.stat, "responder after successful WriteResponse")
+	assertStatIntact(t, &init3.stat, "initiator before ReadResponse success")
+	_, _, _ = mustReadResponse(t, init3, respMsg3)
+	assertStatZeroed(t, &init3.stat, "initiator after successful ReadResponse")
+}
+
 // TestIKNegativeReadBeforeWrite checks that reading a response before
 // writing a request, and writing a response before reading a request,
 // both fail.

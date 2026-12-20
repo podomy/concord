@@ -59,6 +59,35 @@ type Registry struct {
 	depByHash map[TypeHash][14]byte
 }
 
+// ensureMapsLocked lazily initializes any nil index maps so the
+// zero value (&Registry{}) registers safely like a NewRegistry one.
+// The caller must hold the write lock.
+func (r *Registry) ensureMapsLocked() {
+	if r.types == nil {
+		r.types = make(map[string]IndividualTypeDescription)
+	}
+
+	if r.sources == nil {
+		r.sources = make(map[string]TypeSource)
+	}
+
+	if r.fullByNameHash == nil {
+		r.fullByNameHash = make(map[fullKey]TypeDescription)
+	}
+
+	if r.equivalencext6a == nil {
+		r.equivalencext6a = make(map[equivalencext6aKey]TypeDescription)
+	}
+
+	if r.wireByHash == nil {
+		r.wireByHash = make(map[[14]byte]cachedWireType)
+	}
+
+	if r.depByHash == nil {
+		r.depByHash = make(map[TypeHash][14]byte)
+	}
+}
+
 // NewRegistry returns an empty registry with no shared global state.
 func NewRegistry() *Registry {
 	return &Registry{
@@ -96,6 +125,8 @@ func (r *Registry) registerType(desc IndividualTypeDescription, buildCache func(
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureMapsLocked()
+
 	existing, ok := r.types[desc.TypeName]
 	if ok {
 		if !equalIndividual(existing, desc) {
@@ -128,6 +159,7 @@ func (r *Registry) RegisterSource(src TypeSource) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureMapsLocked()
 	r.sources[src.TypeName] = src
 	return nil
 }
@@ -378,6 +410,8 @@ func (r *Registry) storeFullWith(sorted TypeDescription, h TypeHash, sources []T
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureMapsLocked()
+
 	for i := range all {
 		existing, ok := r.types[all[i].TypeName]
 		if ok && !equalIndividual(existing, all[i]) {

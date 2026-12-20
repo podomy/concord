@@ -217,6 +217,9 @@ value clears that field; clearing every path together disables
 Secure DDS again. With security configured, a DDS backend that
 fails to build (missing files, bad certs) fails daemon startup
 instead of silently degrading to insecure hints or discovery.
+While Secure DDS is active (`DDSSecurity` enabled), the MQTT hint
+and discovery planes do not open even with a broker provisioned:
+there is no plain MQTT fallback for either plane.
 For exactly what Secure DDS conformance is claimed, what is not
 claimed, and the test evidence behind each claim, see
 docs/conformance.md.

@@ -142,7 +142,7 @@ func planBoundsMode(ctx context.Context, memBytes uint64, pidsMax int, workloadI
 		lease, mode, err := planRoot(ctx, mnt, memBytes, pidsMax, needed, workloadID, epoch)
 		return lease, mode, err
 	}
-	lease, mode, err := planDelegated(ctx, mnt, memBytes, pidsMax, needed, workloadID, epoch)
+	lease, mode, err := planDelegated(ctx, mnt, memBytes, pidsMax, needed, workloadID, epoch, logger)
 	return lease, mode, err
 }
 
@@ -330,11 +330,12 @@ func planRoot(ctx context.Context, mnt string, memBytes uint64, pidsMax int, nee
 // migration fallback here, so the start proceeds on rlimits and the
 // launcher environment carries the identity instead. The root path keeps
 // its lease for migration where that is applicable (see planRoot).
-func planDelegated(ctx context.Context, mnt string, memBytes uint64, pidsMax int, needed []string, workloadID string, epoch uint64) (*cgroupLease, accountingMode, error) {
+func planDelegated(ctx context.Context, mnt string, memBytes uint64, pidsMax int, needed []string, workloadID string, epoch uint64, logger *logs.Logger) (*cgroupLease, accountingMode, error) {
 	unit, unitDir, userFlag, ok := selfUnitInfo(mnt)
 	if !ok {
 		return legacyFallback(memBytes, pidsMax)
 	}
+	sweepDelegatedLeavesOnce(unitDir, logger)
 	if !delegationAllowed(ctx, unit, userFlag, needed) {
 		return legacyFallback(memBytes, pidsMax)
 	}
@@ -377,6 +378,37 @@ func sweepIdentityLeavesOnce(mnt string, logger *logs.Logger) {
 	})
 }
 
+// delegatedSweepDone records delegated unit dirs whose leftover
+// leaves were already swept this process, keyed by the concord
+// parent dir under the unit. Delegated leaves live under
+// <unitDir>/concord rather than <mnt>/concord, so the mount-point
+// sweep above never reaches them; planDelegated sweeps its own unit
+// dir once on first entry instead.
+var delegatedSweepDone = struct {
+	sync.Mutex
+	done map[string]struct{}
+}{done: make(map[string]struct{})}
+
+// sweepDelegatedLeavesOnce sweeps empty leftover leaves under
+// <unitDir>/concord exactly once per unit dir per process. The dir
+// is marked before sweeping so racing first entries sweep at most
+// once, mirroring the mount-point sweep's once-per-process rule. A
+// later process (daemon restart) sweeps again, which is exactly the
+// leftover case this exists for.
+func sweepDelegatedLeavesOnce(unitDir string, logger *logs.Logger) {
+	dir := filepath.Join(unitDir, "concord")
+	delegatedSweepDone.Lock()
+	_, swept := delegatedSweepDone.done[dir]
+	if !swept {
+		delegatedSweepDone.done[dir] = struct{}{}
+	}
+	delegatedSweepDone.Unlock()
+	if swept {
+		return
+	}
+	sweepLeavesIn(dir, logger)
+}
+
 // leafIsRemovable reports whether a leaf dir holds no live workload:
 // no child cgroups and, on cgroupfs, an empty cgroup.procs (interface
 // files like cgroup.kill always list, so a plain empty-dir check would
@@ -408,13 +440,6 @@ func leafIsRemovable(leaf string) bool {
 	return len(entries) == 0
 }
 
-// sweepEmptyLeaves removes empty leftover leaves under <mnt>/concord
-// and reports how many were removed. Only leaves with no live
-// workload are removed (see leafIsRemovable): a populated leaf, a
-// plain file, or a cgroup holding processes stays. Best-effort
-// throughout: a missing concord parent removes nothing, and per-leaf
-// failures skip that leaf. The removed count logs at Info on every
-// sweep so a cleanup is visible without being chatty per plan.
 // removeLeafIfRemovable removes one leaf iff leafIsRemovable holds.
 // Cgroupfs leaves list interface files, so plain Remove reports
 // ENOTEMPTY there; after removability is proved (no subdirs, no live
@@ -432,8 +457,23 @@ func removeLeafIfRemovable(leaf string) bool {
 	return os.IsNotExist(serr)
 }
 
+// sweepEmptyLeaves removes empty leftover leaves under <mnt>/concord
+// and reports how many were removed. It is the mount-point sweep;
+// delegated units sweep their own <unitDir>/concord via
+// sweepDelegatedLeavesOnce, over the same sweepLeavesIn core.
 func sweepEmptyLeaves(mnt string, logger *logs.Logger) int {
-	dir := filepath.Join(mnt, "concord")
+	return sweepLeavesIn(filepath.Join(mnt, "concord"), logger)
+}
+
+// sweepLeavesIn removes empty leftover leaves directly under dir (a
+// concord parent dir) and reports how many were removed. Only
+// leaves with no live workload are removed (see leafIsRemovable): a
+// populated leaf, a plain file, or a cgroup holding processes stays.
+// Best-effort throughout: a missing parent removes nothing, and
+// per-leaf failures skip that leaf. The removed count logs at Info
+// on every sweep so a cleanup is visible without being chatty per
+// plan.
+func sweepLeavesIn(dir string, logger *logs.Logger) int {
 	entries, err := os.ReadDir(dir)
 	removed := 0
 	if err == nil {

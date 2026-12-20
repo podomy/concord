@@ -16,7 +16,7 @@ The three membership mechanisms
 Membership runs on three loops. Only one of them grows with fleet size
 in a way that matters:
 
-  every 1s:      probe ONE random peer ──► ack? ──► suspect? ──► dead?
+  every 600ms:   probe ONE random peer ──► ack? ──► suspect? ──► dead?
                  (O(1) per node, always: one ping out, one ack back)
 
   every 200ms:   gossip to 3 random peers ──► piggyback queued updates
@@ -27,7 +27,7 @@ in a way that matters:
                  push/pull ONE random peer ──► full state both ways
                  (the backstop: heals anything gossip lost)
 
-Picture 30 trucks. Each truck pings one random truck per second,
+Picture 30 trucks. Each truck pings one random truck on each 600ms probe tick,
 gossips to three trucks every 200ms (five times a second), and swaps
 full notebooks with one truck every 15 seconds - at this size the
 push/pull interval is still 15s. Nobody ever broadcasts to everybody:

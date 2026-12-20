@@ -100,6 +100,58 @@ func TestAdditionalPeerHostsSeeded(t *testing.T) {
 	}
 }
 
+// assertHostsInclude fails when any want host is missing from hosts.
+func assertHostsInclude(t *testing.T, label string, hosts []string, want ...string) {
+	t.Helper()
+	for _, host := range want {
+		if !slices.Contains(hosts, host) {
+			t.Fatalf("%s hosts = %v, want %q included", label, hosts, host)
+		}
+	}
+}
+
+// assertHostsExclude fails when any unwanted host is present in hosts.
+func assertHostsExclude(t *testing.T, label string, hosts []string, unwanted ...string) {
+	t.Helper()
+	for _, host := range unwanted {
+		if slices.Contains(hosts, host) {
+			t.Fatalf("%s hosts = %v, want %q excluded", label, hosts, host)
+		}
+	}
+}
+
+// countHost returns how many times host appears in hosts.
+func countHost(hosts []string, host string) int {
+	n := 0
+	for _, h := range hosts {
+		if h == host {
+			n++
+		}
+	}
+	return n
+}
+
+// declareRemotePrefix declares a writer on topic in a fresh remote
+// SEDP index, upserts it into idx, and returns its GUID prefix.
+func declareRemotePrefix(t *testing.T, idx *SEDPIndex, topic string, first byte) GUIDPrefix {
+	t.Helper()
+	var prefix SEDPGUIDPrefix
+	prefix[0] = first
+	remoteIdx, err := NewSEDPIndex(prefix, 0)
+	if err != nil {
+		t.Fatalf("remote sedp index: %v", err)
+	}
+	ep, err := remoteIdx.DeclareWriter(topic, "std_msgs__msg__String", StringTypeHash, nil)
+	if err != nil {
+		t.Fatalf("declare remote writer: %v", err)
+	}
+	err = idx.UpsertRemote(ep)
+	if err != nil {
+		t.Fatalf("upsert remote: %v", err)
+	}
+	return GUIDPrefix(ep.ID.Prefix)
+}
+
 // TestUnicastSendHostsForPrefixScopesConfiguredHosts pins the
 // configured-fanout scoping: a hint or discovery prefix receives
 // configured hosts (minus self, deduplicated against bound hosts),
@@ -132,65 +184,22 @@ func TestUnicastSendHostsForPrefixScopesConfiguredHosts(t *testing.T) {
 	backend.notePeerHostForPrefix(hintPrefix, "198.51.100.8")
 
 	hosts := backend.unicastSendHostsForPrefix(hintPrefix)
-	for _, want := range []string{loopbackHost, "192.0.2.1", "192.0.2.2", "198.51.100.8"} {
-		if !slices.Contains(hosts, want) {
-			t.Fatalf("hint hosts = %v, want %q included", hosts, want)
-		}
-	}
-	if slices.Contains(hosts, "192.0.2.9") {
-		t.Fatalf("hint hosts = %v, want self host excluded", hosts)
-	}
-	count := 0
-	for _, host := range hosts {
-		if host == "192.0.2.2" {
-			count++
-		}
-	}
-	if count != 1 {
+	assertHostsInclude(t, "hint", hosts, loopbackHost, "192.0.2.1", "192.0.2.2", "198.51.100.8")
+	assertHostsExclude(t, "hint", hosts, "192.0.2.9")
+	if count := countHost(hosts, "192.0.2.2"); count != 1 {
 		t.Fatalf("hint hosts = %v, want 192.0.2.2 exactly once", hosts)
 	}
 
-	declareRemote := func(topic string, first byte) GUIDPrefix {
-		t.Helper()
-		var prefix SEDPGUIDPrefix
-		prefix[0] = first
-		remoteIdx, err := NewSEDPIndex(prefix, 0)
-		if err != nil {
-			t.Fatalf("remote sedp index: %v", err)
-		}
-		ep, err := remoteIdx.DeclareWriter(topic, "std_msgs__msg__String", StringTypeHash, nil)
-		if err != nil {
-			t.Fatalf("declare remote writer: %v", err)
-		}
-		err = idx.UpsertRemote(ep)
-		if err != nil {
-			t.Fatalf("upsert remote: %v", err)
-		}
-		return GUIDPrefix(ep.ID.Prefix)
-	}
-
-	discoveryPrefix := declareRemote(ConcordDiscoveryTopic, 0xB1)
+	discoveryPrefix := declareRemotePrefix(t, idx, ConcordDiscoveryTopic, 0xB1)
 	backend.notePeerHostForPrefix(discoveryPrefix, "198.51.100.10")
 	hosts = backend.unicastSendHostsForPrefix(discoveryPrefix)
-	for _, want := range []string{"192.0.2.1", "192.0.2.2", "198.51.100.10"} {
-		if !slices.Contains(hosts, want) {
-			t.Fatalf("discovery hosts = %v, want %q included", hosts, want)
-		}
-	}
+	assertHostsInclude(t, "discovery", hosts, "192.0.2.1", "192.0.2.2", "198.51.100.10")
 
-	dataPrefix := declareRemote("/bench/topic", 0xB2)
+	dataPrefix := declareRemotePrefix(t, idx, "/bench/topic", 0xB2)
 	backend.notePeerHostForPrefix(dataPrefix, "198.51.100.9")
 	hosts = backend.unicastSendHostsForPrefix(dataPrefix)
-	for _, want := range []string{loopbackHost, "198.51.100.9"} {
-		if !slices.Contains(hosts, want) {
-			t.Fatalf("data hosts = %v, want %q included", hosts, want)
-		}
-	}
-	for _, unwanted := range []string{"192.0.2.1", "192.0.2.2"} {
-		if slices.Contains(hosts, unwanted) {
-			t.Fatalf("data hosts = %v, want configured %q excluded", hosts, unwanted)
-		}
-	}
+	assertHostsInclude(t, "data", hosts, loopbackHost, "198.51.100.9")
+	assertHostsExclude(t, "data", hosts, "192.0.2.1", "192.0.2.2")
 
 	var unknownPrefix GUIDPrefix
 	unknownPrefix[0] = 0xEE
@@ -198,6 +207,47 @@ func TestUnicastSendHostsForPrefixScopesConfiguredHosts(t *testing.T) {
 	if len(hosts) != 1 || hosts[0] != loopbackHost {
 		t.Fatalf("unknown hosts = %v, want loopback only", hosts)
 	}
+}
+
+// TestConfiguredPeerHostsSurviveTTLPruneAndEviction pins the
+// merge of multi-anchor seeding with TTL expiry: every configured
+// host (PeerAddress plus PeerAddresses) is seeded at construction
+// and exempt from both TTL pruning and cap eviction, while a
+// learned host past its TTL is pruned. Regression for the
+// single-host legacy exemption silently expiring the additional
+// anchored peers.
+func TestConfiguredPeerHostsSurviveTTLPruneAndEviction(t *testing.T) {
+	t.Parallel()
+
+	backend := newTestBackend(t, PeerConfig{
+		DomainID:      0,
+		PeerAddress:   "192.0.2.1",
+		PeerAddresses: []string{"192.0.2.2", "192.0.2.3"},
+	})
+	for _, host := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"} {
+		if !backend.isConfiguredPeerHost(host) {
+			t.Fatalf("configured hosts = %v, want %q included", backend.legacyPeerHosts, host)
+		}
+	}
+
+	backend.notePeerHost("198.51.100.99")
+	expiredAt := backend.backendNow().Add(-peerHostTTL - time.Minute)
+	backend.mu.Lock()
+	backend.peerHosts["198.51.100.99"] = expiredAt
+	for _, host := range backend.legacyPeerHosts {
+		backend.peerHosts[host] = expiredAt
+	}
+	backend.mu.Unlock()
+
+	hosts := backend.snapshotPeerHosts()
+	assertHostsInclude(t, "configured", hosts, "192.0.2.1", "192.0.2.2", "192.0.2.3")
+	assertHostsExclude(t, "configured", hosts, "198.51.100.99")
+
+	for i := 1; i <= maxPeerHosts; i++ {
+		backend.notePeerHost(fmt.Sprintf("198.51.100.%d", i))
+	}
+	hosts = backend.snapshotPeerHosts()
+	assertHostsInclude(t, "configured", hosts, "192.0.2.1", "192.0.2.2", "192.0.2.3")
 }
 
 // TestConfiguredPeerHostsTruncationCaps pins the configured-host

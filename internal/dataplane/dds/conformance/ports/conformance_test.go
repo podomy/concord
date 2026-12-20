@@ -7,9 +7,13 @@ package ports_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,6 +40,71 @@ const participantGainLocal = 2
 // expectedBase returns B for a domain using the local replica.
 func expectedBase(domain uint32) int {
 	return basePortLocal + domainGainLocal*int(domain)
+}
+
+// isBindPermissionError reports whether err is a permission-class
+// bind failure environments may legitimately refuse (EACCES/EPERM
+// connecting to sockets, for example inside restricted sandboxes).
+// Address-in-use and other environment regressions are not
+// permission-class and must fail loudly instead of skipping.
+func isBindPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	if errors.Is(err, syscall.EACCES) {
+		return true
+	}
+
+	return errors.Is(err, syscall.EPERM)
+}
+
+// skipOrFatalBind skips on permission-class Join/Dial failures and
+// fails otherwise.
+//
+// The live port tests already skip wholesale in short mode, so in a
+// non-short run a bind failure is an environment regression unless
+// the OS refused socket operations on permission grounds. Skipping
+// on every error would let a broken bind path pass vacuously.
+func skipOrFatalBind(t *testing.T, err error, what string) {
+	t.Helper()
+
+	if isBindPermissionError(err) {
+		t.Skipf("%s: %v", what, err)
+	}
+
+	t.Fatalf("%s: %v", what, err)
+}
+
+// TestBindPermissionClassification pins the skip-versus-fail split:
+// permission-class errors classify as skippable, address-in-use and
+// other regressions classify as fatal.
+func TestBindPermissionClassification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "fs permission", err: fs.ErrPermission, want: true},
+		{name: "wrapped eacces", err: fmt.Errorf("join: %w", syscall.EACCES), want: true},
+		{name: "wrapped eperm", err: fmt.Errorf("dial: %w", syscall.EPERM), want: true},
+		{name: "addr in use", err: fmt.Errorf("listen: %w", syscall.EADDRINUSE), want: false},
+		{name: "invalid arg", err: fmt.Errorf("dial: %w", syscall.EINVAL), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isBindPermissionError(tc.err); got != tc.want {
+				t.Fatalf("isBindPermissionError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }
 
 // checkPortHelpers verifies one domain and participant against the table.
@@ -195,13 +264,13 @@ func TestStandardVsEphemeralBinds(t *testing.T) {
 
 	first, err := rtps.Join(ctx, rtps.Config{DomainID: ephemeralDomain})
 	if err != nil {
-		t.Skipf("join ephemeral first: %v", err)
+		skipOrFatalBind(t, err, "join ephemeral first")
 	}
 	closeTransport(t, first)
 
 	second, err := rtps.Join(ctx, rtps.Config{DomainID: ephemeralDomain})
 	if err != nil {
-		t.Skipf("join ephemeral second: %v", err)
+		skipOrFatalBind(t, err, "join ephemeral second")
 	}
 	closeTransport(t, second)
 
@@ -235,7 +304,7 @@ func TestStandardVsEphemeralBinds(t *testing.T) {
 
 	joined, err := rtps.JoinStandard(ctx, standardDomain, standardParticipant)
 	if err != nil {
-		t.Skipf("join standard: %v", err)
+		skipOrFatalBind(t, err, "join standard")
 	}
 	closeTransport(t, joined)
 
@@ -288,7 +357,7 @@ func TestDialUnicastProbesFirstFreeSlot(t *testing.T) {
 	for i := range dials {
 		c, err := rtps.DialUnicast(ctx, domain)
 		if err != nil {
-			t.Skipf("dial %d: %v", i, err)
+			skipOrFatalBind(t, err, fmt.Sprintf("dial %d", i))
 		}
 		conns = append(conns, c)
 		t.Cleanup(func() {
@@ -438,7 +507,7 @@ func TestBootstrapPortsProbeBothMetaUser(t *testing.T) {
 	ctx := context.Background()
 	live, err := rtps.DialUnicast(ctx, liveDomain)
 	if err != nil {
-		t.Skipf("dial live: %v", err)
+		skipOrFatalBind(t, err, "dial live")
 	}
 	defer func() {
 		err := live.Close()
@@ -681,7 +750,7 @@ func TestBootstrapLivePatchAndProbe(t *testing.T) {
 	ctx := context.Background()
 	probe, err := rtps.DialUnicast(ctx, domain)
 	if err != nil {
-		t.Skipf("dial probe: %v", err)
+		skipOrFatalBind(t, err, "dial probe")
 	}
 	defer func() {
 		err := probe.Close()
@@ -700,7 +769,7 @@ func TestBootstrapLivePatchAndProbe(t *testing.T) {
 	}
 	metaConn, err := net.ListenUDP("udp4", metaAddr)
 	if err != nil {
-		t.Skipf("listen meta %d: %v", metaPort, err)
+		skipOrFatalBind(t, err, fmt.Sprintf("listen meta %d", metaPort))
 	}
 	defer func() {
 		err := metaConn.Close()
@@ -871,12 +940,12 @@ func TestEADDRINUSEAvoidedViaWildcardProbe(t *testing.T) {
 	const reuseDomain uint32 = 53
 	firstMC, err := rtps.JoinMulticast(ctx, reuseDomain)
 	if err != nil {
-		t.Skipf("join multicast first domain %d: %v", reuseDomain, err)
+		skipOrFatalBind(t, err, fmt.Sprintf("join multicast first domain %d", reuseDomain))
 	}
 	closeMulticast(t, firstMC)
 	secondMC, err := rtps.JoinMulticast(ctx, reuseDomain)
 	if err != nil {
-		t.Skipf("join multicast second domain %d: %v", reuseDomain, err)
+		skipOrFatalBind(t, err, fmt.Sprintf("join multicast second domain %d", reuseDomain))
 	}
 	closeMulticast(t, secondMC)
 	wantMC, err := rtps.MetatrafficMulticastPort(reuseDomain)
@@ -904,12 +973,12 @@ func TestEADDRINUSEAvoidedViaWildcardProbe(t *testing.T) {
 	const probeDomain uint32 = 54
 	firstUni, err := rtps.DialUnicast(ctx, probeDomain)
 	if err != nil {
-		t.Skipf("dial first: %v", err)
+		skipOrFatalBind(t, err, "dial first")
 	}
 	closeUnicast(t, firstUni)
 	secondUni, err := rtps.DialUnicast(ctx, probeDomain)
 	if err != nil {
-		t.Skipf("dial second: %v", err)
+		skipOrFatalBind(t, err, "dial second")
 	}
 	closeUnicast(t, secondUni)
 	if firstUni.LocalPort() == secondUni.LocalPort() {
@@ -945,7 +1014,7 @@ func TestEADDRINUSEAvoidedViaWildcardProbe(t *testing.T) {
 	for i := range 3 {
 		s, err := rtps.DialMulticastSender(senderDomain)
 		if err != nil {
-			t.Skipf("dial sender %d: %v", i, err)
+			skipOrFatalBind(t, err, fmt.Sprintf("dial sender %d", i))
 		}
 		senders = append(senders, s)
 		t.Cleanup(func() {

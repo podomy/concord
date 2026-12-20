@@ -19,8 +19,11 @@ import (
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/geo"
+	"github.com/podomy/concord/internal/journalview"
+	"github.com/podomy/concord/internal/kvstore"
 	"github.com/podomy/concord/internal/node"
 	"github.com/podomy/concord/internal/peerdiscovery"
+	"github.com/podomy/concord/internal/workload"
 )
 
 // errFakeSource is the canned failure of the failing test resolver.
@@ -310,4 +313,67 @@ func startPositionedService(t *testing.T, lat, lon float64) (*peerdiscovery.Memb
 		t.Fatalf("members = %d, want 1", len(members))
 	}
 	return svc, sampler
+}
+
+// fakeLiveSyncer is a syncerIface stub capturing SetLiveView calls
+// so the runtime wiring test can assert the live view is installed
+// during setup without a mesh.
+type fakeLiveSyncer struct {
+	liveFunc func() []workload.Spec
+	setCalls int
+}
+
+// Ensure is a no-op stub.
+func (f *fakeLiveSyncer) Ensure(_ context.Context, _ []string) error { return nil }
+
+// Run is a no-op stub.
+func (f *fakeLiveSyncer) Run(_ context.Context) {}
+
+// AttachCursorStore is a no-op stub.
+func (f *fakeLiveSyncer) AttachCursorStore(_ *kvstore.KVStore) {}
+
+// SetLiveView captures the installed live view func.
+func (f *fakeLiveSyncer) SetLiveView(fn func() []workload.Spec) {
+	f.liveFunc = fn
+	f.setCalls++
+}
+
+// applyLiveView installs a live snapshot func backed by the
+// workloads view, so the blob syncer prunes tombstoned or gone
+// wanted digests each tick in production. A nil view installs a
+// nil func (pruning disabled) and a nil syncer is a no-op.
+func TestApplyLiveViewWiresWorkloads(t *testing.T) {
+	t.Parallel()
+
+	kv, err := kvstore.OpenDBPath(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open db path: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := kv.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+	})
+	workloads := journalview.NewWorkloads(kv)
+
+	fake := &fakeLiveSyncer{}
+	applyLiveView(context.Background(), fake, workloads)
+	if fake.setCalls != 1 {
+		t.Fatalf("SetLiveView calls = %d, want 1", fake.setCalls)
+	}
+	if fake.liveFunc == nil {
+		t.Fatal("SetLiveView installed a nil func for a live workloads view")
+	}
+	if specs := fake.liveFunc(); len(specs) != 0 {
+		t.Fatalf("live specs = %v, want empty for a fresh workloads view", specs)
+	}
+
+	// Nil view disables pruning through the setter.
+	applyLiveView(context.Background(), fake, nil)
+	if fake.setCalls != 2 || fake.liveFunc != nil {
+		t.Fatalf("nil view: calls = %d func nil = %v, want 2 calls and nil func", fake.setCalls, fake.liveFunc == nil)
+	}
+
+	// Nil syncer is a no-op, not a panic.
+	applyLiveView(context.Background(), nil, workloads)
 }

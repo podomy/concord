@@ -9,12 +9,36 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/clock"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/journalview"
 	"github.com/podomy/concord/internal/peerdiscovery"
 	"github.com/podomy/concord/internal/workload"
 )
+
+// expireEvictionWall backdates the global eviction wall stamp past
+// its window, modeling at least one wall second passing. Simulated
+// tick advancement (advanceEvictTick) does not move wall time, so
+// tests that advance many ticks in milliseconds expire the stamp
+// explicitly wherever production's 1s ticker would have let the next
+// eviction through.
+func expireEvictionWall(t *testing.T) {
+	t.Helper()
+	evictTracker.Lock()
+	defer evictTracker.Unlock()
+	evictTracker.lastEvictionWall = clock.Now().Add(-2 * evictionWallWindow)
+}
+
+// resetEvictionWall clears the global eviction wall stamp, as at
+// process start. Used by the wall-rate test to isolate itself from
+// evictions earlier tests recorded.
+func resetEvictionWall(t *testing.T) {
+	t.Helper()
+	evictTracker.Lock()
+	defer evictTracker.Unlock()
+	evictTracker.lastEvictionWall = time.Time{}
+}
 
 // seedEvictionWave writes two assigned best-effort occupants plus two
 // unassigned guaranteed arrivals on a node too full for any of them.
@@ -196,6 +220,9 @@ func TestTryPreemptSkipsCooldownVictim(t *testing.T) {
 	if !onEvictCooldown(victim.ID) {
 		t.Fatal("expected victim on cooldown right after eviction")
 	}
+	// Expire the wall stamp (recordEviction set it) so only the
+	// cooldown can block the preemption below.
+	expireEvictionWall(t)
 	rec := &recordingJournal{}
 	if tryPreempt(t.Context(), logger, rec, views, nodeID, []peerdiscovery.Node{node}, specs, map[uuid.UUID]uint64{}, 1) {
 		t.Fatal("preempted a victim on cooldown")
@@ -210,7 +237,66 @@ func TestTryPreemptSkipsCooldownVictim(t *testing.T) {
 	if onEvictCooldown(victim.ID) {
 		t.Fatal("cooldown did not expire after cooldown ticks")
 	}
+	// The direct tryPreempt bypasses runScheduler's wall expiry, and
+	// the simulated cooldown ticks above ran in milliseconds of wall
+	// time, so expire the stamp the way the 1s ticker would have.
+	expireEvictionWall(t)
 	if !tryPreempt(t.Context(), logger, rec, views, nodeID, []peerdiscovery.Node{node}, specs, map[uuid.UUID]uint64{}, 1) {
 		t.Fatal("expected preemption past the cooldown")
+	}
+}
+
+// Wakeup-driven runs (advanceTick=false) must not reset the eviction
+// budget: however many wake bursts land inside one wall second, at
+// most one eviction happens globally. Victims sit on different
+// nodes so per-node pacing cannot be the blocker. Not parallel: the
+// wall stamp is package-global.
+func TestScheduleWakeBurstsBoundedByEvictionWall(t *testing.T) {
+	resetEvictionWall(t)
+	t.Cleanup(func() { expireEvictionWall(t) })
+
+	nodeA := fullNode()
+	nodeB := fullNode()
+	view := newSchedulerWorkloads(t)
+	victimA := workload.Spec{ID: uuid.New(), Image: "x", AssignedNodeID: nodeA.ID, QoS: workload.QoSBestEffort, Resources: workload.Resources{MemoryMB: 800}}
+	victimB := workload.Spec{ID: uuid.New(), Image: "x", AssignedNodeID: nodeB.ID, QoS: workload.QoSBestEffort, Resources: workload.Resources{MemoryMB: 800}}
+	arrivalA := workload.Spec{ID: uuid.New(), Image: "x", QoS: workload.QoSGuaranteed, Resources: workload.Resources{MemoryMB: 800}}
+	arrivalB := workload.Spec{ID: uuid.New(), Image: "x", QoS: workload.QoSGuaranteed, Resources: workload.Resources{MemoryMB: 800}}
+	for _, spec := range []workload.Spec{victimA, victimB, arrivalA, arrivalB} {
+		seedSchedulerSpec(t, view, spec)
+	}
+
+	rec := &recordingJournal{}
+	leader := uuid.New()
+	wakeRun := func() {
+		t.Helper()
+		scheduleWorkloads(t.Context(), logs.NewTest(t), rec, view, fakeMemberSource{members: []peerdiscovery.Node{nodeA, nodeB}}, leader, []journalview.View{view}, false)
+	}
+
+	wakeRun()
+	if len(rec.events) != 1 {
+		t.Fatalf("events after first wake run = %d, want 1 eviction", len(rec.events))
+	}
+	// Same wall second: the burst's second run must not evict again,
+	// even though the other victim's node is not pacing-blocked.
+	wakeRun()
+	if len(rec.events) != 1 {
+		t.Fatalf("events after second wake run in same second = %d, want wall limiter to hold at 1", len(rec.events))
+	}
+	// Backdating the wall stamp (a wall second passing) re-allows
+	// preemption on the next wake run.
+	expireEvictionWall(t)
+	wakeRun()
+	if len(rec.events) != 2 {
+		t.Fatalf("events after wall expiry = %d, want second eviction", len(rec.events))
+	}
+	for _, victim := range []workload.Spec{victimA, victimB} {
+		got, err := view.Get(t.Context(), victim.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil || got.AssignedNodeID != uuid.Nil {
+			t.Fatalf("victim %s not evicted after wall expiry: %+v", victim.ID, got)
+		}
 	}
 }

@@ -366,17 +366,16 @@ func probeLaunchOrder(targets []healthTarget, beatSeq uint64) []int {
 	if len(rest) == 0 {
 		return order
 	}
-	// Rotate by one window per beat. Steps stay below len(rest) by
-	// construction (modulo), applied as repeated single rotations so
-	// no uint64-to-int conversion of the offset is needed.
+	// Rotate by one concurrency window per beat, as one slice
+	// re-index (copy the tail, then the head) instead of repeated
+	// single rotations. Steps stay below len(rest) by construction
+	// (modulo), so the uint64-to-int conversion back cannot overflow
+	// a target list that fit in memory.
 	n := uint64(len(rest))
-	steps := ((beatSeq % n) * (uint64(fastProbeConcurrency) % n)) % n
-	rotated := slices.Clone(rest)
-	for range steps {
-		first := rotated[0]
-		copy(rotated, rotated[1:])
-		rotated[len(rotated)-1] = first
-	}
+	steps := int(((beatSeq % n) * (uint64(fastProbeConcurrency) % n)) % n) //nolint:gosec // steps < n == len(rest) by the modulo above, so it always fits int
+	rotated := make([]int, 0, len(rest))
+	rotated = append(rotated, rest[steps:]...)
+	rotated = append(rotated, rest[:steps]...)
 	order = append(order, rotated...)
 	return order
 }

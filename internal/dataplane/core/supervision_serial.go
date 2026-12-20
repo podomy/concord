@@ -75,6 +75,15 @@ const (
 // run first, equal values follow attach order. Lifecycle callbacks may be nil
 // for no operation. Take performs at most one unit of work and reports
 // whether work was done; nil Take means no polled work.
+//
+// Lifecycle callbacks must be idempotent under retry after partial
+// failure: a failed Deactivate, Cleanup, or Shutdown round may leave
+// this entity already torn down while later entities still run, and a
+// following teardown retry or revival Configure/Activate may invoke
+// callbacks again on the already-torn-down entity. Bring-up callbacks
+// (Configure, Activate) likewise re-run only on torn-down entities
+// during revival, so they must tolerate being called on an entity that
+// a partial teardown already shut down, cleaned up, or deactivated.
 type SerialEntity struct {
 	// Name identifies the entity within the group.
 	Name string
@@ -381,16 +390,21 @@ func (g *SerialGroup) RegisterPreshutdown(fn func()) error {
 //
 // Success marks the group configured and clears the Shutdown done flag so a
 // later Shutdown runs again after bringup. The call is idempotent once
-// configured, and the idempotent path also clears every entity's shutdown
-// and teardown exclusion plus the group Shutdown flag: a failed Cleanup or
-// Shutdown round leaves the group configured with already-torn-down
-// entities excluded, and this successful Configure is what revives them
-// for a following Activate. Retrying the teardown without Configure
+// configured, except for revival: a failed Cleanup or Shutdown round
+// leaves the group configured with already-torn-down entities excluded,
+// and the idempotent path re-runs Configure only on entities still
+// flagged shutdown or teardown-failed, in attach order, clearing each
+// such flag only after its callback succeeds. Healthy entities get no
+// callback. A failing revival callback is an error and keeps that
+// entity's and later entities' flags intact for a retry, while entities
+// revived before it stay cleared, matching the per-entity clearing of
+// the full bring-up loop below. Retrying the teardown without Configure
 // leaves the flags intact, so already-torn-down entities stay excluded
 // from the restored delivery. A destroyed group and the first failing
-// callback are errors; the group stays unconfigured on failure. Each
-// successful entity Configure clears that entity's shutdown and teardown
-// exclusion, so a reconfigured entity delivers again after Activate.
+// callback are errors; the group stays unconfigured on failure of the
+// full loop. Each successful entity Configure clears that entity's
+// shutdown and teardown exclusion, so a reconfigured entity delivers
+// again after Activate.
 func (g *SerialGroup) Configure() error {
 	if g == nil {
 		return errors.New("core: serial group configure on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -401,13 +415,9 @@ func (g *SerialGroup) Configure() error {
 		return errors.New("core: serial group configure on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	if g.configured {
-		for _, entry := range g.entries {
-			entry.shutdown = false
-			entry.teardownFailed = false
-		}
-		g.shutdown = false
 		g.mu.Unlock()
-		return nil
+
+		return g.reviveConfigured()
 	}
 	entities := copySerialEntities(g.entries)
 	g.mu.Unlock()
@@ -435,15 +445,19 @@ func (g *SerialGroup) Configure() error {
 // Activate runs entity Activate forward in attach order.
 //
 // The group must be configured first. Success marks the group active and
-// SpinOnce starts delivering. The call is idempotent once active, and the
-// idempotent path also clears every entity's deactivated exclusion: a
-// failed Deactivate round restores group delivery with already-deactivated
-// entities excluded, and this successful Activate is what revives them
-// after Configure. Retrying the teardown without Activate leaves the
-// flags intact. A destroyed group and the first failing callback are
-// errors. Each successful entity Activate clears only that entity's
-// deactivated exclusion, so shutdown or teardown-failed entities stay
-// excluded until Configure revives them.
+// SpinOnce starts delivering. The call is idempotent once active, except
+// for revival: a failed Deactivate round restores group delivery with
+// already-deactivated entities excluded, and the idempotent path re-runs
+// Activate only on entities still flagged deactivated, in attach order,
+// clearing each flag only after its callback succeeds. Healthy entities
+// get no callback. A failing revival callback is an error and keeps that
+// entity's and later entities' flags intact for a retry, while entities
+// revived before it stay cleared, matching the per-entity clearing of
+// the full bring-up loop below. Retrying the teardown without Activate
+// leaves the flags intact. A destroyed group and the first failing
+// callback are errors. Each successful entity Activate clears only that
+// entity's deactivated exclusion, so shutdown or teardown-failed
+// entities stay excluded until Configure revives them.
 func (g *SerialGroup) Activate() error {
 	if g == nil {
 		return errors.New("core: serial group activate on nil group") //nolint:wrapcheck // new error, nothing to wrap
@@ -454,11 +468,9 @@ func (g *SerialGroup) Activate() error {
 		return errors.New("core: serial group activate on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	if g.active {
-		for _, entry := range g.entries {
-			entry.deactivated = false
-		}
 		g.mu.Unlock()
-		return nil
+
+		return g.reviveActivated()
 	}
 	if !g.configured {
 		g.mu.Unlock()
@@ -482,6 +494,123 @@ func (g *SerialGroup) Activate() error {
 		return errors.New("core: serial group activate on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	g.active = true
+	return nil
+}
+
+// reviveConfigured runs the idempotent Configure revival path for
+// an already configured group: snapshot shutdown or
+// teardown-failed entities under lock, revive them unlocked, then
+// clear the group Shutdown flag unless the group was destroyed
+// meanwhile.
+func (g *SerialGroup) reviveConfigured() error {
+	g.mu.Lock()
+
+	if g.destroyed {
+		g.mu.Unlock()
+
+		return errors.New("core: serial group configure on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	var revivals []SerialEntity
+
+	for _, entry := range g.entries {
+		if entry.shutdown || entry.teardownFailed {
+			revivals = append(revivals, entry.entity)
+		}
+	}
+	g.mu.Unlock()
+
+	err := g.reviveSerialConfigure(revivals)
+	if err != nil {
+		return err
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.destroyed {
+		return errors.New("core: serial group configure on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	g.shutdown = false
+
+	return nil
+}
+
+// reviveActivated runs the idempotent Activate revival path for an
+// already active group: snapshot deactivated entities under lock,
+// revive them unlocked, and report destroyed groups as errors.
+func (g *SerialGroup) reviveActivated() error {
+	g.mu.Lock()
+
+	if g.destroyed {
+		g.mu.Unlock()
+
+		return errors.New("core: serial group activate on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	var revivals []SerialEntity
+
+	for _, entry := range g.entries {
+		if entry.deactivated {
+			revivals = append(revivals, entry.entity)
+		}
+	}
+	g.mu.Unlock()
+
+	err := g.reviveSerialActivate(revivals)
+	if err != nil {
+		return err
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.destroyed {
+		return errors.New("core: serial group activate on destroyed group") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	return nil
+}
+
+// reviveSerialConfigure re-runs Configure on shutdown or
+// teardown-failed entities in attach order, clearing each entity's
+// shutdown and teardown exclusion only after its callback succeeds.
+// The first failing callback stops the revival and is the error;
+// entities already revived stay cleared.
+func (g *SerialGroup) reviveSerialConfigure(revivals []SerialEntity) error {
+	for i := range revivals {
+		err := callSerialCallback(revivals[i].Configure)
+		if err != nil {
+			return fmt.Errorf("core: serial group configure entity %q: %w", revivals[i].Name, err)
+		}
+
+		g.markSerialLifecycle(revivals[i].Name, func(entry *serialEntry) {
+			entry.shutdown = false
+			entry.teardownFailed = false
+		})
+	}
+
+	return nil
+}
+
+// reviveSerialActivate re-runs Activate on deactivated entities in
+// attach order, clearing each entity's deactivated exclusion only
+// after its callback succeeds. The first failing callback stops
+// the revival and is the error; entities already revived stay
+// cleared.
+func (g *SerialGroup) reviveSerialActivate(revivals []SerialEntity) error {
+	for i := range revivals {
+		err := callSerialCallback(revivals[i].Activate)
+		if err != nil {
+			return fmt.Errorf("core: serial group activate entity %q: %w", revivals[i].Name, err)
+		}
+
+		g.markSerialLifecycle(revivals[i].Name, func(entry *serialEntry) {
+			entry.deactivated = false
+		})
+	}
+
 	return nil
 }
 

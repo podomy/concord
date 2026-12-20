@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/clock"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/journal"
@@ -156,7 +157,11 @@ func scheduleWorkloads(
 	// before gossip workload counts catch up, and a zero seed per
 	// call piled each wakeup's placements onto the same gossip
 	// winner. The ledger credits earlier calls' placements until
-	// gossip reflects them or the ledger decays.
+	// gossip reflects them or the ledger decays. The one budget
+	// wake bursts cannot reset is the global eviction wall rate
+	// (see evictionWallLimited): wakeup runs still evict at most
+	// once per wall second across the whole scheduler, however many
+	// bursts arrive inside it.
 	reserved := make(map[uuid.UUID]uint64)
 	counts, seededExtra := seedAssignmentCounts(members)
 	evictions := 0
@@ -239,7 +244,7 @@ func seedAssignmentCounts(members []peerdiscovery.Node) (map[uuid.UUID]int, map[
 // stamp moves only when this call changed the node's credit, so
 // idle ticks do not keep stale credits alive past
 // assignmentLedgerWindow.
-func persistAssignmentCounts(members []peerdiscovery.Node, counts map[uuid.UUID]int, seededExtra map[uuid.UUID]int) {
+func persistAssignmentCounts(members []peerdiscovery.Node, counts, seededExtra map[uuid.UUID]int) {
 	assignmentLedger.Lock()
 	defer assignmentLedger.Unlock()
 	for _, member := range members {
@@ -422,11 +427,21 @@ const evictCooldownTicks = 15
 // pacing stamps by victim node ID, so parallel unit tests with fresh IDs
 // never interfere. All access holds the mutex; scheduleWorkloads runs
 // single-threaded.
+// evictionWallWindow caps global evictions to one per wall second,
+// across every scheduleWorkloads call. The per-call budget and the
+// per-tick pacing clock both reset or stall under wakeup bursts
+// (advanceTick false never advances pacing), so without a wall bound
+// a burst of journal applies could evict once per wakeup. The wall
+// stamp lives on the tracker and is set by every successful
+// eviction; simulated tick advancement in tests does not move it.
+const evictionWallWindow = time.Second
+
 var evictTracker = struct {
 	sync.Mutex
-	tick       uint64
-	last       map[uuid.UUID]uint64
-	lastByNode map[uuid.UUID]uint64
+	tick             uint64
+	last             map[uuid.UUID]uint64
+	lastByNode       map[uuid.UUID]uint64
+	lastEvictionWall time.Time
 }{last: make(map[uuid.UUID]uint64), lastByNode: make(map[uuid.UUID]uint64)}
 
 // advanceEvictTick moves the scheduler clock one tick and prunes expired
@@ -471,6 +486,20 @@ func recordEviction(id, nodeID uuid.UUID) {
 	defer evictTracker.Unlock()
 	evictTracker.last[id] = evictTracker.tick
 	evictTracker.lastByNode[nodeID] = evictTracker.tick
+	evictTracker.lastEvictionWall = clock.Now()
+}
+
+// evictionWallLimited reports whether a successful eviction landed
+// inside the global wall window, so this call must skip preemption
+// entirely. A zero stamp (no eviction yet this process) never
+// limits.
+func evictionWallLimited() bool {
+	evictTracker.Lock()
+	defer evictTracker.Unlock()
+	if evictTracker.lastEvictionWall.IsZero() {
+		return false
+	}
+	return clock.Now().Sub(evictTracker.lastEvictionWall) < evictionWallWindow
 }
 
 // tryPreempt displaces one lower-class running workload to make room for
@@ -497,6 +526,13 @@ func tryPreempt(
 ) bool {
 	arrival := &specs[i]
 	if arrival.Resources.MemoryMB <= 0 {
+		return false
+	}
+
+	// Global wall rate: at most one successful eviction per wall
+	// second across every call, wakeup bursts included. The stamp
+	// is set only on a successful recordEviction below.
+	if evictionWallLimited() {
 		return false
 	}
 
