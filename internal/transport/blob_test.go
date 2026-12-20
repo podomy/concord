@@ -59,26 +59,44 @@ func TestNewBlobClientBoundedTransport(t *testing.T) {
 	}
 }
 
-// blobFetchContext keeps the 30s cap for small fetches but gives
-// whole-blob fetches no internal deadline: the caller context
-// governs the stream (the transport header timeout bounds a peer
-// that never answers).
-func TestBlobFetchContextLargeHasNoDeadline(t *testing.T) {
+// blobFetchContext keeps the 30s cap for small fetches. Whole-blob
+// fetches get the 10m internal ceiling only when the caller's
+// context carries no deadline; a caller deadline (a 30s tick) stays
+// authoritative and is inherited unchanged.
+func TestBlobFetchContextLargeDeadline(t *testing.T) {
 	t.Parallel()
 
 	largeCtx, largeCancel := blobFetchContext(context.Background(), maxBlobFetchBytes)
 	defer largeCancel()
-	if deadline, ok := largeCtx.Deadline(); ok {
-		t.Fatalf("large fetch deadline = %v, want none (caller context governs)", deadline)
+	deadline, ok := largeCtx.Deadline()
+	if !ok {
+		t.Fatal("large fetch on a deadline-free context has no deadline, want the 10m ceiling")
+	}
+	until := time.Until(deadline)
+	if until <= 9*time.Minute || until > blobLargeFetchTimeout {
+		t.Fatalf("large fetch deadline in %v, want about 10m", until)
+	}
+
+	parentDeadline := time.Now().Add(30 * time.Second)
+	parent, parentCancel := context.WithDeadline(context.Background(), parentDeadline)
+	defer parentCancel()
+	tickedCtx, tickedCancel := blobFetchContext(parent, maxBlobFetchBytes)
+	defer tickedCancel()
+	deadline, ok = tickedCtx.Deadline()
+	if !ok {
+		t.Fatal("large fetch under a tick context has no deadline, want the caller's deadline")
+	}
+	if !deadline.Equal(parentDeadline) {
+		t.Fatalf("large fetch deadline = %v, want the caller deadline %v (earliest wins)", deadline, parentDeadline)
 	}
 
 	smallCtx, smallCancel := blobFetchContext(context.Background(), 1<<20)
 	defer smallCancel()
-	deadline, ok := smallCtx.Deadline()
+	deadline, ok = smallCtx.Deadline()
 	if !ok {
 		t.Fatal("small fetch has no deadline, want the 30s cap")
 	}
-	until := time.Until(deadline)
+	until = time.Until(deadline)
 	if until <= 25*time.Second || until > 30*time.Second {
 		t.Fatalf("small fetch deadline in %v, want about 30s", until)
 	}

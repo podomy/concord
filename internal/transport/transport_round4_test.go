@@ -136,6 +136,31 @@ func TestServeSyncDropsBadEvents(t *testing.T) {
 	}
 }
 
+// serveSyncPage with a nil logger (the postSync path) must not panic
+// on the dropped-events Warn or the invalid-page Error: it substitutes
+// a Nop logger at entry.
+func TestServeSyncPageNilLogger(t *testing.T) {
+	dir := t.TempDir()
+	good := testEvent("good")
+	bad := testEvent("bad")
+	bad.Type = ""
+	writeEnvJournal(t, dir, good, bad)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, SyncPath, strings.NewReader(`{"cursor":"","limit":10}`))
+	rec := httptest.NewRecorder()
+	serveSyncPage(rec, req, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var resp SyncResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Events) != 1 || resp.Events[0].ID != good.ID {
+		t.Fatalf("got %d events, want [good]", len(resp.Events))
+	}
+}
+
 // An all-dropped page echoes the request cursor so the client reads
 // nothing-new instead of a foreign id.
 func TestServeSyncAllBadEchoesCursor(t *testing.T) {
@@ -340,16 +365,22 @@ func TestLoadSyncPageUnknownUUIDSingleOpen(t *testing.T) {
 	}
 }
 
-// Repeat full scans for one cursor are throttled; a denied scan serves an
-// empty echo, while the empty cursor always passes.
-func TestFullScanGateThrottlesRepeats(t *testing.T) {
+// allow is a peek only: it never stamps, so repeats stay allowed
+// until a scan actually runs and calls stamp (see
+// TestFullScanGateFailedOpenDoesNotStamp for the failed-open path
+// that must leave the slot unburned).
+func TestScanGatePeekThenStamp(t *testing.T) {
 	now := time.Now()
 	g := newScanGate(time.Minute, func() time.Time { return now })
 	if !g.allow("c1") {
 		t.Fatal("first scan denied")
 	}
+	if !g.allow("c1") {
+		t.Fatal("peek-only allow stamped the gate, want repeats peekable until a scan stamps")
+	}
+	g.stamp()
 	if g.allow("c1") {
-		t.Fatal("repeat scan allowed within interval")
+		t.Fatal("repeat scan allowed within interval after stamp")
 	}
 	if g.allow("c2") {
 		t.Fatal("fresh cursor allowed within global interval")
@@ -358,7 +389,16 @@ func TestFullScanGateThrottlesRepeats(t *testing.T) {
 	if !g.allow("c2") {
 		t.Fatal("scan denied after interval")
 	}
+	g.stamp()
+	if g.allow("c2") {
+		t.Fatal("scan allowed right after restamp")
+	}
+}
 
+// Repeat full scans for one cursor are throttled end to end through
+// loadSyncPage: the first unknown-cursor scan runs and stamps, the
+// repeat serves an empty echo, and the empty cursor always passes.
+func TestFullScanGateThrottlesRepeats(t *testing.T) {
 	prev := fullScanGate
 	fullScanGate = newScanGate(time.Hour, time.Now)
 	t.Cleanup(func() { fullScanGate = prev })
@@ -429,6 +469,49 @@ func TestLoadSyncPageDeniedScanDoesNotOpenReader(t *testing.T) {
 	}
 	if opens != 1 {
 		t.Fatalf("denied scan opened the journal: opens = %d, want still 1 (gate before open)", opens)
+	}
+}
+
+// A gated scan whose journal open fails must not burn the interval
+// slot: allow is peek-only and the stamp lands only when a scan
+// actually runs on an opened reader, so the next honest request still
+// scans (and stamps then, throttling the repeat after it).
+func TestFullScanGateFailedOpenDoesNotStamp(t *testing.T) {
+	prevGate := fullScanGate
+	fullScanGate = newScanGate(time.Hour, time.Now)
+	t.Cleanup(func() { fullScanGate = prevGate })
+
+	dir := t.TempDir()
+	e1 := testEvent("a")
+	writeEnvJournal(t, dir, e1)
+
+	prevOpen := openJournalReader
+	openJournalReader = func() (*journalreader.JSONLReader, error) {
+		return nil, errors.New("open boom")
+	}
+	t.Cleanup(func() { openJournalReader = prevOpen })
+
+	unknown := uuid.New().String()
+	_, _, err := loadSyncPage(context.Background(), nil, unknown, 10)
+	if err == nil {
+		t.Fatal("load with failing journal open succeeded, want error")
+	}
+
+	openJournalReader = prevOpen
+	got, _, err := loadSyncPage(context.Background(), nil, unknown, 10)
+	if err != nil {
+		t.Fatalf("load after failed open: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != e1.ID {
+		t.Fatalf("load after failed open got %d events, want the from-start page (slot unburned)", len(got))
+	}
+
+	got2, next2, err := loadSyncPage(context.Background(), nil, unknown, 10)
+	if err != nil {
+		t.Fatalf("throttled load: %v", err)
+	}
+	if len(got2) != 0 || next2 != unknown {
+		t.Fatalf("load after stamped scan = len %d next %q, want empty echo", len(got2), next2)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,13 @@ import (
 // pooledTestServer starts a one-peer sync server for client pool tests
 // and returns the client-facing address, accept counter, and expect.
 func pooledTestServer(t *testing.T, fx handshakeFixture) (netip.AddrPort, *atomic.Int32, Peer, *Client) {
+	t.Helper()
+	return pooledTestServerWithDelay(t, fx, 0)
+}
+
+// pooledTestServerWithDelay is pooledTestServer with a per-request
+// handler delay, so concurrent Syncs genuinely overlap in flight.
+func pooledTestServerWithDelay(t *testing.T, fx handshakeFixture, delay time.Duration) (netip.AddrPort, *atomic.Int32, Peer, *Client) {
 	t.Helper()
 	caCert, err := LoadCACert(fx.caFile)
 	if err != nil {
@@ -48,6 +56,16 @@ func pooledTestServer(t *testing.T, fx handshakeFixture) (netip.AddrPort, *atomi
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+SyncPath, func(w http.ResponseWriter, r *http.Request) {
 		serveSyncPage(w, r, nil, logs.NewNop())
+		if delay > 0 {
+			// Delay after the page is served: the response sits in
+			// the server buffer unflushed while the client still
+			// waits, so concurrent requests genuinely overlap in
+			// flight. Delaying before or during the body read
+			// instead races the server's background read on a
+			// reused Noise conn and cancels the request context
+			// before the journal read.
+			time.Sleep(delay)
+		}
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -354,6 +372,52 @@ func awaitSession(t *testing.T, out <-chan sessionOutcome, what string) sessionO
 	}
 }
 
+// awaitDialStarted waits for a dial fake to signal that its first
+// dial is genuinely in flight, or fails on timeout.
+func awaitDialStarted(t *testing.T, started <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s dial never started", what)
+	}
+}
+
+// countGoroutinesInFrame returns how many goroutines have frame in
+// their stack. It backs the parked-waiter waits below: session
+// waiters have no fake-visible signal, so a parked waiter is
+// observable only as a goroutine blocked in waitSessionCall.
+func countGoroutinesInFrame(frame string) int {
+	size := 64 << 10
+	for {
+		buf := make([]byte, size)
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), frame)
+		}
+		size *= 2
+	}
+}
+
+// awaitSessionsParked polls goroutine stacks until at least want
+// goroutines are blocked waiting on an in-flight session call.
+// While the dial fake's release gate is closed a waiter in
+// waitSessionCall cannot leave that frame, so reaching want proves
+// every waiter claimed the leader's call before the gate opens -
+// no sleep-establishment. The stack count is process-global, so
+// callers must not run with t.Parallel.
+func awaitSessionsParked(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := countGoroutinesInFrame("waitSessionCall"); got >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("session waiters parked in waitSessionCall = %d, want at least %d", countGoroutinesInFrame("waitSessionCall"), want)
+}
+
 // testPeerExpect builds one expected peer with a fixed public key.
 func testPeerExpect(id uuid.UUID) Peer {
 	return Peer{ID: id, Pub: bytes.Repeat([]byte{0x09}, 32)}
@@ -370,14 +434,14 @@ func TestSessionSingleflightSamePeerDialsOnce(t *testing.T) {
 
 	const callers = 4
 	leader := acquireAsync(client, context.Background(), addr, expect)
-	<-fake.started
+	awaitDialStarted(t, fake.started, "leader")
 	waiters := make([]<-chan sessionOutcome, 0, callers-1)
 	for range callers - 1 {
 		waiters = append(waiters, acquireAsync(client, context.Background(), addr, expect))
 	}
-	// Give the waiters time to park on the in-flight call before the
-	// dial completes; the fake blocks on release either way.
-	time.Sleep(250 * time.Millisecond)
+	// Wait until every waiter is parked on the in-flight call
+	// before the dial completes; the fake blocks on release either way.
+	awaitSessionsParked(t, callers-1)
 	close(fake.release)
 
 	first := awaitSession(t, leader, "leader")
@@ -417,11 +481,11 @@ func TestSessionSingleflightWaiterCtxCancel(t *testing.T) {
 	addr := netip.MustParseAddrPort("192.0.2.1:8443")
 
 	leader := acquireAsync(client, context.Background(), addr, expect)
-	<-fake.started
+	awaitDialStarted(t, fake.started, "leader")
 
 	waiterCtx, cancel := context.WithCancel(context.Background())
 	waiter := acquireAsync(client, waiterCtx, addr, expect)
-	time.Sleep(150 * time.Millisecond)
+	awaitSessionsParked(t, 1)
 	cancel()
 
 	gotWaiter := awaitSession(t, waiter, "cancelled waiter")
@@ -467,9 +531,9 @@ func TestSessionSingleflightLeaderErrorShared(t *testing.T) {
 	addr := netip.MustParseAddrPort("192.0.2.1:8443")
 
 	leader := acquireAsync(client, context.Background(), addr, expect)
-	<-started
+	awaitDialStarted(t, started, "leader")
 	waiter := acquireAsync(client, context.Background(), addr, expect)
-	time.Sleep(150 * time.Millisecond)
+	awaitSessionsParked(t, 1)
 	close(release)
 
 	gotLeader := awaitSession(t, leader, "leader")
@@ -555,6 +619,91 @@ func TestReplacementDoesNotCloseHeldSession(t *testing.T) {
 	assertSessionClosed(t, second, false, "healthy pooled session on release")
 }
 
+// syncOutcome carries one concurrent Sync result.
+type syncOutcome struct {
+	resp SyncResponse
+	err  error
+}
+
+// runConcurrentSyncs launches callers Syncs behind a shared start
+// barrier so they genuinely overlap, and returns their outcomes on a
+// channel closed once all complete.
+func runConcurrentSyncs(client *Client, addr netip.AddrPort, expect Peer, callers int) <-chan syncOutcome {
+	outcomes := make(chan syncOutcome, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			<-start
+			resp, serr := client.Sync(context.Background(), addr, expect, SyncRequest{Limit: 10})
+			outcomes <- syncOutcome{resp: resp, err: serr}
+		})
+	}
+	close(start)
+	go func() {
+		wg.Wait()
+		close(outcomes)
+	}()
+	return outcomes
+}
+
+// assertSyncMatchesBaseline fails unless one concurrent outcome
+// succeeded and matches the sequential baseline intact.
+func assertSyncMatchesBaseline(t *testing.T, got syncOutcome, baseline SyncResponse) {
+	t.Helper()
+	if got.err != nil {
+		t.Fatalf("concurrent sync: %v", got.err)
+	}
+	if got.resp.NextCursor != baseline.NextCursor || len(got.resp.Events) != len(baseline.Events) {
+		t.Fatalf("concurrent result = cursor %q with %d events, want baseline cursor %q with %d",
+			got.resp.NextCursor, len(got.resp.Events), baseline.NextCursor, len(baseline.Events))
+	}
+	for i := range baseline.Events {
+		if got.resp.Events[i].ID != baseline.Events[i].ID {
+			t.Fatalf("concurrent event %d = %s, want baseline %s (stream split?)", i, got.resp.Events[i].ID, baseline.Events[i].ID)
+		}
+	}
+}
+
+// Concurrent Syncs over one pooled session must serialize on the
+// single Noise conn instead of sharing it: the pooled transport caps
+// conns per host at 1, so a second request queues until the first
+// response completes. Before that cap, a concurrent request dialed
+// immediately, got the same *noiseConn back from DialContext, and split
+// one decrypted stream between two persistConns. All concurrent
+// results must match the sequential baseline intact over one dial.
+func TestConcurrentSyncSerializesOnSingleConn(t *testing.T) {
+	fx := newHandshakeFixture(t)
+	addr, accepts, expect, client := pooledTestServerWithDelay(t, fx, 200*time.Millisecond)
+
+	dir := t.TempDir()
+	e1, e2 := testEvent("a"), testEvent("b")
+	writeEnvJournal(t, dir, e1, e2)
+
+	baseline, err := client.Sync(context.Background(), addr, expect, SyncRequest{Limit: 10})
+	if err != nil {
+		t.Fatalf("baseline sync: %v", err)
+	}
+	if len(baseline.Events) != 2 || baseline.Events[0].ID != e1.ID || baseline.Events[1].ID != e2.ID {
+		t.Fatalf("baseline = %d events, want [e1 e2]", len(baseline.Events))
+	}
+
+	sess := pooledSessionOf(t, client, expect)
+	if got := sess.transport.MaxConnsPerHost; got != 1 {
+		t.Fatalf("MaxConnsPerHost = %d, want 1 (one shared conn per session)", got)
+	}
+
+	const callers = 4
+	outcomes := runConcurrentSyncs(client, addr, expect, callers)
+
+	for got := range outcomes {
+		assertSyncMatchesBaseline(t, got, baseline)
+	}
+	if got := accepts.Load(); got != 1 {
+		t.Fatalf("accepted %d, want 1 shared dial for all concurrent syncs", got)
+	}
+}
+
 // The leader re-check after pooling (sessionStillPooled) must
 // reject a session replaced meanwhile and accept the current
 // pool entry, so the leader loops back instead of returning
@@ -586,4 +735,86 @@ func TestSessionStillPooledAfterReplacement(t *testing.T) {
 	}
 	client.release(first)
 	client.release(second)
+}
+
+// A leader whose dial fails because the leader's own context ended
+// must not cancel a waiter whose context is still live: the waiter
+// loops back, becomes the next leader, and succeeds on a second dial.
+// (Non-context leader errors stay shared verbatim; see
+// TestSessionSingleflightLeaderErrorShared.)
+func TestSessionWaiterRetriesAfterLeaderContextCancel(t *testing.T) {
+	init, _ := handshakePair(t)
+	var dials atomic.Int32
+	started := make(chan struct{})
+	var once sync.Once
+	client := NewClient(StaticKey{}, nil, func(uuid.UUID, uint64, []byte, []byte) error { return nil })
+	client.dialFn = func(ctx context.Context, _ netip.AddrPort, expect Peer) (*noiseConn, []byte, error) {
+		if dials.Add(1) == 1 {
+			once.Do(func() { close(started) })
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}
+		return init, EncodeParcel(expect.ID, 1, []byte("sig")), nil
+	}
+	expect := testPeerExpect(uuid.New())
+	addr := netip.MustParseAddrPort("192.0.2.1:8443")
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leader := acquireAsync(client, leaderCtx, addr, expect)
+	<-started
+	waiter := acquireAsync(client, context.Background(), addr, expect)
+	awaitSessionsParked(t, 1)
+	cancelLeader()
+
+	gotLeader := awaitSession(t, leader, "cancelled leader")
+	if !errors.Is(gotLeader.err, context.Canceled) || gotLeader.sess != nil {
+		t.Fatalf("leader = %+v, want context.Canceled and no session", gotLeader)
+	}
+	gotWaiter := awaitSession(t, waiter, "retrying waiter")
+	if gotWaiter.err != nil || gotWaiter.sess == nil {
+		t.Fatalf("waiter = %+v, want a session from its own retry dial", gotWaiter)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 (leader attempt plus waiter retry)", got)
+	}
+	client.release(gotWaiter.sess)
+}
+
+// A session that keeps being replaced the moment it pools must fail
+// after maxSessionReplaceAttempts leader iterations instead of
+// looping forever on a live context. The afterPoolHook seam (like
+// dialFn, tests only) rewrites the just-pooled pub and marks it
+// broken under sessMu on every install, so the leader's still-pooled
+// re-check deterministically mismatches each attempt. A goroutine
+// flipping the pool from outside races that re-check (the window
+// between install and re-check is two mutex acquisitions); the hook
+// runs inside it.
+func TestSessionRepeatedlyReplacedBounded(t *testing.T) {
+	fake := newFakeSessionDial(t, 2*maxSessionReplaceAttempts)
+	close(fake.release)
+	client := fakeDialClient(fake)
+	wrong := bytes.Repeat([]byte{0x07}, 32)
+	client.afterPoolHook = func(sess *pooledSession) {
+		client.sessMu.Lock()
+		copy(sess.pub[:], wrong)
+		sess.broken = true
+		client.sessMu.Unlock()
+	}
+	expect := testPeerExpect(uuid.New())
+	addr := netip.MustParseAddrPort("192.0.2.1:8443")
+
+	got := acquireAsync(client, context.Background(), addr, expect)
+	outcome := awaitSession(t, got, "repeatedly replaced session")
+
+	if gotSess := outcome.sess; gotSess != nil {
+		client.release(gotSess)
+		t.Fatalf("session = %+v, want nil after the replace bound", outcome)
+	}
+	if outcome.err == nil || !strings.Contains(outcome.err.Error(), "session repeatedly replaced for peer") {
+		t.Fatalf("err = %v, want repeatedly-replaced complaint", outcome.err)
+	}
+	if dials := fake.dials.Load(); dials != int32(maxSessionReplaceAttempts) {
+		t.Fatalf("dials = %d, want exactly %d (one per bounded attempt)", dials, maxSessionReplaceAttempts)
+	}
 }

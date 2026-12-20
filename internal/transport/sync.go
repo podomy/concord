@@ -83,6 +83,9 @@ func writeSyncLoadError(w http.ResponseWriter, logger *logs.Logger, cursor strin
 // all-dropped page echoes the request cursor so the client reads it as
 // nothing-new.
 func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, logger *logs.Logger) {
+	if logger == nil {
+		logger = logs.NewNop()
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB cap.
 
 	dec := json.NewDecoder(r.Body)
@@ -109,12 +112,9 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 	// cursor each time, bypassing the scan gate that only sees the
 	// normalized empty cursor. Fail closed with 400 instead; honest
 	// clients send empty or a UUID, so nothing legitimate breaks.
-	if req.Cursor != "" {
-		_, cerr := uuid.Parse(req.Cursor)
-		if cerr != nil {
-			http.Error(w, "bad cursor", http.StatusBadRequest)
-			return
-		}
+	if !syncCursorShapeOK(req.Cursor) {
+		http.Error(w, "bad cursor", http.StatusBadRequest)
+		return
 	}
 
 	limit := req.Limit
@@ -167,6 +167,17 @@ func serveSyncPage(w http.ResponseWriter, r *http.Request, index *offsetIndex, l
 	}
 }
 
+// syncCursorShapeOK reports whether cursor is empty or a UUID. A
+// non-UUID, non-empty cursor can never name an event, so the HTTP
+// layer rejects it before any scan-gate accounting sees it.
+func syncCursorShapeOK(cursor string) bool {
+	if cursor == "" {
+		return true
+	}
+	_, err := uuid.Parse(cursor)
+	return err == nil
+}
+
 // normalizeCursor maps a non-UUID cursor to from-start and canonicalizes
 // a valid one to parsed.String() form (lowercase, unbraced). A cursor that
 // is not a UUID can never match an event id, so serving from the start in
@@ -210,11 +221,14 @@ const scanGateWarnInterval = time.Minute
 // the denial Warn globally (see warnThrottled). The zero value is
 // not usable; build one with newScanGate. It is safe for concurrent use.
 type scanGate struct {
-	mu     sync.Mutex
-	last   time.Time
-	hasRun bool
+	mu sync.Mutex
+	// lastScanAt stamps the most recently completed-start full scan.
+	// It is only written by stamp, when a scan actually runs after
+	// its journal open succeeded; allow only peeks at it.
+	lastScanAt time.Time
+	hasRun     bool
 	// lastDenyLog stamps the most recent denial Warn; hasDenyLogged
-	// guards the zero value. Global by design, matching last/hasRun.
+	// guards the zero value. Global by design, matching lastScanAt/hasRun.
 	lastDenyLog   time.Time
 	hasDenyLogged bool
 	interval      time.Duration
@@ -227,24 +241,36 @@ func newScanGate(interval time.Duration, now func() time.Time) *scanGate {
 	return &scanGate{interval: interval, now: now}
 }
 
-// allow reports whether a full journal scan may proceed. The empty
-// cursor always passes: from-start is the honest bootstrap path, not
-// a miss. Other cursors pass once per interval process-wide; repeats
-// are denied until the interval lapses, and the caller serves an
-// empty echo instead.
+// allow reports whether a full journal scan may proceed. It is a
+// peek only: it never stamps lastScanAt. The empty cursor always
+// passes: from-start is the honest bootstrap path, not a miss. Other
+// cursors pass once per interval process-wide; repeats are denied
+// until the interval lapses, and the caller serves an empty echo
+// instead. The scan itself stamps via stamp once it actually runs
+// (after its journal open succeeds), so a failed open cannot burn
+// the interval slot for an honest cursor.
 func (g *scanGate) allow(cursor string) bool {
 	if cursor == "" {
 		return true
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := g.now()
-	if g.hasRun && now.Sub(g.last) < g.interval {
-		return false
+	if !g.hasRun {
+		return true
 	}
-	g.last = now
+	return g.now().Sub(g.lastScanAt) >= g.interval
+}
+
+// stamp records that a gated full scan actually ran. Callers invoke
+// it at the scan execution point, after the journal reader opened
+// successfully, never at gate-check time. It is safe for concurrent
+// use; concurrent gated scans that both peeked before either stamped
+// each stamp in turn, so the interval still throttles from the last.
+func (g *scanGate) stamp() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.lastScanAt = g.now()
 	g.hasRun = true
-	return true
 }
 
 // warnThrottled logs a scan denial at most once per
@@ -343,14 +369,16 @@ func loadSyncPage(ctx context.Context, index *offsetIndex, cursor string, limit 
 // rejects such cursors with 400 outright; this gate is defense in
 // depth for internal callers.
 //
-// The full-scan gate is consulted before the journal reader opens
-// whenever the request cannot be served by the offset index: a denied
-// scan never touches the journal file. The one exception is an index
-// probe miss on the indexed path, where the reader had to open to
-// verify the (stale) entry; the fallback scan on that handle is still
-// gated before it runs. Denials serve an empty echo (reading exactly
-// like an up-to-date peer, hence the rate-limited Warn that keeps
-// throttled peers distinguishable).
+// The full-scan gate is consulted (peek only) before the journal
+// reader opens whenever the request cannot be served by the offset
+// index: a denied scan never touches the journal file. The one
+// exception is an index probe miss on the indexed path, where the
+// reader had to open to verify the (stale) entry; the fallback scan
+// on that handle is still gated before it runs. The gate stamp lands
+// inside scanPageOnReader, after a successful open, so failed opens
+// and empty journals never burn the interval slot. Denials serve an
+// empty echo (reading exactly like an up-to-date peer, hence the
+// rate-limited Warn that keeps throttled peers distinguishable).
 func loadSyncPageLogged(ctx context.Context, index *offsetIndex, cursor string, limit int, logger *logs.Logger) ([]journal.Event, string, error) {
 	rawCursor := cursor
 	cursor = normalizeCursor(cursor)
@@ -363,7 +391,7 @@ func loadSyncPageLogged(ctx context.Context, index *offsetIndex, cursor string, 
 			fullScanGate.warnThrottled(logger, rawCursor)
 			return []journal.Event{}, cursor, nil
 		}
-		return loadSyncPageScan(ctx, index, cursor, limit)
+		return loadSyncPageScan(ctx, index, cursor, limit, rawCursor != "")
 	}
 
 	reader, empty, err := openSyncJournal()
@@ -383,12 +411,14 @@ func loadSyncPageLogged(ctx context.Context, index *offsetIndex, cursor string, 
 		return events, next, nil
 	}
 
-	// Index miss: the fallback full scan is gated before it runs.
+	// Index miss: the fallback full scan is gated (peek) before it
+	// runs; scanPageOnReader stamps once the scan actually runs on
+	// this already-open handle.
 	if !fullScanGate.allow(rawCursor) {
 		fullScanGate.warnThrottled(logger, rawCursor)
 		return []journal.Event{}, cursor, nil
 	}
-	return scanPageOnReader(ctx, reader, index, cursor, limit)
+	return scanPageOnReader(ctx, reader, index, cursor, limit, rawCursor != "")
 }
 
 // indexEntry peeks one offset-index entry without opening the reader.
@@ -401,8 +431,10 @@ func indexEntry(index *offsetIndex, cursor string) (int64, bool) {
 }
 
 // loadSyncPageScan opens the journal and serves one full-scan page on
-// it. The caller already passed the scan gate.
-func loadSyncPageScan(ctx context.Context, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
+// it. The caller already passed the scan gate peek; gated scans stamp
+// inside scanPageOnReader, after this open succeeds and the journal
+// is non-empty, so a failed open burns no interval slot.
+func loadSyncPageScan(ctx context.Context, index *offsetIndex, cursor string, limit int, gated bool) ([]journal.Event, string, error) {
 	reader, empty, err := openSyncJournal()
 	if err != nil {
 		return nil, "", err
@@ -411,13 +443,18 @@ func loadSyncPageScan(ctx context.Context, index *offsetIndex, cursor string, li
 		return []journal.Event{}, "", nil
 	}
 	defer func() { _ = reader.Close() }() //nolint:errcheck // best-effort
-	return scanPageOnReader(ctx, reader, index, cursor, limit)
+	return scanPageOnReader(ctx, reader, index, cursor, limit, gated)
 }
 
 // scanPageOnReader serves one full-scan page on an already open
 // reader, falling back to from-start on the same handle when a
-// non-empty cursor never appears.
-func scanPageOnReader(ctx context.Context, reader *journalreader.JSONLReader, index *offsetIndex, cursor string, limit int) ([]journal.Event, string, error) {
+// non-empty cursor never appears. A gated scan stamps the scan gate
+// here, at the execution point; from-start (non-gated) scans never
+// stamp, preserving the always-allowed bootstrap path.
+func scanPageOnReader(ctx context.Context, reader *journalreader.JSONLReader, index *offsetIndex, cursor string, limit int, gated bool) ([]journal.Event, string, error) {
+	if gated {
+		fullScanGate.stamp()
+	}
 	events, next, found, observed, err := readJournalPage(ctx, reader, cursor, limit)
 	if err != nil {
 		return nil, "", err
