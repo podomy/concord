@@ -5,6 +5,7 @@ package reconciler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -56,5 +57,40 @@ func TestScheduleWorkloadsSpreadsAcrossCallsWithStaleGossip(t *testing.T) {
 		if nodeID != want[i] {
 			t.Fatalf("placement %d landed on %s, want %s (all: %v)", i, nodeID, want[i], assigned)
 		}
+	}
+}
+
+// The ledger credit must not live forever: once gossip catches up
+// to seeded plus credit, or the credit outlives
+// assignmentLedgerWindow, seeding returns to fresh gossip counts.
+// Regression for stale credits biasing placement permanently.
+func TestSeedAssignmentCountsCaughtUpAndExpiryReset(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	stale := peerdiscovery.Node{ID: id, State: peerdiscovery.NodeStateAlive}
+	caughtUp := stale
+	caughtUp.Metadata = peerdiscovery.NodeMetadata{Workloads: 2}
+
+	persistAssignmentCounts([]peerdiscovery.Node{stale}, map[uuid.UUID]int{id: 2}, map[uuid.UUID]int{})
+
+	counts, _ := seedAssignmentCounts([]peerdiscovery.Node{stale})
+	if counts[id] != 2 {
+		t.Fatalf("stale gossip credit = %d, want 2", counts[id])
+	}
+
+	counts, _ = seedAssignmentCounts([]peerdiscovery.Node{caughtUp})
+	if counts[id] != 0 {
+		t.Fatalf("caught-up gossip credit = %d, want 0 (ledger reset)", counts[id])
+	}
+
+	persistAssignmentCounts([]peerdiscovery.Node{stale}, map[uuid.UUID]int{id: 2}, map[uuid.UUID]int{})
+	assignmentLedger.Lock()
+	assignmentLedger.stamp[id] = time.Now().Add(-assignmentLedgerWindow - time.Minute)
+	assignmentLedger.Unlock()
+
+	counts, _ = seedAssignmentCounts([]peerdiscovery.Node{stale})
+	if counts[id] != 0 {
+		t.Fatalf("expired credit = %d, want 0 (ledger reset)", counts[id])
 	}
 }
