@@ -61,12 +61,17 @@ const MaxManifestJSON = 16 << 20
 
 // Per-request fetch deadlines. Small requests (manifests, tags,
 // chunks) fail fast against trickling peers under a 30s timeout.
-// Whole-blob fetches carry no internal overall deadline: the
-// caller's context bounds the stream (see blobFetchContext), and
-// the transport's response-header timeout bounds a peer that never
-// answers. Callers pass tick contexts that can stall far longer
-// than the small bound.
+// Whole-blob fetches carry a 10m internal ceiling only when the
+// caller's context has no deadline of its own (see
+// blobFetchContext): a caller deadline (for example a 30s tick)
+// stays authoritative, and the transport's response-header timeout
+// bounds a peer that never answers.
 const blobSmallFetchTimeout = 30 * time.Second
+
+// blobLargeFetchTimeout caps one whole-blob fetch whose caller
+// context carries no deadline, so a stalled stream cannot hang on
+// the daemon lifetime context forever.
+const blobLargeFetchTimeout = 10 * time.Minute
 
 // MaxRawGet bounds one raw blob held fully in memory (32MB, matching
 // blob.Store GetRaw and maxRawBytes). Larger payloads must use
@@ -143,11 +148,12 @@ func PeerRegistryBase(addr netip.Addr, port int) string {
 // verified against its digest, so a tampering peer fails the fetch
 // instead of poisoning the store. The transport bounds connection
 // stalls (dial, TLS handshake, response headers), and the caller's
-// context bounds the whole call, so every call must pass a bounded
-// context (a tick or request scope, never a daemon lifetime). Breach
-// of that contract strands a fetch on a stalled peer up to
-// maxBlobFetchBytes; after response headers arrive, a mid-body stall
-// is bounded only by the caller context and the byte caps. There is
+// context bounds the whole call; callers should pass a bounded
+// context (a tick or request scope). A whole-blob fetch whose caller
+// context has no deadline still gets the internal 10m ceiling from
+// blobFetchContext, and small fetches always get 30s. After response
+// headers arrive, a mid-body stall is bounded by that governing
+// deadline and the byte caps. There is
 // deliberately no http.Client.Timeout: one overall value cannot fit
 // a 1 KiB manifest and a 32 GiB fetch at once, and an overall cap
 // would abort a healthy large-blob stream mid-body. The transport
@@ -229,15 +235,23 @@ func (c *BlobClient) FetchManifestTag(ctx context.Context, base, repo, tag strin
 }
 
 // blobFetchContext bounds one blob fetch: small requests fail fast
-// under blobSmallFetchTimeout, whole-blob fetches (maxBytes over
-// 64MiB) carry no internal deadline and run under the caller's
-// context alone. The transport's ResponseHeaderTimeout still bounds
-// a peer that never sends headers; a stall after headers is bounded
-// only by the caller context (and the byte cap), by design, so an
-// overall timeout never aborts a healthy large stream mid-body.
+// under blobSmallFetchTimeout. Whole-blob fetches (maxBytes over
+// 64MiB) run under the caller's context alone when that context
+// already carries a deadline (the earlier deadline wins naturally,
+// so a 30s tick stays a 30s bound); when the caller set no deadline,
+// an internal blobLargeFetchTimeout ceiling applies instead of
+// hanging on an unbounded context. The transport's
+// ResponseHeaderTimeout still bounds a peer that never sends
+// headers; a stall after headers is bounded by whichever deadline
+// governs (and the byte cap), by design, so the 10m ceiling never
+// aborts a healthy large stream that its caller already bounded.
 func blobFetchContext(ctx context.Context, maxBytes int64) (context.Context, context.CancelFunc) {
 	if maxBytes > 64<<20 {
-		return context.WithCancel(ctx)
+		_, hasDeadline := ctx.Deadline()
+		if hasDeadline {
+			return context.WithCancel(ctx)
+		}
+		return context.WithTimeout(ctx, blobLargeFetchTimeout)
 	}
 	return context.WithTimeout(ctx, blobSmallFetchTimeout)
 }

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -59,6 +60,12 @@ type Client struct {
 	// dialFn replaces the real network dial when set (tests only).
 	// Nil means the production dialHandshake path in dial.
 	dialFn func(ctx context.Context, peer netip.AddrPort, expect Peer) (*noiseConn, []byte, error)
+	// afterPoolHook runs in dialAndPool right after a fresh session is
+	// installed in the pool, before the leader's still-pooled re-check.
+	// Nil in production. Tests use it to deterministically replace the
+	// just-pooled session (the re-check window is otherwise too small
+	// for an external goroutine to hit reliably).
+	afterPoolHook func(sess *pooledSession)
 }
 
 // sessionCall is one in-flight dial for a peer. The leader fills sess
@@ -93,6 +100,15 @@ type pooledSession struct {
 // verification survives a key or generation change. Age is checked on
 // every Sync, so a quiet peer's session expires before its next page.
 const maxSessionAge = 60 * time.Second
+
+// maxSessionReplaceAttempts bounds how many times session() may dial a
+// fresh session only to find it replaced (or broken) before its
+// still-pooled re-check. Each mismatch loops back through sessionStep;
+// without this bound a peer whose pooled entry keeps flipping pub (key
+// rotation storm, concurrent acquirers with different keys) could spin
+// the leader forever on a live context. The bound is per session()
+// call: a later Sync starts counting again.
+const maxSessionReplaceAttempts = 4
 
 // sessionIdleTimeout closes a pooled transport idle past this bound,
 // below the server's 120s idle timeout so the client always hangs up
@@ -266,26 +282,34 @@ func (c *Client) newSyncRequest(ctx context.Context, peer netip.AddrPort, req Sy
 // lookups or dials to other peers. Concurrent callers for the same
 // peer wait on the leader's call (or their own context) and share its
 // result: one dial serves them all, and a failed dial reports the same
-// error to every waiter. On success waiters loop back and take a
-// normal pooled reference, re-checking key and age via sessionUsable,
-// so a session that was evicted or aged out the moment it pooled is
-// never resurrected. The leader re-checks the same way after pooling
-// (sessionStillPooled) and loops back instead of returning a session
-// that was replaced or broken meanwhile, releasing its reference
-// first. A replaced session with in-flight refs is marked broken by
+// error to every waiter. The one exception is a leader failure caused
+// by the leader's own context ending (Canceled or DeadlineExceeded):
+// a waiter whose context is still live loops back instead of taking
+// that foreign cancellation, becoming the next leader or waiting on a
+// fresh call. Non-context leader errors stay shared verbatim. On
+// success waiters loop back and take a normal pooled reference,
+// re-checking key and age via sessionUsable, so a session that was
+// evicted or aged out the moment it pooled is never resurrected. The
+// leader re-checks the same way after pooling (sessionStillPooled)
+// and loops back instead of returning a session that was replaced or
+// broken meanwhile, releasing its reference first; those replace
+// loops are bounded by maxSessionReplaceAttempts per call so a peer
+// flipping keys forever cannot spin a live-context caller. A replaced
+// session with in-flight refs is marked broken by
 // retireReplacedLocked and closed by its last releaser, never
 // underfoot; only an idle replacement closes immediately.
 func (c *Client) session(ctx context.Context, peer netip.AddrPort, expect Peer) (*pooledSession, error) {
 	key := expect.ID.String()
 	var pub [32]byte
 	copy(pub[:], expect.Pub)
+	replaces := 0
 	for {
 		sess, call, leader := c.sessionStep(key, pub)
 		if sess != nil {
 			return sess, nil
 		}
 		if !leader {
-			err := waitSessionCall(ctx, peer, call)
+			err := waitAsFollower(ctx, peer, call)
 			if err != nil {
 				return nil, err
 			}
@@ -300,17 +324,36 @@ func (c *Client) session(ctx context.Context, peer netip.AddrPort, expect Peer) 
 		// different key may have replaced this session the
 		// moment it pooled. Never hand back a stale session;
 		// release the leader reference and loop through
-		// sessionStep (bounded by the caller context).
+		// sessionStep, bounded by maxSessionReplaceAttempts
+		// and the caller context.
 		if c.sessionStillPooled(key, pub, sess) {
 			return sess, nil
 		}
-		c.release(sess)
-		err = ctx.Err()
-		if err != nil {
-			return nil, fmt.Errorf("session %s: %w", peer, err)
+		var rerr error
+		replaces, rerr = c.noteReplaced(ctx, peer, sess, replaces)
+		if rerr != nil {
+			return nil, rerr
 		}
 		continue
 	}
+}
+
+// noteReplaced releases the leader reference to a just-pooled session
+// that the still-pooled re-check rejected, counts the replacement,
+// and reports whether the caller may loop again: the replace bound
+// and the caller context both stop the loop (each returning an error
+// instead of looping).
+func (c *Client) noteReplaced(ctx context.Context, peer netip.AddrPort, sess *pooledSession, replaces int) (int, error) {
+	c.release(sess)
+	replaces++
+	if replaces >= maxSessionReplaceAttempts {
+		return replaces, fmt.Errorf("session repeatedly replaced for peer %s after %d attempts", peer, replaces)
+	}
+	err := ctx.Err()
+	if err != nil {
+		return replaces, fmt.Errorf("session %s: %w", peer, err)
+	}
+	return replaces, nil
 }
 
 // sessionStillPooled reports whether sess is still the pooled,
@@ -352,10 +395,30 @@ func (c *Client) sessionStep(key string, pub [32]byte) (sess *pooledSession, cal
 	return nil, call, true
 }
 
+// waitAsFollower waits on one leader call as a follower. Success and
+// a leader failure rooted in the leader's own context (while this
+// caller's context is still live) both return nil so the caller loops
+// back through sessionStep to take a pooled reference or its own turn
+// leading; the loop stays bounded by the caller's context, which
+// waitSessionCall and the leader dial re-check. Any other leader
+// error is returned verbatim, shared with every waiter.
+func waitAsFollower(ctx context.Context, peer netip.AddrPort, call *sessionCall) error {
+	err := waitSessionCall(ctx, peer, call)
+	if err == nil {
+		return nil
+	}
+	if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() == nil {
+		return nil
+	}
+	return err
+}
+
 // waitSessionCall blocks until the leader finishes or ctx ends. A
 // finished call with an error reports it (the leader's error is
-// shared verbatim with every waiter); success returns nil so the
-// waiter loops back for a pooled reference.
+// shared verbatim with every waiter, except that session() retries
+// context-caused leader errors for waiters whose own context is
+// still live); success returns nil so the waiter loops back for a
+// pooled reference.
 func waitSessionCall(ctx context.Context, peer netip.AddrPort, call *sessionCall) error {
 	select {
 	case <-ctx.Done():
@@ -406,10 +469,21 @@ func (c *Client) dialAndPool(ctx context.Context, peer netip.AddrPort, expect Pe
 		established: time.Now(),
 		refs:        1,
 	}
+	// MaxConnsPerHost must stay 1: DialContext returns the same single
+	// Noise conn for every dial, so an unbounded transport would let a
+	// second concurrent request dial immediately and wrap the same conn
+	// in a second persistConn, splitting one decrypted stream between
+	// two requests. At 1 the transport queues the second request until
+	// the first response completes and the conn goes idle, serializing
+	// round trips per session (correct for a single-conn session). The
+	// evict-and-retry path in Sync is unaffected: the failed attempt
+	// releases its reference before the retry dials a fresh session
+	// with its own transport.
 	sess.transport = &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return conn, nil
 		},
+		MaxConnsPerHost:     1,
 		MaxIdleConnsPerHost: 1,
 		IdleConnTimeout:     sessionIdleTimeout,
 	}
@@ -432,6 +506,9 @@ func (c *Client) dialAndPool(ctx context.Context, peer netip.AddrPort, expect Pe
 	}
 	c.sessions[key] = sess
 	c.sessMu.Unlock()
+	if c.afterPoolHook != nil {
+		c.afterPoolHook(sess)
+	}
 	return sess, nil
 }
 
