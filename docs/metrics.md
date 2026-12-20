@@ -29,7 +29,7 @@ Three beats share one goroutine, so nothing races and nothing locks:
 
   time ───────────────────────────────────────────────────▶
   fast  ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ sample + health (500ms)
-  slow  ▲                       ▲ reconcile + place (5s)
+  slow  ▲                       ▲ reconcile + place (1s, plus applies)
   trend ▲                       ▲ capture trends (5s)
 
 The beats divide the work: fast samples into memory and gossips the
