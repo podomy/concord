@@ -582,9 +582,11 @@ func TestReconcilerStopTimeoutNegativeDefaults(t *testing.T) {
 	}
 }
 
-// A dependency stall counts ticks and reports once at the threshold: one
-// warn plus one journal edge, never an auto-break. Later ticks stay quiet
-// until progress resets the count.
+// A dependency stall measures wall time and reports once at the
+// threshold: one warn plus one journal edge, never an auto-break.
+// Immediate repeat runs (wakeup bursts) do not age the wait; only
+// wall time since the wait began crosses it. Later runs stay quiet
+// until progress resets the wait.
 func TestNoteBlockedTickStallThreshold(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), DependsOn: []uuid.UUID{uuid.New()}}
 	blocked := newBlockedTracker()
@@ -592,22 +594,27 @@ func TestNoteBlockedTickStallThreshold(t *testing.T) {
 	logger := logs.NewTest(t)
 	nodeID := uuid.New()
 
-	for i := 1; i < blockedTickStallThreshold; i++ {
-		noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
+	noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
+	if blocked.since[spec.ID].IsZero() {
+		t.Fatal("wait start not recorded on first blocked run")
 	}
-	if blocked.counts[spec.ID] != blockedTickStallThreshold-1 {
-		t.Fatalf("blocked ticks = %d, want %d", blocked.counts[spec.ID], blockedTickStallThreshold-1)
+	// Many immediate runs are still inside the wall-time window: tick
+	// count alone never crosses it.
+	for range 70 {
+		noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
 	}
 	if len(rec.events) != 0 {
 		t.Fatalf("reported %d events before threshold, want 0", len(rec.events))
 	}
 
+	// Backdate the wait to exactly the threshold; the next run crosses.
+	blocked.since[spec.ID] = clock.Now().Add(-blockedStallThreshold)
 	noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
-	if blocked.counts[spec.ID] != blockedTickStallThreshold {
-		t.Fatalf("blocked ticks = %d, want %d", blocked.counts[spec.ID], blockedTickStallThreshold)
-	}
 	if len(rec.events) != 1 {
 		t.Fatalf("events = %d, want 1 stall edge", len(rec.events))
+	}
+	if !blocked.reported[spec.ID] {
+		t.Fatal("stall edge not marked reported after successful record")
 	}
 
 	noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
@@ -615,15 +622,15 @@ func TestNoteBlockedTickStallThreshold(t *testing.T) {
 		t.Fatalf("events = %d, want edge to stay at 1 past threshold", len(rec.events))
 	}
 
-	// A nil counter is a no-op for callers without dependency tracking.
+	// A nil tracker is a no-op for callers without dependency tracking.
 	noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, nil)
 	if len(rec.events) != 1 {
-		t.Fatalf("events = %d, want nil map to record nothing", len(rec.events))
+		t.Fatalf("events = %d, want nil tracker to record nothing", len(rec.events))
 	}
 }
 
-// Stall counters reset when dependencies resolve and prune with the view:
-// a removed workload never carries a stale count into a future same-ID spec.
+// Stall waits reset when dependencies resolve and prune with the view:
+// a removed workload never carries a stale wait into a future same-ID spec.
 func TestBlockedCountersResetAndPrune(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	stubStageFetch(t)
@@ -635,7 +642,7 @@ func TestBlockedCountersResetAndPrune(t *testing.T) {
 	writeSpecEvent(t, workloads, sub, uuid.Nil)
 	running[dep.ID] = &WorkloadEntry{Spec: dep}
 	blocked := newBlockedTracker()
-	blocked.counts[sub.ID] = 5
+	blocked.since[sub.ID] = clock.Now()
 
 	exitEvents := make(chan ExitEvent, 100)
 	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, blocked, exitEvents, nil, nil, nil, nil)
@@ -643,14 +650,14 @@ func TestBlockedCountersResetAndPrune(t *testing.T) {
 	if launcher.Calls() == 0 {
 		t.Fatal("dependent did not start once dependency ran")
 	}
-	if _, ok := blocked.counts[sub.ID]; ok {
-		t.Fatal("stall counter not reset on progress")
+	if _, ok := blocked.since[sub.ID]; ok {
+		t.Fatal("stall wait not reset on progress")
 	}
 
-	blocked.counts[uuid.New()] = blockedTickStallThreshold
+	blocked.since[uuid.New()] = clock.Now().Add(-blockedStallThreshold)
 	pruneBlocked(blocked, []workload.Spec{dep, sub})
-	if len(blocked.counts) != 0 {
-		t.Fatalf("stale counters not pruned: %v", blocked.counts)
+	if len(blocked.since) != 0 {
+		t.Fatalf("stale waits not pruned: %v", blocked.since)
 	}
 	pruneBlocked(nil, []workload.Spec{dep, sub})
 }

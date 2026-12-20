@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"sync"
 
 	"github.com/google/uuid"
@@ -79,6 +80,67 @@ func loadHintObserver() func(event journal.Event) {
 	return hintObserverFn
 }
 
+// applyObserverMu guards applyObserverFn the same way hintObserverMu
+// guards the hint observer.
+var applyObserverMu sync.RWMutex
+
+// applyObserverFn observes events after they are appended and applied to
+// every configured view, on both the local record path and the relay
+// apply path (RecordEventSilent and RecordEventsSilent). Firing happens
+// only after every view accepted the event, including the EventsByID
+// phase that applies last, so a failed apply in either phase signals
+// nothing and the reconciler slow tick remains the fallback. The batch
+// path fires once per successful batch, not once per event. The
+// reconciler uses it to wake its loop promptly when new specs or
+// assignments become visible, instead of waiting for the next slow
+// tick. It runs on the recording goroutine (a peersync pull goroutine
+// or a local submitter), so it must never block. Nil means no wakeups.
+var applyObserverFn func(event journal.Event)
+
+// SetApplyObserver installs the apply observer. A nil function disables
+// it. Call before background loops start; only one loop owns it.
+func SetApplyObserver(fn func(event journal.Event)) {
+	applyObserverMu.Lock()
+	defer applyObserverMu.Unlock()
+	applyObserverFn = fn
+}
+
+// ClearApplyObserver disables the apply observer. Call after the owning
+// loop drains.
+func ClearApplyObserver() {
+	applyObserverMu.Lock()
+	defer applyObserverMu.Unlock()
+	applyObserverFn = nil
+}
+
+// ClearApplyObserverIf disables the apply observer only if fn matches
+// the currently registered observer by code pointer
+// (reflect.ValueOf(fn).Pointer()). A loop clearing on exit uses it with
+// the func it installed, so it does not unconditionally clear a
+// different observer registered after it. A nil fn or a non-matching
+// current observer leaves the registration untouched.
+func ClearApplyObserverIf(fn func(event journal.Event)) {
+	if fn == nil {
+		return
+	}
+	applyObserverMu.Lock()
+	defer applyObserverMu.Unlock()
+	if applyObserverFn == nil {
+		return
+	}
+	if reflect.ValueOf(applyObserverFn).Pointer() == reflect.ValueOf(fn).Pointer() {
+		applyObserverFn = nil
+	}
+}
+
+// loadApplyObserver returns the installed apply observer without holding
+// the lock across the call. Nil means wakeups are disabled.
+func loadApplyObserver() func(event journal.Event) {
+	applyObserverMu.RLock()
+	defer applyObserverMu.RUnlock()
+	return applyObserverFn
+}
+
 // RecordEventSilent appends an event to the journal and applies it to every configured view.
 // Known-type payloads are shape-checked first so producer bugs fail loudly at
 // write time instead of diverging views silently. Unknown types always
@@ -124,6 +186,15 @@ func RecordEventSilent(ctx context.Context, j journal.Journal, views []View, eve
 	}
 	if applyErr != nil {
 		return fmt.Errorf("apply event to views: %w", applyErr)
+	}
+
+	// Views now reflect this event in both phases. Notify the apply
+	// observer (the reconciler wakeup) only now; a failed apply in
+	// either phase signals nothing. No lock is held here and the
+	// observer must not block.
+	fn := loadApplyObserver()
+	if fn != nil {
+		fn(event)
 	}
 
 	return nil
@@ -192,6 +263,17 @@ func RecordEventsSilent(ctx context.Context, j journal.Journal, views []View, ev
 	err = applyEvents(ctx, views, events)
 	if err != nil {
 		return fmt.Errorf("apply events to views: %w", err)
+	}
+	// Batch applies wake the reconciler once per batch, not once per
+	// event: peersync pulls land as batches, and a wakeup only needs
+	// to know new applies are visible. The event passed is the first
+	// in the batch as a representative; the reconciler ignores the
+	// payload and re-reads the views. A failed batch apply fires
+	// nothing, exactly like the single-event path. An empty batch
+	// returned above without firing.
+	fn := loadApplyObserver()
+	if fn != nil {
+		fn(events[0])
 	}
 	return nil
 }

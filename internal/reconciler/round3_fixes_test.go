@@ -670,11 +670,15 @@ func TestBlockedTickRetryReusesEventAfterApplyFailure(t *testing.T) {
 	nodeID := uuid.New()
 	ctx := context.Background()
 
-	for range blockedTickStallThreshold + 1 {
+	// First run stamps the wait; backdating since past the wall-time
+	// threshold makes the next runs cross it and retry on apply failure.
+	noteBlockedTick(ctx, logger, rec, views, nodeID, spec, blocked)
+	blocked.since[spec.ID] = clock.Now().Add(-blockedStallThreshold - time.Second)
+	for range 2 {
 		noteBlockedTick(ctx, logger, rec, views, nodeID, spec, blocked)
 	}
 	if len(rec.events) != 2 {
-		t.Fatalf("append attempts = %d, want 2 (threshold + one retry)", len(rec.events))
+		t.Fatalf("append attempts = %d, want 2 (threshold crossing + one retry)", len(rec.events))
 	}
 	if rec.events[0].ID != rec.events[1].ID {
 		t.Fatalf("retry event IDs differ: %s vs %s", rec.events[0].ID, rec.events[1].ID)

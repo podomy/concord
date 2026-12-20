@@ -205,15 +205,17 @@ func wantedFileDigests(spec workload.Spec) []string {
 // keeps the 5s bound.
 var shutdownDrainBound = 5 * time.Second
 
-// slowTickInterval is the reconcile tick: it bounds assignment and
-// start quantization, because scheduleWorkloads (leader only) and
-// reconcileTick both run only on this tick (hints wake peersync pulls,
-// but starts still wait for the next tick). At 1s the bound is 1s
-// instead of the old 5s. Schedule and reconcile are in-memory scans
+// slowTickInterval is the reconcile tick and the fallback guarantee:
+// scheduleWorkloads (leader only) and reconcileTick run on this tick
+// and promptly on journalview applies (see the wakeup channel in
+// RunLoop), so assignment and start quantization is normally bounded
+// by apply latency, not by this interval. At 1s the fallback bound is
+// 1s instead of the old 5s. Schedule and reconcile are in-memory scans
 // over local views, cheap at bench scale (3 nodes, tens of workloads);
 // in production with large views the fivefold tick rate costs real CPU
 // (one full scan per second per node), so a larger fleet may want a
-// longer interval or event-driven wakeups instead.
+// longer interval. The eviction pacing clock advances only on ticks
+// driven by this ticker, never on wakeup-driven runs.
 const slowTickInterval = 1 * time.Second
 
 // loopDoneKey carries the RunLoop lifetime channel in the loop
@@ -266,8 +268,8 @@ func RunLoop(
 	ctx = withLoopDone(ctx, loopDone)
 
 	running := map[uuid.UUID]*WorkloadEntry{}
-	// blocked counts consecutive ticks each workload waits on same-node
-	// dependencies. Crossing blockedTickStallThreshold reports the stall
+	// blocked tracks how long each workload has waited on same-node
+	// dependencies. Crossing blockedStallThreshold reports the stall
 	// loudly; the wait itself never auto-breaks.
 	blocked := newBlockedTracker()
 	// driftState edge-triggers the subnet drift warning so a persistent
@@ -288,6 +290,49 @@ func RunLoop(
 
 	exitEvents := make(chan ExitEvent, 100)
 
+	// Event-driven wakeup: journalview applies (local records and
+	// peersync pulls, single and batch) signal here so
+	// scheduleWorkloads and reconcileTick run promptly instead of
+	// waiting for the slow tick. The channel is buffered size 1 and
+	// sends never block, so bursts coalesce into one wakeup;
+	// reconcile is idempotent, and the observer only fires on actual
+	// applies, so a wakeup tick that makes no progress cannot spin.
+	// The reconciler's own records (assignments, running edges) queue
+	// at most one extra run through the same channel: the extra tick
+	// records nothing new on a converged view and terminates. A
+	// blocked-stall edge records exactly once on success, so it queues
+	// one extra wake whose tick is likewise a no-progress tick. The 1s
+	// ticker stays as the fallback guarantee and the only driver of
+	// the eviction pacing clock (advanceTick), so wakeup runs cannot
+	// compress eviction pacing or cooldown windows.
+	wake := make(chan struct{}, 1)
+	installedFn := func(journal.Event) {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	journalview.SetApplyObserver(installedFn)
+	defer journalview.ClearApplyObserverIf(installedFn)
+
+	// slowTick runs one schedule plus reconcile pass. advanceTick is
+	// true only for ticker-driven runs. It closes over the loopDone
+	// wrapped ctx and driftState so both paths share the lifetime and
+	// drift edge state.
+	slowTick := func(advanceTick bool) {
+		// peerService is a concrete *MemberService here: passing a
+		// typed nil into isLeader's MemberSource interface would
+		// defeat getLeader's nil check and panic on Members. The
+		// plain pointer check catches the typed nil before the
+		// interface conversion. The wakeup path reaches this on the
+		// first apply, where a nil service must skip scheduling, not
+		// panic.
+		if peerService != nil && isLeader(nodeID, peerService) {
+			scheduleWorkloads(ctx, logger, j, workloads, peerService, nodeID, views, advanceTick)
+		}
+		reconcileTick(ctx, logger, nodeID, launcher, j, workloads, running, blocked, exitEvents, peerService, views, sampler, driftState)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -298,12 +343,11 @@ func RunLoop(
 		case ev := <-exitEvents:
 			handleExitEvent(ctx, logger, j, nodeID, ev.WorkloadID, ev.ExitStatus, running, peerService, views)
 
-		case <-ticker.C:
-			if isLeader(nodeID, peerService) {
-				scheduleWorkloads(ctx, logger, j, workloads, peerService, nodeID, views)
-			}
+		case <-wake:
+			slowTick(false)
 
-			reconcileTick(ctx, logger, nodeID, launcher, j, workloads, running, blocked, exitEvents, peerService, views, sampler, driftState)
+		case <-ticker.C:
+			slowTick(true)
 
 		case <-fastTicker.C:
 			runFastTick(ctx, logger, sampler, running, j, views, nodeID, peerService)
@@ -861,24 +905,33 @@ func specsByID(specs []workload.Spec) map[uuid.UUID]workload.Spec {
 	return byID
 }
 
-// blockedTickStallThreshold is the number of consecutive reconcile ticks a
-// workload may wait on same-node dependencies before the reconciler reports
-// the stall. The wait never auto-breaks: placement correctness outranks
-// liveness, and an operator must resolve the cycle. CheckNoCycle stays
-// submit-path only; stored or remote specs bypass it, so a hand-written
-// cycle stalls here forever by design, loudly. Sixty ticks at the 1s slow
-// tick preserve the old wall time (12 ticks at 5s, 60s).
-const blockedTickStallThreshold = 60
+// blockedStallThreshold is how long a workload may wait on same-node
+// dependencies before the reconciler reports the stall. The wait never
+// auto-breaks: placement correctness outranks liveness, and an operator
+// must resolve the cycle. CheckNoCycle stays submit-path only; stored
+// or remote specs bypass it, so a hand-written cycle stalls here
+// forever by design, loudly. Wall time, not tick count: wakeup-driven
+// reconcile runs must not shrink the 60s stall window under event load
+// (the same semantics 60 ticks at the 1s tick and 12 ticks at the old
+// 5s tick preserved). A var so unit tests can shrink it; production
+// keeps the 60s bound. Tests in this package mostly backdate the
+// tracker's since stamp instead of mutating this var, so parallel
+// readers never race a writer.
+var blockedStallThreshold = 60 * time.Second
 
-// blockedTracker counts consecutive dependency-wait ticks per workload
-// and remembers which workloads already recorded their stall edge, so a
-// journal failure at the threshold tick retries on later ticks instead
-// of losing the edge forever. pending retains the built stall event
-// across retries until recording fully succeeds, so a retry after an
-// append-ok/apply-fail reuses the same event ID (journal dedup by ID)
-// instead of minting a duplicate logical event. Main-loop owned.
+// blockedTracker records when each workload started waiting on
+// dependencies (since), whether the crossing warning already fired
+// (warned, distinct from journal success), and which workloads already
+// recorded their stall edge (reported). pending retains the built stall
+// event across retries until recording fully succeeds, so a retry after
+// an append-ok/apply-fail reuses the same event ID (journal dedup by ID)
+// instead of minting a duplicate logical event. reported is set only
+// on recording success, so a journal failure at or past the threshold
+// retries on later runs instead of losing the edge forever.
+// Main-loop owned.
 type blockedTracker struct {
-	counts   map[uuid.UUID]int
+	since    map[uuid.UUID]time.Time
+	warned   map[uuid.UUID]bool
 	reported map[uuid.UUID]bool
 	pending  map[uuid.UUID]journal.Event
 }
@@ -886,38 +939,34 @@ type blockedTracker struct {
 // newBlockedTracker builds an empty stall tracker for the main loop.
 func newBlockedTracker() *blockedTracker {
 	return &blockedTracker{
-		counts:   make(map[uuid.UUID]int),
+		since:    make(map[uuid.UUID]time.Time),
+		warned:   make(map[uuid.UUID]bool),
 		reported: make(map[uuid.UUID]bool),
 		pending:  make(map[uuid.UUID]journal.Event),
 	}
 }
 
-// resetBlocked clears one workload's stall count and edge memory after
+// resetBlocked clears one workload's stall wait and edge memory after
 // progress. A nil tracker is a no-op for callers without tracking.
 func resetBlocked(blocked *blockedTracker, id uuid.UUID) {
 	if blocked == nil {
 		return
 	}
-	delete(blocked.counts, id)
+	delete(blocked.since, id)
+	delete(blocked.warned, id)
 	delete(blocked.reported, id)
 	delete(blocked.pending, id)
 }
 
-// noteBlockedTick counts one more tick of dependency waiting. On crossing
-// the stall threshold it warns naming the workload and its dependencies and
-// records one workload.unhealthy edge so the stall is visible in the
-// journal, not just logs. The edge records only on success: a failed
-// journal write retries on the next tick, like signalUnhealthy, instead
-// of being lost past the threshold. The built event is retained in the
-// tracker across retries, so an append-ok/apply-fail retry re-records
-// the same event ID rather than a duplicate. Later ticks stay
-// debug-quiet until progress resets the count.
-func noteBlockedTick(ctx context.Context, logger *logs.Logger, j journal.Journal, views []journalview.View, nodeID uuid.UUID, spec workload.Spec, blocked *blockedTracker) {
-	if blocked == nil {
-		return
+// ensureBlockedMaps lazily initializes a hand-built zero tracker's maps,
+// so it behaves like one from newBlockedTracker. Callers pass a non-nil
+// tracker; the nil case is noteBlockedTick's early return.
+func ensureBlockedMaps(blocked *blockedTracker) {
+	if blocked.since == nil {
+		blocked.since = make(map[uuid.UUID]time.Time)
 	}
-	if blocked.counts == nil {
-		blocked.counts = make(map[uuid.UUID]int)
+	if blocked.warned == nil {
+		blocked.warned = make(map[uuid.UUID]bool)
 	}
 	if blocked.reported == nil {
 		blocked.reported = make(map[uuid.UUID]bool)
@@ -925,16 +974,43 @@ func noteBlockedTick(ctx context.Context, logger *logs.Logger, j journal.Journal
 	if blocked.pending == nil {
 		blocked.pending = make(map[uuid.UUID]journal.Event)
 	}
-	blocked.counts[spec.ID]++
-	if blocked.counts[spec.ID] < blockedTickStallThreshold || blocked.reported[spec.ID] {
+}
+
+// noteBlockedTick records one more reconcile run finding the workload
+// waiting on same-node dependencies. The first run of a wait stamps
+// since from the clock; later runs measure wall time from that stamp,
+// so wakeup-driven runs cannot shrink the stall window. On crossing
+// the stall threshold it warns once naming the workload and its
+// dependencies and records one workload.unhealthy edge so the stall is
+// visible in the journal, not just logs. The edge records only on
+// success: a failed journal write retries on the next run, like
+// signalUnhealthy, instead of being lost past the threshold, and the
+// warn stays once (warned) across those retries. The built event is
+// retained in the tracker across retries, so an append-ok/apply-fail
+// retry re-records the same event ID rather than a duplicate. Later
+// runs stay debug-quiet until progress resets the wait.
+func noteBlockedTick(ctx context.Context, logger *logs.Logger, j journal.Journal, views []journalview.View, nodeID uuid.UUID, spec workload.Spec, blocked *blockedTracker) {
+	if blocked == nil {
 		return
 	}
-	if blocked.counts[spec.ID] == blockedTickStallThreshold {
+	ensureBlockedMaps(blocked)
+	now := clock.Now()
+	since, ok := blocked.since[spec.ID]
+	if !ok {
+		since = now
+		blocked.since[spec.ID] = since
+	}
+	elapsed := now.Sub(since)
+	if elapsed < blockedStallThreshold || blocked.reported[spec.ID] {
+		return
+	}
+	if !blocked.warned[spec.ID] {
 		logger.Warn("dependency stall: workload waits on dependencies",
 			logs.String("id", spec.ID.String()),
 			logs.Strings("depends_on", workloadIDStrings(spec.DependsOn)),
-			logs.Int("blocked_ticks", blocked.counts[spec.ID]),
+			logs.Uint64("blocked_for_ms", uint64(elapsed.Milliseconds())), //nolint:gosec // elapsed reached the stall threshold here, so it is never negative
 		)
+		blocked.warned[spec.ID] = true
 	}
 	if j == nil {
 		return
@@ -960,8 +1036,8 @@ func noteBlockedTick(ctx context.Context, logger *logs.Logger, j journal.Journal
 	delete(blocked.pending, spec.ID)
 }
 
-// pruneBlocked drops stall counters for specs that left the view, so a
-// removed workload never carries a stale count into a future same-ID spec.
+// pruneBlocked drops stall waits for specs that left the view, so a
+// removed workload never carries a stale wait into a future same-ID spec.
 func pruneBlocked(blocked *blockedTracker, specs []workload.Spec) {
 	if blocked == nil {
 		return
@@ -970,10 +1046,11 @@ func pruneBlocked(blocked *blockedTracker, specs []workload.Spec) {
 	for _, spec := range specs {
 		live[spec.ID] = struct{}{}
 	}
-	for id := range blocked.counts {
+	for id := range blocked.since {
 		_, ok := live[id]
 		if !ok {
-			delete(blocked.counts, id)
+			delete(blocked.since, id)
+			delete(blocked.warned, id)
 			delete(blocked.reported, id)
 			delete(blocked.pending, id)
 		}

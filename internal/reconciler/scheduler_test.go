@@ -74,9 +74,11 @@ func seedSchedulerSpec(t *testing.T, view *journalview.Workloads, spec workload.
 }
 
 // runScheduler runs scheduleWorkloads once and returns the recorded events.
+// advanceTick is true: test ticks drive the eviction pacing clock the
+// way ticker runs do in RunLoop (wakeup runs pass false).
 func runScheduler(t *testing.T, view *journalview.Workloads, rec *recordingJournal, members []peerdiscovery.Node) {
 	t.Helper()
-	scheduleWorkloads(t.Context(), logs.NewTest(t), rec, view, fakeMemberSource{members: members}, uuid.New(), []journalview.View{view})
+	scheduleWorkloads(t.Context(), logs.NewTest(t), rec, view, fakeMemberSource{members: members}, uuid.New(), []journalview.View{view}, true)
 }
 
 // aliveSchedulerNode builds one alive member with the given workload count.
