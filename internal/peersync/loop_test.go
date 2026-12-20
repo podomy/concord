@@ -1679,6 +1679,126 @@ func TestHandleHintNilByIDPulls(t *testing.T) {
 	}
 }
 
+// One wakeup carrying hints for several origins pulls each hinted
+// origin exactly once and never sweeps unhinted peers: coalescing
+// hints per origin is lossless, and no ticker wait is needed for an
+// origin whose hint landed while the loop was busy.
+func TestHandleHintsPullsEachQueuedOriginOnce(t *testing.T) {
+	t.Parallel()
+
+	self := uuid.New()
+	peerA := uuid.New()
+	peerB := uuid.New()
+	unhinted := uuid.New()
+	src := &fakeMembers{list: []peerdiscovery.Node{
+		keyedNode(peerA, "192.0.2.30:7946"),
+		keyedNode(peerB, "192.0.2.31:7946"),
+		keyedNode(unhinted, "192.0.2.32:7946"),
+	}}
+	fake := &fakeSyncer{}
+	state := testPullState(fake, map[uuid.UUID]string{})
+	queued := map[uuid.UUID]hints.Hint{
+		peerA: {Origin: peerA, Tip: uuid.New()},
+		peerB: {Origin: peerB, Tip: uuid.New()},
+		self:  {Origin: self, Tip: uuid.New()},
+	}
+	previous := handleHints(context.Background(), logs.NewNop(), self, src, state, map[uuid.UUID]peerdiscovery.Node{}, queued)
+	if previous == nil {
+		t.Fatal("handleHints returned nil previous map")
+	}
+	calls := map[string]int{}
+	fake.mu.Lock()
+	for _, call := range fake.calls {
+		calls[call.peer.String()]++
+	}
+	fake.mu.Unlock()
+	if calls["192.0.2.30:8443"] != 1 {
+		t.Fatalf("peer A calls = %d, want 1", calls["192.0.2.30:8443"])
+	}
+	if calls["192.0.2.31:8443"] != 1 {
+		t.Fatalf("peer B calls = %d, want 1", calls["192.0.2.31:8443"])
+	}
+	if calls["192.0.2.32:8443"] != 0 {
+		t.Fatalf("unhinted peer calls = %d, want 0 (no sweep on hint wakeup)", calls["192.0.2.32:8443"])
+	}
+}
+
+// Hints queued behind the first wakeup are drained on that same
+// wakeup: pre-fill the channel with two hints per origin before the
+// loop starts, and each origin still pulls exactly once.
+func TestRunPullLoopDrainsQueuedHintsPerOrigin(t *testing.T) {
+	t.Parallel()
+
+	self := uuid.New()
+	peerA := uuid.New()
+	peerB := uuid.New()
+	src := &fakeMembers{list: []peerdiscovery.Node{
+		keyedNode(peerA, "192.0.2.33:7946"),
+		keyedNode(peerB, "192.0.2.34:7946"),
+	}}
+	fake := &fakeSyncer{}
+	hintCh := make(chan hints.Hint, 8)
+	for range 2 {
+		hintCh <- hints.Hint{Origin: peerA, Tip: uuid.New()}
+		hintCh <- hints.Hint{Origin: peerB, Tip: uuid.New()}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runPullLoop(ctx, logs.NewNop(), self, src, fake, &memJournal{}, nil, nil, nil, hintCh, time.Hour)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("RunPullLoop did not stop")
+		}
+	}()
+
+	waitSyncCalls(t, fake, 2, "drained hints did not pull each origin once")
+	// A quiet window proves no origin pulled twice from the
+	// duplicate queued hints.
+	assertSyncQuiet(t, fake, 2, 300*time.Millisecond, "drained duplicate hints pulled again")
+}
+
+// A hint pull against a peer stalled until its context ends is
+// bounded by the tick budget: handleHint returns instead of
+// blocking the loop on the unbounded loop context, and the budget
+// expiry does not quarantine the peer. Not parallel: it shrinks the
+// package tick budget and grace.
+func TestHandleHintStalledPeerBoundedByBudget(t *testing.T) {
+	oldBudget, oldGrace := pullTickBudget, pullTickGrace
+	pullTickBudget = 200 * time.Millisecond
+	pullTickGrace = 200 * time.Millisecond
+	t.Cleanup(func() {
+		pullTickBudget = oldBudget
+		pullTickGrace = oldGrace
+	})
+
+	self := uuid.New()
+	peerID := uuid.New()
+	peer := keyedNode(peerID, "192.0.2.35:7946")
+	src := &fakeMembers{list: []peerdiscovery.Node{peer}}
+	fake := &ctxRespectingStallSyncer{calls: map[string]int{}, blockAddr: "192.0.2.35:8443"}
+	state := testPullState(fake, map[uuid.UUID]string{})
+
+	started := time.Now()
+	_ = handleHint(context.Background(), logs.NewNop(), self, src, state, map[uuid.UUID]peerdiscovery.Node{},
+		hints.Hint{Origin: peerID, Tip: uuid.New()})
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("hint pull against stalled peer took %v, want bounded by the tick budget", elapsed)
+	}
+	if got := fake.callsFor("192.0.2.35:8443"); got != 1 {
+		t.Fatalf("calls = %d, want 1", got)
+	}
+	if quarantineArmedForTest(state, peerID) {
+		t.Fatal("peer quarantined by a hint budget expiry, which is not a peer failure")
+	}
+}
+
 type syncCall struct {
 	peer   netip.AddrPort
 	expect transport.Peer

@@ -301,10 +301,14 @@ type MemberSource interface {
 // blocks until ctx is cancelled.
 //
 // Hints wake the loop early. A hint carries a journal tip observed on the
-// hint bus and pulls only its origin peer (see handleHint). Hints are
-// advisory: a nil channel disables them and the ticker still converges,
-// and a closed channel disables them the same way (receiving from a
-// closed channel would otherwise spin).
+// hint bus. On wake the loop drains every queued hint and pulls each
+// queued origin once (latest tip per origin, see handleHints): origins
+// the hint channel coalesced while the loop was busy are not lost to
+// the ticker, and unhinted peers are not swept, so the traffic saving
+// of origin-only pulls stands. Hints are advisory: a nil channel
+// disables them and the ticker still converges, and a closed channel
+// disables them the same way (receiving from a closed channel would
+// otherwise spin).
 //
 // Tick pulls (meet and periodic) fetch peers concurrently, one
 // goroutine per peer, under one shared budget (pullTickBudget). The
@@ -318,9 +322,13 @@ type MemberSource interface {
 // lingering goroutines stay safe against later ticks because cursor
 // access is locked, apply acquisition is context-aware (a page that
 // cannot acquire within its tick context is skipped with its cursor
-// unadvanced and retried next tick), and the hint fast-path stays a
-// single origin-only syncOne outside the tick machinery, but gated
-// by the same dead-peer quarantine as ticks (see handleHint).
+// unadvanced and retried next tick), and the hint fast-path runs on
+// the loop goroutine through the same tick machinery under a
+// per-wakeup budget context (see handleHints): the serialized loop
+// can stall at most one budget plus grace per wakeup
+// (pullTickBudget plus pullTickGrace) before the ticker case runs
+// again, and healthy hint pulls complete in well under a second,
+// so the ticker is not starved in practice.
 //
 // A peer whose sync fails with a timeout-class error (dial,
 // handshake, or read deadline) is quarantined for
@@ -404,27 +412,46 @@ func runPullLoop(
 				hintCh = nil
 				continue
 			}
-			previous = handleHint(ctx, logger, selfID, members, state, previous, h)
+			// Drain every hint already queued behind the wakeup
+			// one, keeping the latest tip per origin, so origins
+			// coalesced while the loop was busy pulling are
+			// pulled on this wakeup instead of waiting for the
+			// next ticker tick.
+			pendingHints, closed := drainQueuedHints(hintCh, h)
+			if closed {
+				hintCh = nil
+			}
+			previous = handleHints(ctx, logger, selfID, members, state, previous, pendingHints)
 		case <-ticker.C:
 			previous = pullTick(ctx, logger, selfID, members, state, previous)
 		}
 	}
 }
 
+// drainQueuedHints collects first plus every hint already queued on
+// hintCh without blocking, latest tip per origin. The returned map
+// lives only on the loop goroutine (hints arrive over the channel
+// into its select), so no lock guards it. closed reports the
+// channel closing mid-drain: the caller disables the hint case the
+// same way as a closed wakeup receive.
+func drainQueuedHints(hintCh <-chan hints.Hint, first hints.Hint) (map[uuid.UUID]hints.Hint, bool) {
+	pending := map[uuid.UUID]hints.Hint{first.Origin: first}
+	for {
+		select {
+		case extra, ok := <-hintCh:
+			if !ok {
+				return pending, true
+			}
+			pending[extra.Origin] = extra
+		default:
+			return pending, false
+		}
+	}
+}
+
 // handleHint wakes one pull pass for a foreign hint with an unknown tip.
-// Late joiners resume from the stored cursor, never from the hint. Own
-// hints skip since this node already holds the event. A tip already in
-// the local index skips too: a queued wakeup covers the newcomer, so
-// duplicates cost one bbolt read instead of one full tick. Lookup errors
-// fail open to a pull since the ticker would cover the gap anyway.
-//
-// The hint pull is gated by the same quarantine as tick pulls: the
-// origin's allow is checked before dialing, and the syncOne wrapper
-// records the outcome. Inside the quarantine window the hint skips
-// its pull (mirroring the tick skip), and after expiry the hint
-// claims the single half-open probe slot itself, so a hint and a
-// tick never steal or clobber each other's probe: whoever claims
-// via allow owns the recorded outcome.
+// It is handleHints for a single hint, kept for direct callers and
+// tests.
 func handleHint(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -434,44 +461,90 @@ func handleHint(
 	previous map[uuid.UUID]peerdiscovery.Node,
 	h hints.Hint,
 ) map[uuid.UUID]peerdiscovery.Node {
-	if h.Origin == selfID {
+	queued := map[uuid.UUID]hints.Hint{h.Origin: h}
+	return handleHints(ctx, logger, selfID, members, state, previous, queued)
+}
+
+// handleHints pulls each queued hint origin once on one wakeup.
+// queued holds the latest tip per origin drained by the loop (see
+// runPullLoop); late joiners resume from the stored cursor, never
+// from the hint. Own hints skip since this node already holds the
+// event. A tip already in the local index skips its origin too: a
+// queued wakeup covers the newcomer, so duplicates cost one bbolt
+// read instead of one full tick. Lookup errors fail open to a pull
+// since the ticker would cover the gap anyway.
+//
+// Pulls run through runTickSyncs, the tick machinery, under a
+// per-wakeup budget context derived from the loop context: hinted
+// origins fetch concurrently, the dead-peer quarantine gates them
+// exactly like tick pulls (allow claims in runTickSyncs, outcomes
+// recorded by the syncOne wrapper under the claimed generation, so
+// a hint and a tick never steal or clobber each other's probe), and
+// a stalled origin cannot wedge the loop past budget plus grace.
+// This runs on the loop goroutine, so the ticker case waits for it;
+// the budget bounds that stall and healthy pulls finish far sooner.
+func handleHints(
+	ctx context.Context,
+	logger *logs.Logger,
+	selfID uuid.UUID,
+	members MemberSource,
+	state pullState,
+	previous map[uuid.UUID]peerdiscovery.Node,
+	queued map[uuid.UUID]hints.Hint,
+) map[uuid.UUID]peerdiscovery.Node {
+	want := make(map[uuid.UUID]struct{}, len(queued))
+	for origin, h := range queued {
+		if origin == selfID {
+			continue
+		}
+		if hintTipKnown(ctx, state, h) {
+			continue
+		}
+		logger.Info("hint wakeup, pulling early",
+			logs.String("origin", h.Origin.String()),
+			logs.String("tip", h.Tip.String()),
+		)
+		want[origin] = struct{}{}
+	}
+	if len(want) == 0 {
 		return previous
 	}
-	// A nil byID index (tests, minimal wiring) cannot prove the tip
-	// known, so the hint fails open to a pull like a lookup error.
-	if h.Tip != uuid.Nil && state.byID != nil {
-		known, err := state.byID.Get(ctx, h.Tip)
-		if err == nil && known != nil {
-			return previous
-		}
-	}
-	logger.Info("hint wakeup, pulling early",
-		logs.String("origin", h.Origin.String()),
-		logs.String("tip", h.Tip.String()),
-	)
-	// Pull only the origin peer: the hint proves new state there,
-	// and the periodic tick sweeps everyone else on cadence. A full
+	// Pull only hinted origins: a hint proves new state there, and
+	// the periodic tick sweeps everyone else on cadence. A full
 	// sweep per hint saturates the loop in a busy fleet.
 	list, err := members.Members()
 	if err != nil {
 		logger.Error("list members", logs.Error(err))
 		return previous
 	}
+	var targets []peerdiscovery.Node
 	for _, member := range list {
-		if member.ID == h.Origin && member.State == peerdiscovery.NodeStateAlive {
-			gen, ok := state.quarantine.allow(member.ID)
-			if !ok {
-				logger.Debug("hint sync skipped: peer quarantined after timeout failure",
-					logs.String("peer_id", member.ID.String()),
-					logs.String("phase", "hint"),
-				)
-				break
-			}
-			syncOneWithClaim(ctx, logger, state, member, gen)
-			break
+		if _, ok := want[member.ID]; ok && member.State == peerdiscovery.NodeStateAlive {
+			targets = append(targets, member)
 		}
 	}
+	if len(targets) == 0 {
+		return previous
+	}
+	hintCtx, cancel := context.WithTimeout(ctx, pullTickBudget)
+	defer cancel()
+	runTickSyncs(hintCtx, logger, state, "hint", targets)
 	return previous
+}
+
+// hintTipKnown reports whether h's tip is already in the local
+// index. A nil byID index (tests, minimal wiring) cannot prove the
+// tip known, and lookup errors fail open the same way, so both
+// report false and the caller pulls.
+func hintTipKnown(ctx context.Context, state pullState, h hints.Hint) bool {
+	if h.Tip == uuid.Nil || state.byID == nil {
+		return false
+	}
+	known, err := state.byID.Get(ctx, h.Tip)
+	if err != nil {
+		return false
+	}
+	return known != nil
 }
 
 // pullState is the per-loop dependencies shared by meet/periodic/syncOne.

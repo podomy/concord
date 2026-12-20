@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,6 +135,164 @@ func TestRunHintPublisherFansOut(t *testing.T) {
 	publishCh <- want
 	waitPublished(t, goodA, want)
 	waitPublished(t, goodB, want)
+	cancel()
+	<-done
+}
+
+// shrinkHintPublishBackoff speeds publisher retries for one test.
+// Not parallel: it mutates package backoff vars, restored on cleanup.
+func shrinkHintPublishBackoff(t *testing.T) {
+	t.Helper()
+	oldInitial, oldMax := hintPublishBackoffInitial, hintPublishBackoffMax
+	hintPublishBackoffInitial = 5 * time.Millisecond
+	hintPublishBackoffMax = 10 * time.Millisecond
+	t.Cleanup(func() {
+		hintPublishBackoffInitial = oldInitial
+		hintPublishBackoffMax = oldMax
+	})
+}
+
+// scriptedPublish records publish attempts and successes under a
+// fail switch: failCount failures precede success while failFirst is
+// set, or every attempt fails while down is set.
+type scriptedPublish struct {
+	mu        sync.Mutex
+	attempts  []hints.Hint
+	succeeded []hints.Hint
+	failFirst int
+	down      bool
+}
+
+// errStubPublishDown is the scripted publish failure.
+var errStubPublishDown = errors.New("stub publish down")
+
+// publish is the stub publish func: it records the decoded hint,
+// fails by script, and records successes.
+func (s *scriptedPublish) publish(msg bus.OutgoingMessage) error {
+	got, ok := hints.Decode(bus.IncomingMessage{TopicName: msg.TopicName, TypeName: msg.TypeName, Payload: msg.Payload})
+	if !ok {
+		return errStubPublishDown //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts = append(s.attempts, got)
+	if s.down {
+		return errStubPublishDown //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	if s.failFirst > 0 {
+		s.failFirst--
+		return errStubPublishDown //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	s.succeeded = append(s.succeeded, got)
+	return nil
+}
+
+// sawAttempt reports whether any attempt carried tip.
+func (s *scriptedPublish) sawAttempt(tip uuid.UUID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range s.attempts {
+		if h.Tip == tip {
+			return true
+		}
+	}
+	return false
+}
+
+// successesFor returns the successful tips recorded so far.
+func (s *scriptedPublish) successesFor() []uuid.UUID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var tips []uuid.UUID
+	for _, h := range s.succeeded {
+		tips = append(tips, h.Tip)
+	}
+	return tips
+}
+
+// waitSuccess polls until tip succeeds or the deadline passes.
+func waitSuccess(t *testing.T, s *scriptedPublish, tip uuid.UUID) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if slices.Contains(s.successesFor(), tip) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("hint tip %s never published successfully", tip)
+}
+
+// waitAttempt polls until tip is attempted or the deadline passes.
+func waitAttempt(t *testing.T, s *scriptedPublish, tip uuid.UUID) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.sawAttempt(tip) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("hint tip %s never attempted", tip)
+}
+
+// A backend failing the first publishes then succeeding still
+// receives the hint: retries replace the old drop-on-failure.
+func TestRunHintPublisherRetriesUntilSuccess(t *testing.T) {
+	shrinkHintPublishBackoff(t)
+
+	script := &scriptedPublish{failFirst: 3}
+	backend := &stubBackend{publish: script.publish}
+	publishCh := make(chan hints.Hint, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runHintPublisher(ctx, logs.NewNop(), []bus.Backend{backend}, publishCh)
+	}()
+
+	want := hints.Hint{Origin: uuid.New(), Tip: uuid.New()}
+	publishCh <- want
+	waitSuccess(t, script, want.Tip)
+	cancel()
+	<-done
+}
+
+// A newer hint for the same origin supersedes one still retrying:
+// the stale tip is never published successfully, the newer tip is.
+func TestRunHintPublisherSupersedeDropsStale(t *testing.T) {
+	shrinkHintPublishBackoff(t)
+
+	script := &scriptedPublish{down: true}
+	backend := &stubBackend{publish: script.publish}
+	publishCh := make(chan hints.Hint, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runHintPublisher(ctx, logs.NewNop(), []bus.Backend{backend}, publishCh)
+	}()
+
+	origin := uuid.New()
+	stale := hints.Hint{Origin: origin, Tip: uuid.New()}
+	publishCh <- stale
+	waitAttempt(t, script, stale.Tip)
+
+	fresh := hints.Hint{Origin: origin, Tip: uuid.New()}
+	publishCh <- fresh
+	waitAttempt(t, script, fresh.Tip)
+
+	script.mu.Lock()
+	script.down = false
+	script.mu.Unlock()
+	waitSuccess(t, script, fresh.Tip)
+	for _, tip := range script.successesFor() {
+		if tip == stale.Tip {
+			t.Fatalf("stale tip %s published after supersede", stale.Tip)
+		}
+	}
 	cancel()
 	<-done
 }

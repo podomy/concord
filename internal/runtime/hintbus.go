@@ -30,6 +30,15 @@ const hintPublishQueue = 64
 // hintPublishTimeout bounds one hint publish on the bus.
 const hintPublishTimeout = 2 * time.Second
 
+// hintPublishBackoffInitial and hintPublishBackoffMax bound the
+// retry pause after a failed hint publish: retries start here and
+// double up to the cap. Variables so tests can shrink them instead
+// of sleeping through the production values.
+var (
+	hintPublishBackoffInitial = 50 * time.Millisecond
+	hintPublishBackoffMax     = time.Second
+)
+
 // openHintBackend joins the DDS bus for pull hints with the hint
 // plane's identity. It reports an error when discovery cannot join,
 // and the caller falls back to the ticker alone - or fails startup
@@ -245,30 +254,231 @@ func checkSecurePrefixCollision(hintPrefix [12]byte, hintSecure bool, discoveryP
 	return nil
 }
 
-// runHintPublisher forwards queued hints onto every bus. It blocks until
-// ctx ends. A failed publish on one backend never blocks the others and
-// drops quietly, the ticker still converges. Each publish is bounded by
+// runHintPublisher forwards queued hints onto every bus. It blocks
+// until ctx ends. A failed publish retries with backoff (see
+// publishHintWithRetry) instead of dropping: a transient NoRoute or
+// timeout at publish time used to lose the hint and leave its
+// origin waiting for the ticker. Each publish is bounded by
 // hintPublishTimeout and derived from ctx so cancel aborts the wait
 // promptly instead of overrunning the drain.
+//
+// pending is the publisher-local queue of hints pulled from
+// publishCh but not yet published (stashed while another hint
+// retries). It coalesces to the latest hint per origin and is
+// capped at hintPublishQueue distinct origins, so memory stays
+// bounded under a retry storm.
 func runHintPublisher(
 	ctx context.Context,
 	logger *logs.Logger,
 	backends []bus.Backend,
 	publishCh <-chan hints.Hint,
 ) {
+	var pending []hints.Hint
+	for {
+		if len(pending) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case h := <-publishCh:
+				pending = append(pending, h)
+			}
+		}
+		// Coalesce any burst already queued behind the head hint
+		// before publishing, so a newer hint for the head's
+		// origin supersedes it without a publish attempt.
+		pending = drainHintPublishCh(publishCh, pending, logger)
+		h := pending[0]
+		pending = pending[1:]
+		h, pending = supersedeHint(h, pending)
+		if !publishHintWithRetry(ctx, logger, backends, publishCh, &pending, h) {
+			return
+		}
+	}
+}
+
+// drainHintPublishCh moves every hint already queued on publishCh
+// into pending without blocking, latest per origin. pending is owned
+// by the publisher goroutine.
+func drainHintPublishCh(publishCh <-chan hints.Hint, pending []hints.Hint, logger *logs.Logger) []hints.Hint {
+	for {
+		select {
+		case h := <-publishCh:
+			pending = coalesceHintPending(pending, h, logger)
+		default:
+			return pending
+		}
+	}
+}
+
+// coalesceHintPending queues h in pending, replacing any queued hint
+// for the same origin in place (keeping its queue position), else
+// appending while under the cap. A full queue drops h at Debug: the
+// newest hint for a distinct origin beyond the cap waits for the
+// ticker, like a full publish channel did before.
+func coalesceHintPending(pending []hints.Hint, h hints.Hint, logger *logs.Logger) []hints.Hint {
+	for i, queued := range pending {
+		if queued.Origin == h.Origin {
+			pending[i] = h
+			return pending
+		}
+	}
+	if len(pending) >= hintPublishQueue {
+		logger.Debug("hint publish queue full, dropping hint",
+			logs.String("origin", h.Origin.String()),
+			logs.String("tip", h.Tip.String()),
+		)
+		return pending
+	}
+	return append(pending, h)
+}
+
+// supersedeHint replaces h with a newer queued hint for the same
+// origin from pending when one exists, dropping h unpublished. A
+// superseded hint is not a failure: no log line records it.
+func supersedeHint(h hints.Hint, pending []hints.Hint) (hints.Hint, []hints.Hint) {
+	for i, queued := range pending {
+		if queued.Origin == h.Origin {
+			pending = append(pending[:i], pending[i+1:]...)
+			return queued, pending
+		}
+	}
+	return h, pending
+}
+
+// publishHintWithRetry publishes h on every backend, retrying
+// failures with backoff starting at hintPublishBackoffInitial and
+// doubling to hintPublishBackoffMax. Backends that already accepted
+// h are not republished on retry. While waiting out a backoff, a
+// newer hint for h's origin supersedes h silently (the stale hint
+// is dropped unpublished, the newer one publishes fresh on all
+// backends); hints for other origins stash into *pending,
+// latest per origin, for the publisher loop after h. It reports
+// false only when ctx ended with h still unpublished (logged at
+// Warn as the final drop), telling the caller to stop.
+func publishHintWithRetry(
+	ctx context.Context,
+	logger *logs.Logger,
+	backends []bus.Backend,
+	publishCh <-chan hints.Hint,
+	pending *[]hints.Hint,
+	h hints.Hint,
+) bool {
+	succeeded := make([]bool, len(backends))
+	backoff := hintPublishBackoffInitial
+	for {
+		err := ctx.Err()
+		if err != nil {
+			warnHintPublishDropped(logger, h, err)
+			return false
+		}
+		if publishHintAttempt(ctx, logger, backends, h, succeeded) {
+			return true
+		}
+		err = ctx.Err()
+		if err != nil {
+			warnHintPublishDropped(logger, h, err)
+			return false
+		}
+		next, outcome := waitHintRetryBackoff(ctx, logger, publishCh, pending, h, backoff)
+		switch outcome {
+		case hintWaitEnded:
+			return false
+		case hintWaitSuperseded:
+			h = next
+			succeeded = make([]bool, len(backends))
+			backoff = hintPublishBackoffInitial
+		case hintWaitRetry:
+			backoff = min(backoff*2, hintPublishBackoffMax)
+		default:
+			backoff = min(backoff*2, hintPublishBackoffMax)
+		}
+	}
+}
+
+// warnHintPublishDropped logs the final drop of h at Warn: the only
+// drop publishHintWithRetry reports loudly, on context end.
+func warnHintPublishDropped(logger *logs.Logger, h hints.Hint, err error) {
+	logger.Warn("hint publish dropped, context ended",
+		logs.String("origin", h.Origin.String()),
+		logs.String("tip", h.Tip.String()),
+		logs.Error(err),
+	)
+}
+
+// publishHintAttempt publishes h once on every backend not yet in
+// succeeded, marking successes in place. It reports whether every
+// backend has now accepted h. Failures log at Debug: the caller
+// retries them with backoff.
+func publishHintAttempt(
+	ctx context.Context,
+	logger *logs.Logger,
+	backends []bus.Backend,
+	h hints.Hint,
+	succeeded []bool,
+) bool {
+	allOK := true
+	for i, backend := range backends {
+		if succeeded[i] {
+			continue
+		}
+		pubCtx, cancel := context.WithTimeout(ctx, hintPublishTimeout)
+		err := hints.Publish(pubCtx, backend, h)
+		cancel()
+		if err != nil {
+			allOK = false
+			logger.Debug("hint publish failed, retrying unless superseded or context ends",
+				logs.String("origin", h.Origin.String()),
+				logs.String("tip", h.Tip.String()),
+				logs.Error(err),
+			)
+		} else {
+			succeeded[i] = true
+		}
+	}
+	return allOK
+}
+
+// hintWaitOutcome names how waitHintRetryBackoff ended.
+type hintWaitOutcome int
+
+// hintWait outcomes for one backoff wait.
+const (
+	// hintWaitRetry means the timer fired: retry h.
+	hintWaitRetry hintWaitOutcome = iota
+	// hintWaitSuperseded means a newer hint for h's origin arrived.
+	hintWaitSuperseded
+	// hintWaitEnded means ctx ended with h unpublished.
+	hintWaitEnded
+)
+
+// waitHintRetryBackoff waits out one retry backoff for h. Hints for
+// other origins stash into *pending without shortening the wait; a
+// hint for h's origin supersedes h at once and returns as the next
+// hint. Context end logs the final drop at Warn and reports
+// hintWaitEnded.
+func waitHintRetryBackoff(
+	ctx context.Context,
+	logger *logs.Logger,
+	publishCh <-chan hints.Hint,
+	pending *[]hints.Hint,
+	h hints.Hint,
+	backoff time.Duration,
+) (hints.Hint, hintWaitOutcome) {
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case h := <-publishCh:
-			for _, backend := range backends {
-				pubCtx, cancel := context.WithTimeout(ctx, hintPublishTimeout)
-				err := hints.Publish(pubCtx, backend, h)
-				cancel()
-				if err != nil {
-					logger.Debug("hint publish failed", logs.Error(err))
-				}
+			err := ctx.Err()
+			warnHintPublishDropped(logger, h, err)
+			return hints.Hint{}, hintWaitEnded
+		case next := <-publishCh:
+			if next.Origin == h.Origin {
+				return next, hintWaitSuperseded
 			}
+			*pending = coalesceHintPending(*pending, next, logger)
+		case <-timer.C:
+			return h, hintWaitRetry
 		}
 	}
 }

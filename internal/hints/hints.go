@@ -51,17 +51,24 @@ type hintWire struct {
 	Tip    string `json:"tip"`
 }
 
-// NewChannel returns the coalesced hint channel for one pull loop.
-// Size 1 keeps at most one pending wakeup. A full channel means a wakeup
-// is already queued, and the queued pull covers everything appended so
-// far, so SendHint drops rather than blocks.
+// hintChannelSize bounds queued hints between relay and pull loop. A
+// size-1 channel coalesced hints for different origins into whichever
+// hint landed first, so a hint path that pulled only its own origin
+// lost the other origins until the next ticker tick. The pull loop
+// drains every queued hint on wake and keeps the latest tip per
+// origin, so with this buffer coalescing is lossless per origin: a
+// drop needs more distinct origins queued than the buffer holds.
+const hintChannelSize = 64
+
+// NewChannel returns the hint channel for one pull loop, buffered so
+// hints for many origins can queue while the loop is busy pulling.
 func NewChannel() chan Hint {
-	return make(chan Hint, 1)
+	return make(chan Hint, hintChannelSize)
 }
 
-// SendHint enqueues one hint without blocking. A hint already queued
-// covers the new one, so a full channel keeps its entry and the new
-// hint drops. Hints are advisory, the ticker heals any drop.
+// SendHint enqueues one hint without blocking. A full channel drops
+// the send rather than blocking the relay. Hints are advisory, the
+// ticker heals any drop past the buffer.
 func SendHint(ch chan<- Hint, h Hint) {
 	select {
 	case ch <- h:
@@ -116,7 +123,8 @@ func Decode(in bus.IncomingMessage) (Hint, bool) {
 // and retry after a short backoff: a relay failure fires every round on
 // a down backend, and a warning that fires forever warns about nothing.
 // Malformed or off topic messages skip quietly. Sends never block:
-// a queued hint already covers the newcomer.
+// the pull loop keeps the latest hint per origin, so a duplicate for
+// an already queued origin costs nothing but a buffer slot.
 func RunRelay(ctx context.Context, logger *logs.Logger, backend bus.Backend, out chan<- Hint) {
 	for {
 		err := ctx.Err()
