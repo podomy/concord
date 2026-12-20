@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -71,12 +72,13 @@ func keyedNode(id uuid.UUID, addr string) peerdiscovery.Node {
 func testPullState(syncer PeerSync, cursors map[uuid.UUID]string) pullState {
 	j := &memJournal{}
 	return pullState{
-		syncer:  syncer,
-		journal: j,
-		views:   nil,
-		byID:    &journalIndex{j: j},
-		port:    8443,
-		cursors: cursors,
+		syncer:     syncer,
+		journal:    j,
+		views:      nil,
+		byID:       &journalIndex{j: j},
+		port:       8443,
+		cursors:    cursors,
+		quarantine: newPeerQuarantine(),
 	}
 }
 
@@ -667,6 +669,622 @@ func TestSyncOneAppliesEventsBeforeCursor(t *testing.T) {
 	}
 	if len(j.events) != 1 {
 		t.Fatalf("idempotent apply failed, len=%d", len(j.events))
+	}
+}
+
+// fakeNetTimeoutError is a net.Error with Timeout true.
+type fakeNetTimeoutError struct{}
+
+// Error returns the fake timeout message.
+func (fakeNetTimeoutError) Error() string { return "i/o timeout" }
+
+// Timeout reports this fake as a timeout.
+func (fakeNetTimeoutError) Timeout() bool { return true }
+
+// Temporary reports this fake as temporary.
+func (fakeNetTimeoutError) Temporary() bool { return true }
+
+// Timeout classification: deadline expiries and net timeouts quarantine,
+// everything else does not.
+func TestIsTimeoutSyncError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"generic", errors.New("connection refused"), false},
+		{"deadline", context.DeadlineExceeded, true},
+		{"wrapped deadline", fmt.Errorf("dial peer: %w", context.DeadlineExceeded), true},
+		{"os deadline", os.ErrDeadlineExceeded, true},
+		{"wrapped os deadline", fmt.Errorf("read page: %w", os.ErrDeadlineExceeded), true},
+		{"net timeout", fakeNetTimeoutError{}, true},
+		{"wrapped net timeout", fmt.Errorf("read page: %w", fakeNetTimeoutError{}), true},
+		{"canceled", context.Canceled, false},
+	}
+	for _, tc := range cases {
+		if got := isTimeoutSyncError(tc.err); got != tc.want {
+			t.Fatalf("%s: isTimeoutSyncError = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// flakyPeerSyncer fails one configured peer address with a configured
+// error and answers every other peer at once, counting calls per peer.
+// Successful replies carry a valid-UUID cursor (cursorWA) because
+// cursor advance rejects malformed cursors.
+type flakyPeerSyncer struct {
+	mu       sync.Mutex
+	calls    map[string]int
+	failAddr string
+	err      error
+}
+
+// Sync counts the call, fails the configured address, else succeeds.
+func (f *flakyPeerSyncer) Sync(_ context.Context, peer netip.AddrPort, _ transport.Peer, _ transport.SyncRequest) (transport.SyncResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[peer.String()]++
+	if f.err != nil && peer.String() == f.failAddr {
+		return transport.SyncResponse{}, f.err
+	}
+	return transport.SyncResponse{NextCursor: cursorWA}, nil
+}
+
+// callsFor returns the recorded call count for addr.
+func (f *flakyPeerSyncer) callsFor(addr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[addr]
+}
+
+// setFailure makes Sync fail addr with err.
+func (f *flakyPeerSyncer) setFailure(addr string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAddr = addr
+	f.err = err
+}
+
+// clearFailure restores success for every peer.
+func (f *flakyPeerSyncer) clearFailure() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAddr = ""
+	f.err = nil
+}
+
+// expireQuarantineForTest moves peer's quarantine window into the
+// past so the next tick may run its one half-open probe.
+func expireQuarantineForTest(state pullState, id uuid.UUID) {
+	state.quarantine.mu.Lock()
+	defer state.quarantine.mu.Unlock()
+	if state.quarantine.until == nil {
+		state.quarantine.until = map[uuid.UUID]time.Time{}
+	}
+	state.quarantine.until[id] = time.Now().Add(-time.Second)
+	delete(state.quarantine.probing, id)
+}
+
+// quarantineArmedForTest reports whether quarantine currently holds
+// a window for id.
+func quarantineArmedForTest(state pullState, id uuid.UUID) bool {
+	state.quarantine.mu.Lock()
+	defer state.quarantine.mu.Unlock()
+	_, ok := state.quarantine.until[id]
+	return ok
+}
+
+// A peer burning its tick on a timeout is quarantined: later ticks
+// skip it outright while healthy peers keep syncing every tick.
+// After the window expires exactly one probe runs per tick; a
+// failing probe re-arms the window, a succeeding probe clears it.
+func TestPullTickTimeoutQuarantinesDeadPeer(t *testing.T) {
+	t.Parallel()
+	self := uuid.New()
+	deadID := uuid.New()
+	fastID := uuid.New()
+	dead := keyedNode(deadID, "192.0.2.1:7946")
+	fast := keyedNode(fastID, "192.0.2.2:7946")
+	src := &fakeMembers{list: []peerdiscovery.Node{dead, fast}}
+	fake := &flakyPeerSyncer{calls: map[string]int{}}
+	fake.setFailure("192.0.2.1:8443", fmt.Errorf("dial peer: %w", context.DeadlineExceeded))
+	cursors := map[uuid.UUID]string{}
+	state := testPullState(fake, cursors)
+
+	prev := pullTick(context.Background(), logs.NewNop(), self, src, state, nil)
+	if got := fake.callsFor("192.0.2.1:8443"); got != 1 {
+		t.Fatalf("tick1 dead calls = %d, want 1", got)
+	}
+	if got := fake.callsFor("192.0.2.2:8443"); got != 1 {
+		t.Fatalf("tick1 fast calls = %d, want 1", got)
+	}
+
+	// Quarantined: the dead peer is not dialed, the fast peer still is.
+	prev = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.1:8443"); got != 1 {
+		t.Fatalf("tick2 quarantined dead calls = %d, want 1 (skipped)", got)
+	}
+	if got := fake.callsFor("192.0.2.2:8443"); got != 2 {
+		t.Fatalf("tick2 fast calls = %d, want 2 (not blocked by dead peer)", got)
+	}
+	if cursors[fastID] == "" {
+		t.Fatal("fast peer cursor never advanced while dead peer quarantined")
+	}
+	if cursors[deadID] != "" {
+		t.Fatalf("dead cursor = %q, want unadvanced", cursors[deadID])
+	}
+
+	// Half-open probe after expiry: one dial, failing re-arms.
+	expireQuarantineForTest(state, deadID)
+	prev = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.1:8443"); got != 2 {
+		t.Fatalf("tick3 probe dead calls = %d, want 2 (one half-open probe)", got)
+	}
+	prev = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.1:8443"); got != 2 {
+		t.Fatalf("tick4 re-quarantined dead calls = %d, want 2 (skipped again)", got)
+	}
+
+	// Probe succeeds once the peer is back: quarantine clears and
+	// normal per-tick pulls resume.
+	expireQuarantineForTest(state, deadID)
+	fake.clearFailure()
+	prev = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.1:8443"); got != 3 {
+		t.Fatalf("tick5 recovery probe dead calls = %d, want 3", got)
+	}
+	if cursors[deadID] == "" {
+		t.Fatal("dead peer cursor never advanced after recovery probe")
+	}
+	_ = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.1:8443"); got != 4 {
+		t.Fatalf("tick6 recovered dead calls = %d, want 4 (quarantine cleared)", got)
+	}
+}
+
+// A non-timeout failure never quarantines: the next tick retries.
+func TestPullTickNonTimeoutFailureNotQuarantined(t *testing.T) {
+	t.Parallel()
+	self := uuid.New()
+	peerID := uuid.New()
+	src := &fakeMembers{list: []peerdiscovery.Node{keyedNode(peerID, "192.0.2.7:7946")}}
+	fake := &flakyPeerSyncer{calls: map[string]int{}}
+	fake.setFailure("192.0.2.7:8443", errors.New("connection refused"))
+	state := testPullState(fake, map[uuid.UUID]string{})
+
+	prev := pullTick(context.Background(), logs.NewNop(), self, src, state, nil)
+	_ = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.7:8443"); got != 2 {
+		t.Fatalf("calls after non-timeout failure = %d, want 2 (retried next tick)", got)
+	}
+	if quarantineArmedForTest(state, peerID) {
+		t.Fatal("non-timeout failure armed the quarantine")
+	}
+}
+
+// ctxRespectingStallSyncer mirrors the transport entry check in
+// client.Sync: an expired context fails before any dial. The
+// configured block address instead stalls until its context ends,
+// like a dialed peer burning the tick budget. Every entry is
+// counted per address. Success replies carry cursorWB, a valid
+// UUID cursor advance accepts; the vendored original's
+// "done-<addr>" form would be rejected here.
+type ctxRespectingStallSyncer struct {
+	mu        sync.Mutex
+	calls     map[string]int
+	blockAddr string
+}
+
+// Sync counts the call, fails on an expired context, stalls the
+// configured address until ctx ends, else succeeds.
+func (f *ctxRespectingStallSyncer) Sync(ctx context.Context, peer netip.AddrPort, _ transport.Peer, _ transport.SyncRequest) (transport.SyncResponse, error) {
+	f.mu.Lock()
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[peer.String()]++
+	f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return transport.SyncResponse{}, fmt.Errorf("context cancelled: %w", err)
+	}
+	if peer.String() == f.blockAddr {
+		<-ctx.Done()
+		return transport.SyncResponse{}, fmt.Errorf("stalled sync: %w", ctx.Err())
+	}
+	return transport.SyncResponse{NextCursor: cursorWB}, nil
+}
+
+// callsFor returns the recorded call count for addr.
+func (f *ctxRespectingStallSyncer) callsFor(addr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[addr]
+}
+
+// A meet peer that burns the whole tick budget must not cause the
+// periodic phase to launch healthy peers on the expired tick
+// context: their pre-dial DeadlineExceeded would falsely arm the
+// dead-peer quarantine on them. Tick 1 skips the healthy periodic
+// peer cleanly (zero Sync calls for it); the stalling meet peer,
+// whose sync only failed because the tick context expired during
+// it, is not quarantined either. Tick 2 retries both peers with a
+// fresh budget and the healthy cursor advances. Not parallel: it
+// shrinks the package tick budget and grace.
+func TestPullTickStalledMeetDoesNotQuarantineHealthyPeer(t *testing.T) {
+	oldBudget, oldGrace := pullTickBudget, pullTickGrace
+	pullTickBudget = 200 * time.Millisecond
+	pullTickGrace = 200 * time.Millisecond
+	t.Cleanup(func() {
+		pullTickBudget = oldBudget
+		pullTickGrace = oldGrace
+	})
+
+	self := uuid.New()
+	stallID := uuid.New()
+	healthyID := uuid.New()
+	stall := keyedNode(stallID, "192.0.2.1:7946")
+	healthy := keyedNode(healthyID, "192.0.2.2:7946")
+	src := &fakeMembers{list: []peerdiscovery.Node{
+		{ID: self, Address: mustAddrPort("127.0.0.1:7946"), State: peerdiscovery.NodeStateAlive},
+		stall,
+		healthy,
+	}}
+	fake := &ctxRespectingStallSyncer{calls: map[string]int{}, blockAddr: "192.0.2.1:8443"}
+	cursors := map[uuid.UUID]string{}
+	state := testPullState(fake, cursors)
+	// The healthy peer was already alive last tick, so tick 1 pulls
+	// it only in the periodic phase; the stalling peer is a meet.
+	previous := map[uuid.UUID]peerdiscovery.Node{healthyID: healthy}
+
+	prev := pullTick(context.Background(), logs.NewNop(), self, src, state, previous)
+	if got := fake.callsFor("192.0.2.2:8443"); got != 0 {
+		t.Fatalf("tick1 healthy calls = %d, want 0 (periodic phase skipped cleanly on expired tick context)", got)
+	}
+	if got := fake.callsFor("192.0.2.1:8443"); got != 1 {
+		t.Fatalf("tick1 stalling meet calls = %d, want 1", got)
+	}
+	if cursors[healthyID] != "" {
+		t.Fatalf("tick1 healthy cursor = %q, want unadvanced", cursors[healthyID])
+	}
+	if quarantineArmedForTest(state, healthyID) {
+		t.Fatal("healthy peer quarantined by a pre-dial tick expiry that was not its failure")
+	}
+	if quarantineArmedForTest(state, stallID) {
+		t.Fatal("stalling meet peer quarantined by the tick-budget expiry during its sync, which is not a peer failure")
+	}
+
+	// Fresh budget next tick: the healthy peer syncs and advances;
+	// the stalling peer is retried and stalls again on the new
+	// tick context, still without being quarantined for it.
+	_ = pullTick(context.Background(), logs.NewNop(), self, src, state, prev)
+	if got := fake.callsFor("192.0.2.2:8443"); got != 1 {
+		t.Fatalf("tick2 healthy calls = %d, want 1 (retried with fresh budget)", got)
+	}
+	if got := fake.callsFor("192.0.2.1:8443"); got != 2 {
+		t.Fatalf("tick2 stalling calls = %d, want 2 (tick expiry during sync does not quarantine, so it is retried)", got)
+	}
+	if cursors[healthyID] != cursorWB {
+		t.Fatalf("tick2 healthy cursor = %q, want %q", cursors[healthyID], cursorWB)
+	}
+}
+
+// Defence in depth at the syncOne level: a context already expired
+// before the dial is skipped without a Sync call and without
+// arming the quarantine; the same peer syncs on a live context.
+func TestSyncOneExpiredContextBeforeDialDoesNotQuarantine(t *testing.T) {
+	t.Parallel()
+	peerID := uuid.New()
+	member := keyedNode(peerID, "192.0.2.3:7946")
+	fake := &ctxRespectingStallSyncer{calls: map[string]int{}}
+	cursors := map[uuid.UUID]string{}
+	state := testPullState(fake, cursors)
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if syncOne(ctx, logs.NewNop(), state, member) {
+		t.Fatal("expected failure on an already-expired context")
+	}
+	if got := fake.callsFor("192.0.2.3:8443"); got != 0 {
+		t.Fatalf("calls = %d, want 0 (no dial on expired context)", got)
+	}
+	if quarantineArmedForTest(state, peerID) {
+		t.Fatal("peer quarantined by a pre-dial tick expiry")
+	}
+	if cursors[peerID] != "" {
+		t.Fatalf("cursor = %q, want unadvanced", cursors[peerID])
+	}
+
+	if !syncOne(context.Background(), logs.NewNop(), state, member) {
+		t.Fatal("expected success on a live context after the expired-context skip")
+	}
+	if cursors[peerID] != cursorWB {
+		t.Fatalf("cursor = %q, want %q", cursors[peerID], cursorWB)
+	}
+}
+
+// A tick context expiring during Sync (dial or page fetch already
+// under way on a live context) must not arm the quarantine either:
+// the budget expiry is a loop-level signal, not a peer failure. The
+// stall syncer waits for ctx.Done and returns its DeadlineExceeded,
+// like a page fetch cut short by the tick budget. A genuine
+// transport timeout on a still-live context (the per-page 10s
+// timeout inside the 15s tick budget) still arms, as the contrast
+// at the end shows.
+func TestSyncOneTickExpiryDuringSyncDoesNotQuarantine(t *testing.T) {
+	t.Parallel()
+
+	peerID := uuid.New()
+	member := keyedNode(peerID, "192.0.2.3:7946")
+	fake := &ctxRespectingStallSyncer{calls: map[string]int{}, blockAddr: "192.0.2.3:8443"}
+	cursors := map[uuid.UUID]string{}
+	state := testPullState(fake, cursors)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if syncOne(ctx, logs.NewNop(), state, member) {
+		t.Fatal("expected failure when the tick context expires during sync")
+	}
+	if got := fake.callsFor("192.0.2.3:8443"); got != 1 {
+		t.Fatalf("calls = %d, want 1 (dialed on a live context, then tick expired)", got)
+	}
+	if quarantineArmedForTest(state, peerID) {
+		t.Fatal("peer quarantined by a tick-budget expiry during sync")
+	}
+	if _, ok := state.quarantine.allow(peerID); !ok {
+		t.Fatal("allow must still be true next tick after a tick expiry during sync")
+	}
+	if cursors[peerID] != "" {
+		t.Fatalf("cursor = %q, want unadvanced", cursors[peerID])
+	}
+
+	// Contrast: the same timeout-class error while the context is
+	// still alive is a genuine transport timeout and arms.
+	timeoutPeerID := uuid.New()
+	timeoutMember := keyedNode(timeoutPeerID, "192.0.2.4:7946")
+	timeoutFake := &flakyPeerSyncer{calls: map[string]int{}}
+	timeoutFake.setFailure("192.0.2.4:8443", fmt.Errorf("read page: %w", context.DeadlineExceeded))
+	timeoutState := testPullState(timeoutFake, map[uuid.UUID]string{})
+	if syncOne(context.Background(), logs.NewNop(), timeoutState, timeoutMember) {
+		t.Fatal("expected timeout failure on a live context")
+	}
+	if !quarantineArmedForTest(timeoutState, timeoutPeerID) {
+		t.Fatal("genuine transport timeout on a live context must arm the quarantine")
+	}
+}
+
+// The hint path shares the tick quarantine: a hint for a
+// quarantined peer does not dial, a hint after expiry claims the
+// half-open probe (a failing probe re-arms), and a succeeding hint
+// probe clears the quarantine so later hints pull normally.
+func TestHandleHintQuarantinedPeerSkippedAndProbeClears(t *testing.T) {
+	t.Parallel()
+	self := uuid.New()
+	peerID := uuid.New()
+	peer := keyedNode(peerID, "192.0.2.20:7946")
+	src := &fakeMembers{list: []peerdiscovery.Node{peer}}
+	fake := &flakyPeerSyncer{calls: map[string]int{}}
+	fake.setFailure("192.0.2.20:8443", fmt.Errorf("dial peer: %w", context.DeadlineExceeded))
+	cursors := map[uuid.UUID]string{}
+	state := testPullState(fake, cursors)
+	previous := map[uuid.UUID]peerdiscovery.Node{}
+	hint := hints.Hint{Origin: peerID, Tip: uuid.New()}
+
+	// Arm the quarantine through a timeout-class sync failure.
+	if syncOne(context.Background(), logs.NewNop(), state, peer) {
+		t.Fatal("expected timeout failure to arm quarantine")
+	}
+	if got := fake.callsFor("192.0.2.20:8443"); got != 1 {
+		t.Fatalf("calls after arming sync = %d, want 1", got)
+	}
+	if !quarantineArmedForTest(state, peerID) {
+		t.Fatal("quarantine not armed after timeout failure")
+	}
+
+	// Quarantined: the hint must not dial.
+	_ = handleHint(context.Background(), logs.NewNop(), self, src, state, previous, hint)
+	if got := fake.callsFor("192.0.2.20:8443"); got != 1 {
+		t.Fatalf("calls after quarantined hint = %d, want 1 (hint skipped, no dial)", got)
+	}
+
+	// Expired: the hint claims the probe; it still fails, so the
+	// window re-arms and the next hint is skipped again.
+	expireQuarantineForTest(state, peerID)
+	_ = handleHint(context.Background(), logs.NewNop(), self, src, state, previous, hint)
+	if got := fake.callsFor("192.0.2.20:8443"); got != 2 {
+		t.Fatalf("calls after failing hint probe = %d, want 2 (one probe)", got)
+	}
+	if !quarantineArmedForTest(state, peerID) {
+		t.Fatal("failing hint probe did not re-arm the quarantine")
+	}
+	_ = handleHint(context.Background(), logs.NewNop(), self, src, state, previous, hint)
+	if got := fake.callsFor("192.0.2.20:8443"); got != 2 {
+		t.Fatalf("calls after re-armed hint = %d, want 2 (hint skipped again)", got)
+	}
+
+	// Expired again and the peer is back: the hint probe succeeds,
+	// clears the quarantine, and later hints pull normally.
+	expireQuarantineForTest(state, peerID)
+	fake.clearFailure()
+	_ = handleHint(context.Background(), logs.NewNop(), self, src, state, previous, hint)
+	if got := fake.callsFor("192.0.2.20:8443"); got != 3 {
+		t.Fatalf("calls after succeeding hint probe = %d, want 3", got)
+	}
+	if cursors[peerID] != cursorWA {
+		t.Fatalf("cursor = %q, want %q", cursors[peerID], cursorWA)
+	}
+	if quarantineArmedForTest(state, peerID) {
+		t.Fatal("succeeding hint probe did not clear the quarantine")
+	}
+	_ = handleHint(context.Background(), logs.NewNop(), self, src, state, previous, hint)
+	if got := fake.callsFor("192.0.2.20:8443"); got != 4 {
+		t.Fatalf("calls after cleared hint = %d, want 4 (normal pulls resume)", got)
+	}
+}
+
+// A probe slot left behind by a wedged, context-ignoring sync
+// goroutine must not exclude the peer forever: once the probing
+// timestamp ages past the quarantine window, allow re-claims it.
+func TestPeerQuarantineAllowReclaimsStaleProbe(t *testing.T) {
+	t.Parallel()
+
+	// Nil quarantine behaves as no quarantine and never panics, so
+	// pullState literals without the field keep working.
+	var nilQ *peerQuarantine
+	nilID := uuid.New()
+	if _, ok := nilQ.allow(nilID); !ok {
+		t.Fatal("nil quarantine must allow")
+	}
+	nilQ.recordTimeout(nilID)
+	nilQ.recordSuccess(nilID)
+	nilQ.probeDone(nilID)
+
+	q := newPeerQuarantine()
+	id := uuid.New()
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("peer without quarantine entry must be allowed")
+	}
+	q.recordTimeout(id)
+	if _, ok := q.allow(id); ok {
+		t.Fatal("peer inside quarantine window must be refused")
+	}
+
+	// Window expired but the probe goroutine wedged: its probing
+	// timestamp is older than the window, so allow re-claims.
+	now := time.Now()
+	q.mu.Lock()
+	q.until[id] = now.Add(-time.Second)
+	q.probing[id] = probeClaim{at: now.Add(-peerQuarantineWindow - time.Second), gen: 1}
+	q.genSeq = 1
+	q.mu.Unlock()
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("stale (wedged) probe was not reclaimed")
+	}
+	// The re-claim refreshed the timestamp: a duplicate allow is
+	// refused while the new probe is in flight.
+	if _, ok := q.allow(id); ok {
+		t.Fatal("fresh probe re-claim must refuse a duplicate allow")
+	}
+	// probeDone releases only the slot; the expired window still
+	// lets the next caller probe.
+	q.probeDone(id)
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("allow after probeDone must succeed")
+	}
+	// Success clears both maps: afterwards allows are unconditional.
+	q.recordSuccess(id)
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("cleared quarantine must allow (first allow)")
+	}
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("cleared quarantine must allow (second allow)")
+	}
+}
+
+// Probe generation tokens keep a lingering goroutine from a
+// reclaimed probe from clobbering the current probe's outcome:
+// after gen1's claim ages out and allow re-claims gen2, every
+// gen1 record is a no-op.
+func TestPeerQuarantineGenerationTokensStaleRecordsNoOp(t *testing.T) {
+	t.Parallel()
+
+	q := newPeerQuarantine()
+	id := uuid.New()
+	q.recordTimeoutGen(id, 0)
+	q.mu.Lock()
+	q.until[id] = time.Now().Add(-time.Second)
+	q.mu.Unlock()
+
+	gen1, ok := q.allow(id)
+	if !ok || gen1 == 0 {
+		t.Fatalf("first probe claim = (%d, %v), want a nonzero generation and true", gen1, ok)
+	}
+	if _, ok := q.allow(id); ok {
+		t.Fatal("fresh gen1 probe must refuse a duplicate allow")
+	}
+
+	// Gen1's goroutine wedges: age its claim past the window and
+	// let allow reclaim the slot for gen2.
+	q.mu.Lock()
+	q.probing[id] = probeClaim{at: time.Now().Add(-peerQuarantineWindow - time.Second), gen: gen1}
+	q.mu.Unlock()
+	gen2, ok := q.allow(id)
+	if !ok {
+		t.Fatal("stale gen1 probe was not reclaimed")
+	}
+	if gen2 == gen1 {
+		t.Fatalf("reclaim generation = %d, want a fresh generation != gen1 %d", gen2, gen1)
+	}
+
+	// The gen1 lingerer finally records all three outcomes: none
+	// may arm, clear, or release gen2's probe.
+	q.probeDoneGen(id, gen1)
+	q.recordTimeoutGen(id, gen1)
+	q.recordSuccessGen(id, gen1)
+	q.mu.Lock()
+	until, armed := q.until[id]
+	claim, probing := q.probing[id]
+	q.mu.Unlock()
+	if !armed {
+		t.Fatal("stale gen1 records must not clear the quarantine entry")
+	}
+	if until.After(time.Now()) {
+		t.Fatal("stale gen1 recordTimeout armed a fresh quarantine window")
+	}
+	if !probing || claim.gen != gen2 {
+		t.Fatalf("probing = %+v (present %v), want gen2 %d still owning the slot", claim, probing, gen2)
+	}
+	if _, ok := q.allow(id); ok {
+		t.Fatal("gen2 probe slot must still refuse duplicates after stale gen1 records")
+	}
+}
+
+// A matching generation records normally, a generation whose
+// probing entry is already gone records as a no-op (it must not
+// re-arm a just-cleared peer), and generation 0 stays the legacy
+// unconditional token direct syncOne callers use.
+func TestPeerQuarantineGenerationTokensAbsentAndLegacy(t *testing.T) {
+	t.Parallel()
+
+	q := newPeerQuarantine()
+	id := uuid.New()
+	q.recordTimeoutGen(id, 0)
+	q.mu.Lock()
+	q.until[id] = time.Now().Add(-time.Second)
+	q.mu.Unlock()
+
+	gen, ok := q.allow(id)
+	if !ok || gen == 0 {
+		t.Fatalf("probe claim = (%d, %v), want a nonzero generation and true", gen, ok)
+	}
+
+	// The current probe's success clears the quarantine.
+	q.recordSuccessGen(id, gen)
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("matching recordSuccessGen must clear the quarantine")
+	}
+
+	// With the probing entry gone, a late record under the same
+	// generation is a no-op: it must not re-arm the cleared peer.
+	q.recordTimeoutGen(id, gen)
+	if _, ok := q.allow(id); !ok {
+		t.Fatal("record with an absent probing entry must be a no-op, peer must stay allowed")
+	}
+
+	// Legacy generation 0 records unconditionally, as direct
+	// syncOne callers (which never claim) rely on.
+	legacyID := uuid.New()
+	q.recordTimeoutGen(legacyID, 0)
+	if _, ok := q.allow(legacyID); ok {
+		t.Fatal("legacy gen0 recordTimeout must arm the quarantine")
+	}
+	q.recordSuccessGen(legacyID, 0)
+	if _, ok := q.allow(legacyID); !ok {
+		t.Fatal("legacy gen0 recordSuccess must clear the quarantine")
 	}
 }
 

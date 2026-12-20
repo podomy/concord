@@ -181,24 +181,63 @@ func (w *MemberlistLogWriter) Write(p []byte) (int, error) {
 }
 
 // baseMemberlistConfig returns the tuned local config for node. Probe
-// intervals relax toward LAN values so jitter stops false-suspecting
-// healthy peers; TCPTimeout stays 1s so dead anchors fail fast.
+// intervals use a fast-failover profile for small LAN clusters;
+// TCPTimeout stays 1s so dead anchors fail fast.
 func baseMemberlistConfig(logger *logs.Logger, node Node, advertise netip.Addr, gossipKey []byte) (*memberlist.Config, error) {
 	config := memberlist.DefaultLocalConfig()
 	config.Name = node.ID.String()
 	config.BindAddr = node.Address.Addr().String()
 	config.BindPort = int(node.Address.Port())
 
-	// Production runs on real WLANs, not loopback: relax the probe path
-	// toward LAN values so jitter spikes stop false-suspecting healthy
-	// peers (see docs/scaling.md). Deliberately not the full LAN preset:
-	// TCPTimeout stays 1s so dead anchors and TCP pings fail fast,
-	// SuspicionMult stays 3 for quick orphan failover, push/pull stays
-	// 15s for fast healing.
+	// Fast-failover profile for LAN and small clusters, where the
+	// probe budget dominates time-to-dead. Memberlist computes the
+	// suspicion timeout as SuspicionMult * max(1, log10(N)) *
+	// ProbeInterval (util.go suspicionTimeout), so at N=3 the old
+	// profile (mult 3, interval 1s, the DefaultLocalConfig default)
+	// held a suspect node for about 3s after a failed probe, and the
+	// failed probe itself waited out the 1s round-robin interval
+	// plus the 500ms direct timeout and indirect checks. Bench kill
+	// runs latched mesh_count 2 at kill+4.5s to 6.5s under that
+	// profile. SuspicionMult stays 2 and ProbeInterval is 600ms:
+	// the suspicion floor is 2*max(1, log10(N))*600ms, i.e. 1.2s at
+	// N=3 (vs 3s old), and declare-dead lands near 1.7s to 2.2s once
+	// the probe round is added.
+	//
+	// ProbeInterval must stay above ProbeTimeout. In memberlist
+	// v0.5.4 state.go, probeNode scales the interval through
+	// awareness.ScaleTimeout and registers the ack handler with
+	// setProbeChannels(seqNo, ackCh, nackCh, probeInterval): the
+	// handler's AfterFunc expiry (the awareness-scaled
+	// ProbeInterval) deletes the ackHandlers entry, after which
+	// invokeAckHandler drops late acks, and the TCP fallback
+	// deadline (sent+probeInterval, enforced in
+	// sendPingAndWaitForAck) has already passed. With a 200ms
+	// interval under the 500ms ProbeTimeout the handler expired
+	// before the direct-ping timeout fired, so the indirect and
+	// TCP fallbacks launched into a dead window and could never
+	// deliver an ack. At 600ms the 500ms direct timeout fires
+	// first while the handler and the fallback deadline still
+	// have 100ms (more once awareness scales the interval up), so
+	// both fallbacks can fire. SuspicionMult=2 also gives
+	// k=SuspicionMult-2=0 in suspectNode, so newSuspicion starts
+	// at the minimum timeout and confirmations cannot move it.
+	// Tradeoff: a 1.2s suspicion window gives a merely slow or
+	// briefly partitioned peer less time to refute before it is
+	// declared dead, so under burst load (ceiling-phase CPU
+	// saturation) a false DEAD declaration is more likely than
+	// under the old profile. Refutation still applies while a node
+	// is suspect (suspicion is not dead until the timeout fires,
+	// and a live suspect refutes with a higher incarnation), and
+	// indirect checks plus the TCP fallback still run before a
+	// suspect is raised, so a single lost ping does not suspect a
+	// peer. TCPTimeout stays 1s so dead anchors fail fast,
+	// push/pull stays 15s for fast healing.
 	config.ProbeTimeout = 500 * time.Millisecond
 	config.IndirectChecks = 3
 	config.RetransmitMult = 4
 	config.GossipInterval = 200 * time.Millisecond
+	config.ProbeInterval = 600 * time.Millisecond
+	config.SuspicionMult = 2
 
 	// Gossip encryption uses a provisioned cluster-wide secret, identical
 	// on every node. Both verify flags enforce encrypted-only gossip in
