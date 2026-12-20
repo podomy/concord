@@ -1099,6 +1099,159 @@ func TestServiceReplyExpiredPurged(t *testing.T) {
 	}
 }
 
+// TestServicePurgeBeforeDuplicate proves expiry purges before the
+// duplicate check in BeginCall and EnqueueRequest: a same-key reuse
+// after the deadline succeeds with no intervening sweep, in the
+// queued and active server sets alike.
+func TestServicePurgeBeforeDuplicate(t *testing.T) {
+	t.Parallel()
+
+	guid := serviceTestGUID()
+	clientClock := &serviceFakeClock{}
+	client := NewServiceClient(clientClock.Now, false, nil)
+
+	err := client.BeginCall(context.Background(), "/svc", guid, 1, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("begin finite: %v", err)
+	}
+
+	clientClock.Advance(100000001)
+
+	err = client.BeginCall(context.Background(), "/svc", guid, 1, InfiniteDuration())
+	if err != nil {
+		t.Fatalf("same-key begin after expiry without sweep: %v", err)
+	}
+
+	if got := client.TimeoutCount(); got != 1 {
+		t.Fatalf("client timeouts = %d, want 1 purged by second BeginCall", got)
+	}
+
+	if got := client.PendingCount(); got != 1 {
+		t.Fatalf("client pending = %d, want 1 reused call", got)
+	}
+
+	serverClock := &serviceFakeClock{}
+	server := NewServiceServer(serverClock.Now, false, nil)
+
+	err = server.EnqueueRequest(context.Background(), "/svc", guid, 1, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("enqueue finite queued: %v", err)
+	}
+
+	serverClock.Advance(100000001)
+
+	err = server.EnqueueRequest(context.Background(), "/svc", guid, 1, InfiniteDuration())
+	if err != nil {
+		t.Fatalf("same-key enqueue after queued expiry without sweep: %v", err)
+	}
+
+	if got := server.TimeoutCount(); got != 1 {
+		t.Fatalf("server timeouts = %d, want 1 purged by second EnqueueRequest", got)
+	}
+
+	if got := server.QueuedCount(); got != 1 {
+		t.Fatalf("server queued = %d, want 1 reused request", got)
+	}
+
+	assertActiveEnqueueReuseAfterExpiry(t, guid)
+}
+
+// assertActiveEnqueueReuseAfterExpiry pins same-key reuse after
+// expiry for a request already taken into the active set.
+func assertActiveEnqueueReuseAfterExpiry(t *testing.T, guid [8]byte) {
+	t.Helper()
+
+	activeClock := &serviceFakeClock{}
+	activeServer := NewServiceServer(activeClock.Now, false, nil)
+
+	err := activeServer.EnqueueRequest(context.Background(), "/svc", guid, 2, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("enqueue finite active: %v", err)
+	}
+
+	if _, ok := activeServer.TakeRequest(); !ok {
+		t.Fatalf("take finite request failed")
+	}
+
+	activeClock.Advance(100000001)
+
+	err = activeServer.EnqueueRequest(context.Background(), "/svc", guid, 2, InfiniteDuration())
+	if err != nil {
+		t.Fatalf("same-key enqueue after active expiry without sweep: %v", err)
+	}
+
+	if got := activeServer.TimeoutCount(); got != 1 {
+		t.Fatalf("active server timeouts = %d, want 1 purged by second EnqueueRequest", got)
+	}
+}
+
+// TestServiceFailGoneAttributesExpired proves FailServerGone,
+// FailAllServerGone, and FailClientGone purge expired entries first:
+// an entry past its deadline counts as a timeout, not as gone.
+func TestServiceFailGoneAttributesExpired(t *testing.T) {
+	t.Parallel()
+
+	guid := serviceTestGUID()
+	clientClock := &serviceFakeClock{}
+	client := NewServiceClient(clientClock.Now, false, nil)
+
+	err := client.BeginCall(context.Background(), "/svc", guid, 7, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("begin finite: %v", err)
+	}
+
+	err = client.BeginCall(context.Background(), "/svc", guid, 8, InfiniteDuration())
+	if err != nil {
+		t.Fatalf("begin infinite: %v", err)
+	}
+
+	clientClock.Advance(100000001)
+
+	err = client.FailServerGone("/svc", guid, 7)
+	if !errors.Is(err, ErrServiceNoPending) {
+		t.Fatalf("fail gone on expired = %v, want no pending", err)
+	}
+
+	if got := client.GoneCount(); got != 0 {
+		t.Fatalf("client gone = %d, want 0 for expired entry", got)
+	}
+
+	if got := client.TimeoutCount(); got != 1 {
+		t.Fatalf("client timeouts = %d, want 1 for expired entry", got)
+	}
+
+	if n := client.FailAllServerGone("/svc"); n != 1 {
+		t.Fatalf("fail all after expiry = %d, want 1 live call", n)
+	}
+
+	if got := client.GoneCount(); got != 1 {
+		t.Fatalf("client gone after fail all = %d, want 1 live call", got)
+	}
+
+	serverClock := &serviceFakeClock{}
+	server := NewServiceServer(serverClock.Now, false, nil)
+
+	err = server.EnqueueRequest(context.Background(), "/svc", guid, 7, NewDuration(0, 100000000))
+	if err != nil {
+		t.Fatalf("enqueue finite: %v", err)
+	}
+
+	serverClock.Advance(100000001)
+
+	err = server.FailClientGone("/svc", guid, 7)
+	if !errors.Is(err, ErrServiceNoRequest) {
+		t.Fatalf("fail client gone on expired = %v, want no request", err)
+	}
+
+	if got := server.GoneCount(); got != 0 {
+		t.Fatalf("server gone = %d, want 0 for expired entry", got)
+	}
+
+	if got := server.TimeoutCount(); got != 1 {
+		t.Fatalf("server timeouts = %d, want 1 for expired entry", got)
+	}
+}
+
 // TestServiceClientPendingBounded proves BeginCall past the bound
 // fails loudly instead of growing the pending map without bound.
 func TestServiceClientPendingBounded(t *testing.T) {

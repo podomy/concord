@@ -252,6 +252,15 @@ type netConn struct {
 	// closed for business: no reconnect, and Receive plus every
 	// writer fail with it.
 	fatalErr error
+	// closeDone closes when the first Close teardown completes.
+	// Concurrent later Close calls wait on it instead of returning
+	// nil mid-teardown. Lazily created under mu for hand-built
+	// connections; Dial creates it eagerly.
+	closeDone chan struct{}
+	// closeErr is the first Close teardown outcome, written under mu
+	// before closeDone closes so every waiter reports the same
+	// outcome as the closer that ran the teardown.
+	closeErr error
 }
 
 // keepAliveOf returns the effective keepalive, defaulting when zero.
@@ -424,6 +433,7 @@ func Dial(ctx context.Context, cfg MqttConfig) (*netConn, error) {
 		keepAliveChanged: make(chan struct{}),
 		ackTimeout:       ackWaitTimeout,
 		pingStop:         make(chan struct{}),
+		closeDone:        make(chan struct{}),
 		pingParkedCh:     make(chan struct{}, 1),
 		endpoint:         endpoint,
 		tlsConfig:        tlsConfig,
@@ -1323,9 +1333,13 @@ func (c *netConn) abandonInflight(id uint16, ack chan error) {
 
 // writePacketLocked writes one packet with an operation label.
 //
-// Two refusals run before any bytes move. A latched fatal broker
+// Three refusals run before any bytes move, in order: fatal, then
+// closed, then size. A latched fatal broker
 // DISCONNECT fails here so no write path (publish, ping, flush)
-// puts bytes on a session the broker already ended. The broker
+// puts bytes on a session the broker already ended. The closed
+// check refuses writes racing session teardown (a QoS 0 publish
+// that passed waitResume before Close marked the session must not
+// write to the dying socket and report success). The broker
 // MaximumPacketSize check is the central outbound bound: it covers
 // every writePacketLocked caller (publish, subscribe, discovery and
 // service publishes, deferred-replay flush) with the latest applied
@@ -1351,6 +1365,10 @@ func (c *netConn) writePacketLocked(packet []byte, op string) error {
 	fatal := c.fatalError()
 	if fatal != nil {
 		return fmt.Errorf("mqtt: %s after broker disconnect: %w", op, fatal)
+	}
+
+	if c.snapshotClosed() {
+		return fmt.Errorf("mqtt: %s after close: %w", op, dataplane.ErrBackendClosed)
 	}
 
 	err := c.checkOutboundSize(packet)
@@ -1811,18 +1829,54 @@ func clearBytes(b []byte) {
 // the secret wipe plus goodbye plus socket close (the swap itself
 // additionally takes writeMu, but the socket close here does not,
 // so writeMu is not the exclusion lock).
+//
+// Concurrent and later Close calls wait on closeDone until the
+// first closer's teardown completes, then report that teardown's
+// outcome, instead of returning nil while the goodbye and socket
+// close are still in flight. The wait is bounded by the teardown
+// itself: the reconMu acquisition waits out at most one redial
+// attempt (dial-timeout bounded) and the goodbye write carries its
+// own short deadline.
 func (c *netConn) Close() error {
 	c.mu.Lock()
+	if c.closeDone == nil {
+		c.closeDone = make(chan struct{})
+	}
+
+	done := c.closeDone
+
 	if c.closed {
 		c.mu.Unlock()
 
-		return nil
+		<-done
+
+		c.mu.Lock()
+		err := c.closeErr
+		c.mu.Unlock()
+
+		return err
 	}
 
 	c.closed = true
 	c.failWaitersLocked(fmt.Errorf("mqtt: close: %w", dataplane.ErrBackendClosed))
 	c.mu.Unlock()
 
+	err := c.runCloseTeardown()
+
+	c.mu.Lock()
+	c.closeErr = err
+	close(done)
+	c.mu.Unlock()
+
+	return err
+}
+
+// runCloseTeardown performs the Close teardown after the caller has
+// marked the session closed and failed its waiters: stop the
+// lifetime and ping loops, wake resume-gated writers, then under
+// reconMu wipe secrets, send the goodbye unless fatal latched, and
+// close the socket.
+func (c *netConn) runCloseTeardown() error {
 	if c.stop != nil {
 		c.stop()
 	}

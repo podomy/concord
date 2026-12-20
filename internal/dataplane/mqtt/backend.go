@@ -652,6 +652,17 @@ func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, err
 	}
 }
 
+// pumpRetryInitialDelay is the first Receive-error retry wait in
+// the pump loop, doubling per consecutive error up to
+// pumpRetryMaxDelay and resetting on the next success. A connection
+// whose Receive errors instantly (a wedged or closed-underneath
+// conn) would otherwise spin the pump at a fixed 10 ms cadence
+// forever.
+const pumpRetryInitialDelay = 10 * time.Millisecond
+
+// pumpRetryMaxDelay caps the pump Receive-error retry backoff.
+const pumpRetryMaxDelay = time.Second
+
 // pump routes connection samples to the cache or the take inbox.
 //
 // It runs from the first JoinDiscovery until Close. Discovery topics
@@ -659,8 +670,12 @@ func (b *Backend) TakeBytes(ctx context.Context) (dataplane.IncomingMessage, err
 // no take. Data legs queue for the take paths; a full inbox evicts
 // the oldest sample and counts one drop. The lifetime context detaches
 // cancel from the join call so the pump outlives it; Close ends the
-// pump by closing the connection.
+// pump by closing the connection. Receive errors back off
+// exponentially (10 ms doubling to a 1 s cap, reset on success) so a
+// persistently erroring connection cannot spin the loop.
 func (b *Backend) pump(ctx context.Context) {
+	delay := pumpRetryInitialDelay
+
 	for {
 		wire, err := b.conn.Receive(ctx)
 		if err != nil {
@@ -671,12 +686,18 @@ func (b *Backend) pump(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(10 * time.Millisecond):
+			case <-time.After(delay):
+			}
+
+			delay *= 2
+			if delay > pumpRetryMaxDelay {
+				delay = pumpRetryMaxDelay
 			}
 
 			continue
 		}
 
+		delay = pumpRetryInitialDelay
 		b.stageWire(wire)
 	}
 }

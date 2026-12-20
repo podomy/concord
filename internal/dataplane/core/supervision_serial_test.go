@@ -1075,3 +1075,352 @@ func runSerialRevivalFailure(t *testing.T, group *SerialGroup, calls map[string]
 		t.Fatalf("serial: group active after failed %s, want inactive", tc.name)
 	}
 }
+
+// errSerialLifecycleBoom is the induced lifecycle callback failure.
+var errSerialLifecycleBoom = errors.New("serial test: lifecycle boom")
+
+// serialLifecycleCounts counts lifecycle callback invocations for one
+// fake entity and fails callbacks while their fail flag is set.
+type serialLifecycleCounts struct {
+	configure      atomic.Int32
+	activate       atomic.Int32
+	failConfigure  atomic.Bool
+	failActivate   atomic.Bool
+	failDeactivate atomic.Bool
+	failCleanup    atomic.Bool
+	failShutdown   atomic.Bool
+}
+
+// serialLifecycleSnapshot is a point in time copy of bring-up counts.
+type serialLifecycleSnapshot struct {
+	configure int32
+	activate  int32
+}
+
+// snapshot returns the current Configure and Activate counts.
+func (c *serialLifecycleCounts) snapshot() serialLifecycleSnapshot {
+	return serialLifecycleSnapshot{configure: c.configure.Load(), activate: c.activate.Load()}
+}
+
+// newSerialCountingEntity builds one entity whose lifecycle callbacks
+// count invocations through counts and fail while the matching fail
+// flag is set.
+func newSerialCountingEntity(name string, counts *serialLifecycleCounts, take func() bool) SerialEntity {
+	return SerialEntity{
+		Name: name,
+		Configure: func() error {
+			counts.configure.Add(1)
+
+			if counts.failConfigure.Load() {
+				return fmt.Errorf("configure %s: %w", name, errSerialLifecycleBoom)
+			}
+
+			return nil
+		},
+		Activate: func() error {
+			counts.activate.Add(1)
+
+			if counts.failActivate.Load() {
+				return fmt.Errorf("activate %s: %w", name, errSerialLifecycleBoom)
+			}
+
+			return nil
+		},
+		Deactivate: func() error {
+			if counts.failDeactivate.Load() {
+				return fmt.Errorf("deactivate %s: %w", name, errSerialLifecycleBoom)
+			}
+
+			return nil
+		},
+		Cleanup: func() error {
+			if counts.failCleanup.Load() {
+				return fmt.Errorf("cleanup %s: %w", name, errSerialLifecycleBoom)
+			}
+
+			return nil
+		},
+		Shutdown: func() error {
+			if counts.failShutdown.Load() {
+				return fmt.Errorf("shutdown %s: %w", name, errSerialLifecycleBoom)
+			}
+
+			return nil
+		},
+		Take: take,
+	}
+}
+
+// assertSerialLifecycleDelta fails unless counts moved from before by
+// exactly the wanted Configure and Activate deltas.
+func assertSerialLifecycleDelta(t *testing.T, name string, counts *serialLifecycleCounts, before serialLifecycleSnapshot, wantConfigure, wantActivate int32) {
+	t.Helper()
+
+	now := counts.snapshot()
+
+	if got := now.configure - before.configure; got != wantConfigure {
+		t.Fatalf("serial: %s configure delta = %d, want %d", name, got, wantConfigure)
+	}
+
+	if got := now.activate - before.activate; got != wantActivate {
+		t.Fatalf("serial: %s activate delta = %d, want %d", name, got, wantActivate)
+	}
+}
+
+// assertSerialTakesRun fails unless one SpinOnce called every named
+// take counter at least once after resetting them.
+func assertSerialTakesRun(t *testing.T, group *SerialGroup, calls map[string]*atomic.Int32) {
+	t.Helper()
+
+	for _, counter := range calls {
+		counter.Store(0)
+	}
+
+	if group.SpinOnce() {
+		t.Fatalf("serial: spin reported work from all-false takes")
+	}
+
+	for name, counter := range calls {
+		if counter.Load() == 0 {
+			t.Fatalf("serial: entity %s Take never ran, want delivered", name)
+		}
+	}
+}
+
+// TestSerialRevivalCallbackCounts proves revival re-runs bring-up
+// callbacks only on torn-down entities: a partial Deactivate leaves
+// the third entity deactivated so revival Activate re-runs it exactly
+// once and healthy entities get nothing.
+func TestSerialRevivalCallbackCounts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deactivate revival reruns activate only on torn down", checkSerialRevivalDeactivateCallbacks)
+	t.Run("shutdown revival reruns configure only on torn down", checkSerialRevivalShutdownCallbacks)
+	t.Run("detach cleanup revival reruns both on torn down", checkSerialRevivalDetachCallbacks)
+	t.Run("activate revival failure keeps flag", checkSerialRevivalActivateFailureKeepsFlag)
+	t.Run("configure revival failure keeps flag", checkSerialRevivalConfigureFailureKeepsFlag)
+}
+
+// newSerialCountingGroup builds an active group over named counting
+// entities, returning per-name lifecycle and take counters.
+func newSerialCountingGroup(t *testing.T, names ...string) (*SerialGroup, map[string]*serialLifecycleCounts, map[string]*atomic.Int32) {
+	t.Helper()
+
+	counts := make(map[string]*serialLifecycleCounts, len(names))
+	calls := make(map[string]*atomic.Int32, len(names))
+	entities := make([]SerialEntity, 0, len(names))
+
+	for _, name := range names {
+		counts[name] = &serialLifecycleCounts{}
+		calls[name] = &atomic.Int32{}
+		entities = append(entities, newSerialCountingEntity(name, counts[name], serialCountingTake(calls[name])))
+	}
+
+	return newSerialTestGroup(t, entities...), counts, calls
+}
+
+// checkSerialRevivalDeactivateCallbacks pins Activate-only revival.
+func checkSerialRevivalDeactivateCallbacks(t *testing.T) {
+	t.Helper()
+
+	group, counts, calls := newSerialCountingGroup(t, "e1", "e2", "e3")
+	defer group.Destroy()
+
+	counts["e2"].failDeactivate.Store(true)
+
+	if err := group.Deactivate(); err == nil {
+		t.Fatalf("serial: partial deactivate succeeded, want error")
+	}
+
+	before := map[string]serialLifecycleSnapshot{}
+
+	for name, counter := range counts {
+		before[name] = counter.snapshot()
+	}
+
+	if err := group.Configure(); err != nil {
+		t.Fatalf("serial: revival configure after partial deactivate: %v", err)
+	}
+
+	for _, name := range []string{"e1", "e2", "e3"} {
+		assertSerialLifecycleDelta(t, name, counts[name], before[name], 0, 0)
+	}
+
+	if err := group.Activate(); err != nil {
+		t.Fatalf("serial: revival activate after partial deactivate: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "e1", counts["e1"], before["e1"], 0, 0)
+	assertSerialLifecycleDelta(t, "e2", counts["e2"], before["e2"], 0, 0)
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before["e3"], 0, 1)
+	assertSerialTakesRun(t, group, calls)
+}
+
+// checkSerialRevivalShutdownCallbacks pins Configure-only revival.
+func checkSerialRevivalShutdownCallbacks(t *testing.T) {
+	t.Helper()
+
+	group, counts, calls := newSerialCountingGroup(t, "e1", "e2", "e3")
+	defer group.Destroy()
+
+	counts["e2"].failShutdown.Store(true)
+
+	if err := group.Shutdown(); err == nil {
+		t.Fatalf("serial: partial shutdown succeeded, want error")
+	}
+
+	before := map[string]serialLifecycleSnapshot{}
+
+	for name, counter := range counts {
+		before[name] = counter.snapshot()
+	}
+
+	if err := group.Configure(); err != nil {
+		t.Fatalf("serial: revival configure after partial shutdown: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "e1", counts["e1"], before["e1"], 0, 0)
+	assertSerialLifecycleDelta(t, "e2", counts["e2"], before["e2"], 0, 0)
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before["e3"], 1, 0)
+
+	if err := group.Activate(); err != nil {
+		t.Fatalf("serial: revival activate after partial shutdown: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "e1", counts["e1"], before["e1"], 0, 0)
+	assertSerialLifecycleDelta(t, "e2", counts["e2"], before["e2"], 0, 0)
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before["e3"], 1, 0)
+	assertSerialTakesRun(t, group, calls)
+}
+
+// checkSerialRevivalDetachCallbacks pins a cleanup-torn-down entity
+// gets both Configure and Activate revival exactly once.
+func checkSerialRevivalDetachCallbacks(t *testing.T) {
+	t.Helper()
+
+	group, counts, calls := newSerialCountingGroup(t, "other", "worker")
+	defer group.Destroy()
+
+	counts["worker"].failCleanup.Store(true)
+
+	if err := group.Detach("worker"); err == nil {
+		t.Fatalf("serial: detach with failing cleanup succeeded, want error")
+	}
+
+	beforeOther := counts["other"].snapshot()
+	beforeWorker := counts["worker"].snapshot()
+
+	if err := group.Configure(); err != nil {
+		t.Fatalf("serial: revival configure after failed detach: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "other", counts["other"], beforeOther, 0, 0)
+	assertSerialLifecycleDelta(t, "worker", counts["worker"], beforeWorker, 1, 0)
+
+	if err := group.Activate(); err != nil {
+		t.Fatalf("serial: revival activate after failed detach: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "other", counts["other"], beforeOther, 0, 0)
+	assertSerialLifecycleDelta(t, "worker", counts["worker"], beforeWorker, 1, 1)
+	assertSerialTakesRun(t, group, calls)
+}
+
+// checkSerialRevivalActivateFailureKeepsFlag pins a failed revival
+// Activate keeps the deactivated flag until a successful retry.
+func checkSerialRevivalActivateFailureKeepsFlag(t *testing.T) {
+	t.Helper()
+
+	group, counts, calls := newSerialCountingGroup(t, "e1", "e2", "e3")
+	defer group.Destroy()
+
+	counts["e2"].failDeactivate.Store(true)
+	counts["e3"].failActivate.Store(true)
+
+	if err := group.Deactivate(); err == nil {
+		t.Fatalf("serial: partial deactivate succeeded, want error")
+	}
+
+	before := counts["e3"].snapshot()
+
+	if err := group.Configure(); err != nil {
+		t.Fatalf("serial: revival configure: %v", err)
+	}
+
+	if err := group.Activate(); err == nil {
+		t.Fatalf("serial: revival activate with failing callback succeeded, want error")
+	}
+
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before, 0, 1)
+
+	for _, counter := range calls {
+		counter.Store(0)
+	}
+
+	if group.SpinOnce() {
+		t.Fatalf("serial: spin reported work from all-false takes")
+	}
+
+	if got := calls["e3"].Load(); got != 0 {
+		t.Fatalf("serial: e3 Take ran %d times after failed revival activate, want still excluded", got)
+	}
+
+	counts["e3"].failActivate.Store(false)
+
+	if err := group.Activate(); err != nil {
+		t.Fatalf("serial: revival activate retry: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before, 0, 2)
+	assertSerialTakesRun(t, group, calls)
+}
+
+// checkSerialRevivalConfigureFailureKeepsFlag pins a failed revival
+// Configure keeps the shutdown flag until a successful retry.
+func checkSerialRevivalConfigureFailureKeepsFlag(t *testing.T) {
+	t.Helper()
+
+	group, counts, calls := newSerialCountingGroup(t, "e1", "e2", "e3")
+	defer group.Destroy()
+
+	counts["e2"].failShutdown.Store(true)
+	counts["e3"].failConfigure.Store(true)
+
+	if err := group.Shutdown(); err == nil {
+		t.Fatalf("serial: partial shutdown succeeded, want error")
+	}
+
+	before := counts["e3"].snapshot()
+
+	if err := group.Configure(); err == nil {
+		t.Fatalf("serial: revival configure with failing callback succeeded, want error")
+	}
+
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before, 1, 0)
+
+	for _, counter := range calls {
+		counter.Store(0)
+	}
+
+	if group.SpinOnce() {
+		t.Fatalf("serial: spin reported work from all-false takes")
+	}
+
+	if got := calls["e3"].Load(); got != 0 {
+		t.Fatalf("serial: e3 Take ran %d times after failed revival configure, want still excluded", got)
+	}
+
+	counts["e3"].failConfigure.Store(false)
+
+	if err := group.Configure(); err != nil {
+		t.Fatalf("serial: revival configure retry: %v", err)
+	}
+
+	assertSerialLifecycleDelta(t, "e3", counts["e3"], before, 2, 0)
+
+	if err := group.Activate(); err != nil {
+		t.Fatalf("serial: revival activate after configure retry: %v", err)
+	}
+
+	assertSerialTakesRun(t, group, calls)
+}

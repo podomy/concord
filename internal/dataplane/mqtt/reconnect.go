@@ -643,9 +643,10 @@ func (c *netConn) dropInflightUndeliverable(id uint16, err error) {
 // precomputing one send count: an entry dropped mid-pass as
 // undeliverable (oversize or unencodable) never consumed a sent
 // slot, so its budget hands to the next deferred entry in the same
-// pass. Undeliverable pruning does not consume budget, so it runs
-// even once the send budget is exhausted; sendable entries instead
-// restore their deferred flag untouched once no budget remains.
+// pass. The budget gate runs before encoding: once no sent budget
+// remains, entries stay deferred untouched (no encode, no socket
+// write, no drop), and undeliverable pruning waits for a later
+// pass with budget, which the next ack-triggered flush provides.
 // Each entry is attempted at most once per pass, and the pass ends
 // when no unattempted deferred entry remains (a resume-restored
 // entry stays deferred for the next trigger rather than being
@@ -703,18 +704,22 @@ func (c *netConn) nextDeferredReplay(attempted map[uint16]struct{}) (uint16, uin
 }
 
 // flushDeferredReplay sends one claimed deferred entry on the live
-// socket: claim (clear the flag under mu) first so concurrent
-// triggers cannot double-send, then encode and size-check against
-// the snapshotted broker maximum (dropping undeliverable entries).
-// The drop checks run regardless of maySend because they consume
-// no sent budget; only the write itself is gated on maySend, and a
-// sendable entry attempted with no budget left restores its claim
-// for the next trigger. A sendable entry with budget writes
-// through the central writePacketLocked gate. A resume that
-// started mid-flush likewise restores the claim; other write
-// failures close the socket and the next resume re-evaluates the
-// entry afresh.
+// socket. The picker computed maySend (sent budget remains) before
+// any encoding: with no budget the entry returns untouched, still
+// deferred, without encode or socket write, so a full-budget flush
+// pass never spends encode work on entries it cannot send and
+// undeliverable pruning waits for a pass with budget. With budget,
+// claim (clear the flag under mu) first so concurrent triggers
+// cannot double-send, then encode and size-check against the
+// snapshotted broker maximum (dropping undeliverable entries) and
+// write through the central writePacketLocked gate. A resume that
+// started mid-flush restores the claim; other write failures close
+// the socket and the next resume re-evaluates the entry afresh.
 func (c *netConn) flushDeferredReplay(id uint16, maximum uint32, maySend bool) {
+	if !maySend {
+		return
+	}
+
 	c.mu.Lock()
 	sample, ok := c.inflight[id]
 	if !ok || !sample.deferredReplay {
@@ -736,12 +741,6 @@ func (c *netConn) flushDeferredReplay(id uint16, maximum uint32, maySend bool) {
 
 	if maximum > 0 && uint64(len(packet)) > uint64(maximum) {
 		c.dropInflightUndeliverable(id, oversizeReplayError(len(packet), maximum))
-
-		return
-	}
-
-	if !maySend {
-		c.markDeferredReplay(id)
 
 		return
 	}
