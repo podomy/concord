@@ -68,7 +68,7 @@ Measured head to head against k0s and Nomad on the same host and kernel, 40 cold
 | Control-plane RSS | 124 MB | 2,071.8 MB | 404 MB |
 | CPU per cold unit | 0.129 s | 0.542 s | 0.1 s |
 
-Caveats, plainly: single runs vary, so medians over repetitions are the showable form. Kill numbers mean different things per system: Nomad's reschedule had already happened during the preceding blackout, so its headline measures continuity, and k0s did not reconverge in this run. Memory and CPU are not measured the same way: Concord has no separate control-plane processes to add, since each node's daemon is its control plane and workload deployer, so daemon RSS is the whole stack per node; Nomad is server plus agents, and k0s is the controller tree including pods. Full method: [podomy.com/methodology](https://podomy.com/methodology/).
+Caveats, plainly: **single runs vary**, so medians over repetitions are the showable form. **Kill numbers mean different things per system:** Nomad's reschedule had already happened during the preceding blackout, so its headline measures **continuity**, and **k0s did not reconverge in this run**. **Memory and CPU are not measured the same way:** Concord has no separate control-plane processes to add, since each node's daemon is its control plane and workload deployer, so **daemon RSS is the whole stack per node**; Nomad is server plus agents, and k0s is the controller tree including pods. Full method: [podomy.com/methodology](https://podomy.com/methodology/).
 
 ## Docs and SDK
 
