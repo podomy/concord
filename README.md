@@ -61,18 +61,12 @@ Measured head to head against k0s and Nomad on the same host and kernel, 40 cold
 <p align="center"><img src="assets/benchmarks/control-plane-cost.svg" alt="Bar chart: control-plane RSS in megabytes on the left and CPU-seconds per cold unit on the right. Concord is smallest on both measures; k0s is largest by an order of magnitude on RSS." width="640"></p>
 <p align="center"><em>Control-plane cost: footprint RSS (left) and CPU-seconds per cold unit (right). Methods differ per system. Single runs on the same host and kernel, 40 cold units each (<a href="https://podomy.com/methodology/">see methodology</a>).</em></p>
 
-<table width="100%">
-  <colgroup><col width="40%"><col width="20%"><col width="20%"><col width="20%"></colgroup>
-  <thead>
-    <tr><th align="left">Metric</th><th align="right">Concord</th><th align="right">k0s</th><th align="right">Nomad</th></tr>
-  </thead>
-  <tbody>
-    <tr><td>Cold exec p50</td><td align="right">298 ms</td><td align="right">1,293 ms</td><td align="right">1,873 ms</td></tr>
-    <tr><td>Kill last resume</td><td align="right">2,721 ms</td><td align="right">180,000 ms (window cap)</td><td align="right">1,961 ms</td></tr>
-    <tr><td>Control-plane RSS</td><td align="right">124 MB</td><td align="right">2,071.8 MB</td><td align="right">404 MB</td></tr>
-    <tr><td>CPU per cold unit</td><td align="right">0.129 s</td><td align="right">0.542 s</td><td align="right">0.1 s</td></tr>
-  </tbody>
-</table>
+| Metric | Concord | k0s | Nomad |
+| :---: | :---: | :---: | :---: |
+| Cold exec p50 | 298 ms | 1,293 ms | 1,873 ms |
+| Kill last resume | 2,721 ms | 180,000 ms (window cap) | 1,961 ms |
+| Control-plane RSS | 124 MB | 2,071.8 MB | 404 MB |
+| CPU per cold unit | 0.129 s | 0.542 s | 0.1 s |
 
 Caveats, plainly: single runs vary, so medians over repetitions are the showable form. Kill numbers mean different things per system: Nomad's reschedule had already happened during the preceding blackout, so its headline measures continuity, and k0s did not reconverge in this run. Memory and CPU are not measured the same way: Concord has no separate control-plane processes to add, since each node's daemon is its control plane and workload deployer, so daemon RSS is the whole stack per node; Nomad is server plus agents, and k0s is the controller tree including pods. Full method: [podomy.com/methodology](https://podomy.com/methodology/).
 
