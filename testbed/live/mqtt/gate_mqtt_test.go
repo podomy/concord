@@ -92,13 +92,50 @@ func certFile(name string) string {
 	return "certs/" + name
 }
 
+// gateEnvBrokerAddr returns the first explicitly configured broker
+// address among the CONCORD_MQTT_* env overrides (legacy WELD_*
+// names as fallback), or empty when no broker env is set.
+func gateEnvBrokerAddr() string {
+	return gateEnv(
+		"CONCORD_MQTT_BROKER", "WELD_MQTT_BROKER",
+		"CONCORD_MQTT_TLS_BROKER", "WELD_MQTT_TLS_BROKER",
+		"CONCORD_MQTT_AUTH_BROKER", "WELD_MQTT_AUTH_BROKER",
+		"CONCORD_MQTT_MTLS_BROKER", "WELD_MQTT_MTLS_BROKER",
+		"CONCORD_MQTT_CAPPED_BROKER", "WELD_MQTT_CAPPED_BROKER",
+	)
+}
+
 // skipIfNoBroker skips when the mosquitto sidecar is absent.
 //
-// It probes the docker daemon plus the container running state with no
-// shell. A missing sidecar skips with the start command instead of
-// failing the tree.
+// When any broker env override is set, a direct TCP dial to that
+// address (500 ms bound) decides instead: reachable proceeds even
+// without the docker container, unreachable skips. With no env
+// override it probes the docker daemon plus the container running
+// state with no shell. A missing sidecar skips with the start
+// command instead of failing the tree.
 func skipIfNoBroker(t *testing.T, ctx context.Context) {
 	t.Helper()
+
+	if addr := gateEnvBrokerAddr(); addr != "" {
+		dialAddr := addr
+
+		if idx := strings.Index(dialAddr, "://"); idx >= 0 {
+			dialAddr = dialAddr[idx+3:]
+		}
+
+		dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+
+		conn, err := dialer.DialContext(ctx, "tcp", dialAddr)
+		if err != nil {
+			t.Skipf("broker env %s unreachable, skipping live gate: %v", addr, err)
+		}
+
+		if cerr := conn.Close(); cerr != nil {
+			t.Logf("env probe close: %v", cerr)
+		}
+
+		return
+	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -566,14 +603,13 @@ func TestMQTTGateRetainedDiscovery(t *testing.T) {
 		t.Fatalf("retract: %v", err)
 	}
 
-	fresh := openGateBackend(t, ctx, mqtt.MqttConfig{
-		BrokerURL: brokerAddr(),
-		ClientID:  gateClientID(t, "fresh"),
-		DomainID:  mqttGateDomain,
-	}, "gate-fresh")
-
-	waitForGate(t, ctx, "fresh joiner retract", 30*time.Second, func() bool {
-		return !fresh.HasRemoteEndpoint(topic)
+	// The late joiner above already observed the endpoint (its wait
+	// required HasRemoteEndpoint == true), so reaching false here
+	// can only come from installing the retract tombstone. Polling
+	// a fresh joiner instead would pass vacuously on its empty
+	// cache before any tombstone arrived.
+	waitForGate(t, ctx, "late joiner retract", 30*time.Second, func() bool {
+		return !late.HasRemoteEndpoint(topic)
 	})
 }
 
