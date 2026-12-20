@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -149,16 +150,109 @@ func scheduleWorkloads(
 	// arrivals claim room before the best-effort crowd. Both orders are
 	// stable: view order decides within a class.
 	pending := pendingIndexes(specs, alive)
-	// counts, reserved, and evictions are per scheduleWorkloads call:
-	// every call, including every wakeup-driven run in a wake burst,
-	// starts them at zero. Zero-memory spread therefore relies on gossip
-	// catching up between calls, with per-node eviction pacing bounding
-	// the damage when it has not; that tradeoff is accepted.
+	// reserved and evictions are per scheduleWorkloads call. counts
+	// seeds from the persisted assignment ledger (see
+	// seedAssignmentCounts): wakeup-driven calls in a burst land
+	// before gossip workload counts catch up, and a zero seed per
+	// call piled each wakeup's placements onto the same gossip
+	// winner. The ledger credits earlier calls' placements until
+	// gossip reflects them or the ledger decays.
 	reserved := make(map[uuid.UUID]uint64)
-	counts := make(map[uuid.UUID]int)
+	counts, seededExtra := seedAssignmentCounts(members)
 	evictions := 0
 	for _, i := range pending {
 		schedulePending(ctx, logger, j, views, nodeID, members, specs, reserved, counts, i, &evictions)
+	}
+	persistAssignmentCounts(members, counts, seededExtra)
+}
+
+// assignmentLedgerWindow bounds how long placements credited by the
+// assignment ledger outlive the gossip counts they were seeded
+// from. After the window the ledger resets to fresh gossip counts:
+// gossip that never reflects a placement (workload finished before
+// the next beat) must not bias placement forever. A variable so
+// tests can shrink it instead of sleeping through the production
+// value.
+var assignmentLedgerWindow = 5 * time.Second
+
+// assignmentLedger remembers placements made by recent
+// scheduleWorkloads calls that gossip has not caught up with yet,
+// per node. extra credits a node with placements beyond its seeded
+// gossip count; seeded is the gossip count those credits were
+// seeded from, so a later call can tell gossip catching up (gossip
+// at or past seeded plus extra) from gossip still stale. stamp is
+// the last call that changed the node's credit: calls placing
+// nothing on a node do not extend its window. Credits expire and
+// reset per node, never globally, so a call seeing fresh nodes
+// cannot wipe another call's credits for nodes it does not see.
+// All access holds the mutex; scheduleWorkloads runs
+// single-threaded in production, and the mutex keeps parallel unit
+// tests with distinct node IDs from racing the maps.
+var assignmentLedger = struct {
+	sync.Mutex
+	extra  map[uuid.UUID]int
+	seeded map[uuid.UUID]int
+	stamp  map[uuid.UUID]time.Time
+}{
+	extra:  make(map[uuid.UUID]int),
+	seeded: make(map[uuid.UUID]int),
+	stamp:  make(map[uuid.UUID]time.Time),
+}
+
+// seedAssignmentCounts builds the counts ledger for one
+// scheduleWorkloads call: per member, the credit from earlier calls
+// whose placements gossip has not caught up with, within
+// assignmentLedgerWindow of the last placement on that node.
+// Gossip counts themselves stay out of counts (prefersNode consults
+// them after counts, as before); the ledger only carries the
+// stale-gossip gap across calls. It also returns the seeded credits
+// so persistAssignmentCounts can tell this call's placements from
+// earlier ones.
+func seedAssignmentCounts(members []peerdiscovery.Node) (map[uuid.UUID]int, map[uuid.UUID]int) {
+	assignmentLedger.Lock()
+	defer assignmentLedger.Unlock()
+	now := time.Now()
+	counts := make(map[uuid.UUID]int, len(members))
+	seededExtra := make(map[uuid.UUID]int, len(members))
+	for _, member := range members {
+		credit := assignmentLedger.extra[member.ID]
+		if credit > 0 {
+			caughtUp := member.Metadata.Workloads >= assignmentLedger.seeded[member.ID]+credit
+			expired := now.Sub(assignmentLedger.stamp[member.ID]) > assignmentLedgerWindow
+			if caughtUp || expired {
+				credit = 0
+				delete(assignmentLedger.extra, member.ID)
+				delete(assignmentLedger.stamp, member.ID)
+				assignmentLedger.seeded[member.ID] = member.Metadata.Workloads
+			}
+		}
+		if credit > 0 {
+			counts[member.ID] = credit
+			seededExtra[member.ID] = credit
+		}
+	}
+	return counts, seededExtra
+}
+
+// persistAssignmentCounts folds one call's placements into the
+// assignment ledger for the next call, per member node. The decay
+// stamp moves only when this call changed the node's credit, so
+// idle ticks do not keep stale credits alive past
+// assignmentLedgerWindow.
+func persistAssignmentCounts(members []peerdiscovery.Node, counts map[uuid.UUID]int, seededExtra map[uuid.UUID]int) {
+	assignmentLedger.Lock()
+	defer assignmentLedger.Unlock()
+	for _, member := range members {
+		assignmentLedger.seeded[member.ID] = member.Metadata.Workloads
+		if counts[member.ID] > 0 {
+			assignmentLedger.extra[member.ID] = counts[member.ID]
+		} else {
+			delete(assignmentLedger.extra, member.ID)
+			delete(assignmentLedger.stamp, member.ID)
+		}
+		if counts[member.ID] != seededExtra[member.ID] && counts[member.ID] > 0 {
+			assignmentLedger.stamp[member.ID] = time.Now()
+		}
 	}
 }
 
