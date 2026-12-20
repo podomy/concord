@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 300" role="img" aria-labelledby="bench-kill-title" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+<title id="bench-kill-title">Kill recovery: % of pre-kill units beating (10 s freshness)</title>
+<text x="0" y="24" font-size="15" font-weight="700" fill="#0c0a09">Kill recovery: % of pre-kill units beating (10 s freshness)</text>
+<line x1="52" y1="262.0" x2="624" y2="262.0" stroke="#e7e5e4"/>
+<text x="46" y="265.0" font-size="11" fill="#57534e" text-anchor="end">0</text>
+<line x1="52" y1="207.5" x2="624" y2="207.5" stroke="#e7e5e4"/>
+<text x="46" y="210.5" font-size="11" fill="#57534e" text-anchor="end">25</text>
+<line x1="52" y1="153.0" x2="624" y2="153.0" stroke="#e7e5e4"/>
+<text x="46" y="156.0" font-size="11" fill="#57534e" text-anchor="end">50</text>
+<line x1="52" y1="98.5" x2="624" y2="98.5" stroke="#e7e5e4"/>
+<text x="46" y="101.5" font-size="11" fill="#57534e" text-anchor="end">75</text>
+<line x1="52" y1="44.0" x2="624" y2="44.0" stroke="#e7e5e4"/>
+<text x="46" y="47.0" font-size="11" fill="#57534e" text-anchor="end">100</text>
+<text x="52" y="278" font-size="11" fill="#57534e" text-anchor="middle">0</text>
+<text x="195" y="278" font-size="11" fill="#57534e" text-anchor="middle">16</text>
+<text x="338" y="278" font-size="11" fill="#57534e" text-anchor="middle">32</text>
+<text x="481" y="278" font-size="11" fill="#57534e" text-anchor="middle">48</text>
+<text x="624" y="278" font-size="11" fill="#57534e" text-anchor="middle">64</text>
+<line x1="52" y1="44" x2="624" y2="44" stroke="#a8a29e"/>
+<line x1="52" y1="44" x2="52" y2="262" stroke="#a8a29e"/>
+<path d="M52.0,44.0 L69.9,44.0 L87.8,44.0 L105.6,44.0 L123.5,44.0 L141.4,44.0 L159.2,44.0 L177.1,44.0 L195.0,44.0 L212.9,44.0 L230.8,44.0 L248.6,44.0 L266.5,44.0 L284.4,44.0 L302.2,44.0 L320.1,44.0 L338.0,44.0 L355.9,44.0 L373.8,44.0 L391.6,44.0 L409.5,44.0 L427.4,57.2 L445.2,60.5 L463.1,60.5 L481.0,60.5 L498.9,60.5 L516.8,60.5 L534.6,77.0 L552.5,77.0 L570.4,77.0 L588.2,77.0 L606.1,77.0 L624.0,77.0" fill="none" stroke="#15803d" stroke-width="3"/>
+<path d="M52.0,44.0 L69.9,44.0 L87.8,44.0 L105.6,44.0 L123.5,44.0 L141.4,98.5 L159.2,102.1 L177.1,102.1 L195.0,102.1 L212.9,102.1 L230.8,102.1 L248.6,102.1 L266.5,102.1 L284.4,102.1 L302.2,102.1 L320.1,102.1 L338.0,102.1 L355.9,102.1 L373.8,102.1 L391.6,102.1 L409.5,102.1 L427.4,102.1 L445.2,102.1 L463.1,102.1 L481.0,102.1 L498.9,102.1 L516.8,102.1 L534.6,102.1 L552.5,102.1 L570.4,102.1 L588.2,102.1 L606.1,102.1 L624.0,102.1 L624.0,262.0 L52.0,262.0 Z" fill="#1d4ed8" fill-opacity="0.15" stroke="none"/><path d="M52.0,44.0 L69.9,44.0 L87.8,44.0 L105.6,44.0 L123.5,44.0 L141.4,98.5 L159.2,102.1 L177.1,102.1 L195.0,102.1 L212.9,102.1 L230.8,102.1 L248.6,102.1 L266.5,102.1 L284.4,102.1 L302.2,102.1 L320.1,102.1 L338.0,102.1 L355.9,102.1 L373.8,102.1 L391.6,102.1 L409.5,102.1 L427.4,102.1 L445.2,102.1 L463.1,102.1 L481.0,102.1 L498.9,102.1 L516.8,102.1 L534.6,102.1 L552.5,102.1 L570.4,102.1 L588.2,102.1 L606.1,102.1 L624.0,102.1" fill="none" stroke="#1d4ed8" stroke-width="3"/>
+<path d="M52.0,44.0 L69.9,44.0 L87.8,44.0 L105.6,44.0 L123.5,44.0 L141.4,44.0 L159.2,44.0 L177.1,44.0 L195.0,44.0 L212.9,44.0 L230.8,44.0 L248.6,44.0 L266.5,44.0 L284.4,44.0 L302.2,44.0 L320.1,44.0 L338.0,44.0 L355.9,44.0 L373.8,44.0 L391.6,44.0 L409.5,44.0 L427.4,44.0 L445.2,44.0 L463.1,44.0 L481.0,44.0 L498.9,44.0 L516.8,44.0 L534.6,44.0 L552.5,44.0 L570.4,44.0 L588.2,44.0 L606.1,44.0 L624.0,44.0" fill="none" stroke="#b45309" stroke-width="3"/>
+<text x="624" y="294" font-size="11" fill="#57534e" text-anchor="end">seconds after kill</text>
+<text x="12" y="153" font-size="11" fill="#57534e" text-anchor="middle" transform="rotate(-90 12 153)">percent</text>
+</svg>
