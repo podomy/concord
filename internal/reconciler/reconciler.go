@@ -594,6 +594,10 @@ func reconcileTick(
 	// starts themselves. starting records specs already planned this
 	// tick so a duplicate list entry never dispatches twice and a
 	// dependent sees its dependency as running. See planWorkloadSpec.
+	// byID doubles as the Phase A planned-snapshot map the launch
+	// loop revalidates dependencies against (see
+	// depsStillLaunchable): it freezes every listed spec as planned
+	// before prefetch starts mutating the view underneath us.
 	byID := specsByID(workloadSpecs)
 	starting := make(map[uuid.UUID]bool)
 	var toStart []workload.Spec
@@ -634,7 +638,12 @@ func reconcileTick(
 	// success. Suppressed dependents get no placeholder here; the
 	// next tick's plan sees the dependency's placeholder (or live
 	// entry, if it recovered) and gates normally.
+	// staleSkipped records the subset skipped by
+	// plannedSpecStillCurrent this tick, so a dependent whose turn
+	// comes after its dependency's stale skip is suppressed on that
+	// explicit signal too (see depsStillLaunchable).
 	failedLaunches := make(map[uuid.UUID]bool)
+	staleSkipped := make(map[uuid.UUID]bool)
 	for _, one := range staged {
 		if ctx.Err() != nil {
 			// Cancelled mid-tick: stop launching further this tick.
@@ -647,9 +656,9 @@ func reconcileTick(
 			logger.Debug("stopping launches, tick context done", logs.String("id", one.spec.ID.String()))
 			break
 		}
-		if dependsOnFailedLaunch(one.spec, failedLaunches) {
+		if !depsStillLaunchable(ctx, logger, workloadsView, nodeID, one.spec, running, starting, byID, failedLaunches, staleSkipped) {
 			failedLaunches[one.spec.ID] = true
-			logger.Debug("skipping launch, dependency failed this tick", logs.String("id", one.spec.ID.String()))
+			logger.Debug("skipping launch, dependency no longer launchable this tick", logs.String("id", one.spec.ID.String()))
 			continue
 		}
 		if !plannedSpecStillCurrent(ctx, logger, workloadsView, nodeID, one.spec) {
@@ -660,6 +669,7 @@ func reconcileTick(
 			// specs, and deleting here could race a next-tick
 			// restage of the same spec id.
 			failedLaunches[one.spec.ID] = true
+			staleSkipped[one.spec.ID] = true
 			continue
 		}
 		if !launchStaged(ctx, logger, launcher, j, nodeID, one, running, exitEvents, peerService, views, sampler) {
@@ -802,18 +812,132 @@ func launchStaged(
 	return launchWorkloadProcess(ctx, logger, launcher, j, nodeID, one.spec, one.binPath, running, exitEvents, peerService, views, sampler)
 }
 
-// dependsOnFailedLaunch reports whether any same-tick dependency of
-// spec is recorded in failedLaunches. A self-dependency never gates.
-func dependsOnFailedLaunch(spec workload.Spec, failedLaunches map[uuid.UUID]bool) bool {
+// depsStillLaunchable revalidates spec's dependencies immediately
+// before its launch, against the live workloads view. The plan gate
+// (depsReadyForDispatch) passed on the Phase A snapshot and on
+// starting-set intent, but prefetch runs concurrently with peersync
+// and journal applies: a gating dependency may have been removed,
+// reassigned, or drifted since the plan, and launching the dependent
+// behind it would resurrect a stale pairing. It reports false (logging
+// the reason at Debug) when any gating dependency:
+//
+//   - failed or stale-skipped earlier in this launch loop
+//     (failedLaunches / staleSkipped; the stale set covers a
+//     dependency whose own plannedSpecStillCurrent check fired
+//     before this dependent's turn),
+//   - is stopping (the running-entry guard, as in
+//     depsReadyForDispatch),
+//   - reads back from the live view missing, removed, assigned
+//     elsewhere, or fingerprint-drifted from its Phase A planned
+//     snapshot (lookup failures also report false, mirroring
+//     plannedSpecStillCurrent), or
+//   - is neither running live nor in the starting set (planned
+//     intent): a gating dependency that is not ready anymore.
+//
+// A dependency that was irrelevant at plan time (unknown, removed,
+// unassigned, or elsewhere-assigned in the planned snapshot) never
+// gates here either, exactly as depsReadyForDispatch ignores it; a
+// self-dependency never gates. A running or starting dependency with
+// a live view matching its planned snapshot is ready. A suppressed
+// dependent gets no placeholder: the next tick's plan redecides
+// against the then-live view. A nil view skips the live recheck
+// defensively (the tick path always has one: the plan list came from
+// it), leaving the failure, stopping, and readiness checks.
+func depsStillLaunchable(
+	ctx context.Context,
+	logger *logs.Logger,
+	workloadsView *journalview.Workloads,
+	nodeID uuid.UUID,
+	spec workload.Spec,
+	running map[uuid.UUID]*WorkloadEntry,
+	starting map[uuid.UUID]bool,
+	plannedSnapshots map[uuid.UUID]workload.Spec,
+	failedLaunches map[uuid.UUID]bool,
+	staleSkipped map[uuid.UUID]bool,
+) bool {
 	for _, dep := range spec.DependsOn {
-		if dep == spec.ID {
-			continue
-		}
-		if failedLaunches[dep] {
-			return true
+		if !depStillLaunchable(ctx, logger, workloadsView, nodeID, spec.ID, dep, running, starting, plannedSnapshots, failedLaunches, staleSkipped) {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+// depStillLaunchable is the per-dependency verdict inside
+// depsStillLaunchable: true when this one dependency does not block
+// spec's launch this tick (irrelevant at plan time, or gating and
+// still current and ready).
+func depStillLaunchable(
+	ctx context.Context,
+	logger *logs.Logger,
+	workloadsView *journalview.Workloads,
+	nodeID uuid.UUID,
+	specID, dep uuid.UUID,
+	running map[uuid.UUID]*WorkloadEntry,
+	starting map[uuid.UUID]bool,
+	plannedSnapshots map[uuid.UUID]workload.Spec,
+	failedLaunches map[uuid.UUID]bool,
+	staleSkipped map[uuid.UUID]bool,
+) bool {
+	if dep == specID {
+		return true
+	}
+	if failedLaunches[dep] {
+		logger.Debug("skipping launch, dependency failed this tick", logs.String("id", specID.String()), logs.String("dep", dep.String()))
+		return false
+	}
+	if staleSkipped[dep] {
+		logger.Debug("skipping launch, dependency stale this tick", logs.String("id", specID.String()), logs.String("dep", dep.String()))
+		return false
+	}
+	planned, ok := plannedSnapshots[dep]
+	if !ok || planned.Removed || planned.AssignedNodeID != nodeID {
+		return true
+	}
+	if depEntryStopping(running, dep) {
+		logger.Debug("skipping launch, dependency stopping", logs.String("id", specID.String()), logs.String("dep", dep.String()))
+		return false
+	}
+	if !depLiveCurrent(ctx, logger, workloadsView, nodeID, specID, dep, planned) {
+		return false
+	}
+	if !depReadyByRunning(running, starting, dep) {
+		logger.Debug("skipping launch, dependency not ready", logs.String("id", specID.String()), logs.String("dep", dep.String()))
+		return false
+	}
+	return true
+}
+
+// depReadyByRunning reports whether dep is ready by local launch
+// state alone: planned into this tick's starting set (intent), or
+// holding a live running entry. An exited predecessor that is not
+// restarting this tick is not ready.
+func depReadyByRunning(running map[uuid.UUID]*WorkloadEntry, starting map[uuid.UUID]bool, dep uuid.UUID) bool {
+	if starting[dep] {
+		return true
+	}
+	entry, ok := running[dep]
+	return ok && entry != nil && entry.ExitStatus == nil
+}
+
+// depLiveCurrent re-reads one gating dependency from the live view
+// and compares it against its Phase A planned snapshot: missing,
+// removed, elsewhere-assigned, drifted, or a failed lookup all
+// report false. A nil view skips the recheck defensively.
+func depLiveCurrent(ctx context.Context, logger *logs.Logger, workloadsView *journalview.Workloads, nodeID, specID, dep uuid.UUID, planned workload.Spec) bool {
+	if workloadsView == nil {
+		return true
+	}
+	live, err := workloadsView.Get(ctx, dep)
+	if err != nil {
+		logger.Debug("skipping launch, dependency lookup failed", logs.String("id", specID.String()), logs.String("dep", dep.String()), logs.Error(err))
+		return false
+	}
+	if live == nil || live.Removed || live.AssignedNodeID != nodeID || specFingerprint(*live) != specFingerprint(planned) {
+		logger.Debug("skipping launch, dependency no longer current", logs.String("id", specID.String()), logs.String("dep", dep.String()))
+		return false
+	}
+	return true
 }
 
 // plannedSpecStillCurrent revalidates one planned spec against the

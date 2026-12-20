@@ -4,6 +4,7 @@
 package cn
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os"
@@ -208,6 +209,61 @@ func TestCleanupStaleLinksReturnsDeleteErrorAndContinues(t *testing.T) {
 	want := []string{"wg-aaaaaaaaaaaa", "wg-bbbbbbbbbbbb"}
 	if strings.Join(attempted, ",") != strings.Join(want, ",") {
 		t.Fatalf("attempted = %v, want %v (continue past failure, skip desired/foreign)", attempted, want)
+	}
+}
+
+// A stale-link cleanup failure must not abort the tunnel sync:
+// desired tunnels still provision this round, and the cleanup
+// failure is joined into the result (alongside any sync failure)
+// instead of replacing it.
+func TestSyncTunnelsContinuesPastCleanupFailure(t *testing.T) {
+	boom := errors.New("delete boom")
+	cleanup := func(desired map[string]peerdiscovery.Node, logger *logs.Logger) error {
+		return cleanupStaleLinksWith(desired, logger,
+			func() ([]netlink.Link, error) {
+				return []netlink.Link{wgLinkStub("wg-aaaaaaaaaaaa")}, nil
+			},
+			func(netlink.Link) error { return boom }, //nolint:wrapcheck // test sentinel, no wrap target
+		)
+	}
+	desired := map[string]peerdiscovery.Node{"wg-cccccccccccc": {}}
+	provisioned := false
+	syncOK := func(_ context.Context, _ *logs.Logger, got map[string]peerdiscovery.Node, _ map[string]int, _ Key, _ int) error {
+		provisioned = true
+		if _, ok := got["wg-cccccccccccc"]; !ok {
+			t.Errorf("desired tunnels = %v, want the desired peer provisioned", got)
+		}
+		return nil
+	}
+
+	err := syncTunnelsWithCleanup(context.Background(), logs.NewNop(), desired, map[string]int{}, Key{}, DefaultWGPort, cleanup, syncOK)
+	if !provisioned {
+		t.Fatal("desired tunnels not provisioned after cleanup failure")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("sync error = %v, want joined cleanup failure", err)
+	}
+
+	// A provisioning failure joins with the cleanup failure: neither
+	// failure is dropped.
+	syncBoom := errors.New("sync boom")
+	syncFail := func(_ context.Context, _ *logs.Logger, _ map[string]peerdiscovery.Node, _ map[string]int, _ Key, _ int) error {
+		return syncBoom //nolint:wrapcheck // test sentinel, no wrap target
+	}
+	err = syncTunnelsWithCleanup(context.Background(), logs.NewNop(), desired, map[string]int{}, Key{}, DefaultWGPort, cleanup, syncFail)
+	if !errors.Is(err, boom) || !errors.Is(err, syncBoom) {
+		t.Fatalf("sync error = %v, want both failures joined", err)
+	}
+
+	// With no desired tunnels a cleanup failure is the whole result
+	// and provisioning never runs.
+	provisioned = false
+	err = syncTunnelsWithCleanup(context.Background(), logs.NewNop(), map[string]peerdiscovery.Node{}, map[string]int{}, Key{}, DefaultWGPort, cleanup, syncOK)
+	if provisioned {
+		t.Fatal("provisioning ran with no desired tunnels")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("sync error = %v, want cleanup failure", err)
 	}
 }
 

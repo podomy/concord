@@ -514,15 +514,18 @@ func stubFetchMutatingOnce(t *testing.T, mutate func() error) func() (bool, erro
 	}
 }
 
-// A spec removed, reassigned, or drifted during prefetch must not
-// launch from the stale plan snapshot: the launch loop revalidates
-// against the workloads view and skips it with no placeholder,
-// while an untouched neighbour still launches.
-func TestTickSkipsSpecStaleAtLaunch(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(spec workload.Spec) workload.Spec
-	}{
+// prefetchMutationCase is one view mutation applied during
+// prefetch (via stubFetchMutatingOnce) by the stale-launch tests.
+type prefetchMutationCase struct {
+	name   string
+	mutate func(spec workload.Spec) workload.Spec
+}
+
+// prefetchMutationCases lists the mutations shared by the
+// stale-spec and stale-dependency launch tests: removal,
+// reassignment away, and env drift.
+func prefetchMutationCases() []prefetchMutationCase {
+	return []prefetchMutationCase{
 		{
 			name: "removed during prefetch",
 			mutate: func(spec workload.Spec) workload.Spec {
@@ -545,7 +548,14 @@ func TestTickSkipsSpecStaleAtLaunch(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range cases {
+}
+
+// A spec removed, reassigned, or drifted during prefetch must not
+// launch from the stale plan snapshot: the launch loop revalidates
+// against the workloads view and skips it with no placeholder,
+// while an untouched neighbour still launches.
+func TestTickSkipsSpecStaleAtLaunch(t *testing.T) {
+	for _, tc := range prefetchMutationCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			assertStaleSpecSkippedAtLaunch(t, tc.mutate)
 		})
@@ -682,4 +692,116 @@ func TestTickDependentSuppressedBehindFailedDependency(t *testing.T) {
 	}
 	assertLiveRunningEntry(t, running, dep.ID)
 	assertLiveRunningEntry(t, running, sub.ID)
+}
+
+// A dependency removed, reassigned, or drifted during prefetch must
+// suppress its dependent at launch time even though the plan gate
+// passed on the Phase A snapshot: the launch loop revalidates deps
+// against the live view (depsStillLaunchable), so neither spec
+// launches and neither carries a placeholder. The dependency is
+// pinned first in list order, so its own stale skip lands before
+// the dependent's turn.
+func TestTickDependentSuppressedWhenDepMutatedDuringPrefetch(t *testing.T) {
+	for _, tc := range prefetchMutationCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertDependentSuppressedWhenDepMutated(t, tc.mutate)
+		})
+	}
+}
+
+// assertDependentSuppressedWhenDepMutated drives one tick whose
+// dependency spec is mutated by mutateField during prefetch and
+// asserts neither the dependency nor its dependent launches (no
+// entries, no placeholders, no launcher calls).
+func assertDependentSuppressedWhenDepMutated(t *testing.T, mutateField func(spec workload.Spec) workload.Spec) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_, workloads, running := setupReconcilerTest(t)
+
+	dep := binSpec(uuid.New())
+	sub := binSpec(uuid.New())
+	sub.DependsOn = []uuid.UUID{dep.ID}
+	for sub.ID.String() < dep.ID.String() {
+		sub = binSpec(uuid.New())
+		sub.DependsOn = []uuid.UUID{dep.ID}
+	}
+	writeSpecEvent(t, workloads, dep, uuid.Nil)
+	writeSpecEvent(t, workloads, sub, uuid.Nil)
+
+	mutated := mutateField(dep)
+	probe := stubFetchMutatingOnce(t, func() error {
+		payload, err := json.Marshal(mutated)
+		if err != nil {
+			return fmt.Errorf("marshal mutated dep spec: %w", err)
+		}
+		return workloads.Apply(context.Background(), journal.NewEvent(uuid.Nil, journalview.EventTypeWorkloadSpec, payload))
+	})
+
+	launcher := &proc.FakeLauncher{}
+	exitEvents := make(chan ExitEvent, 100)
+	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, newBlockedTracker(), exitEvents, nil, nil, nil, nil)
+
+	didMutate, mutateErr := probe()
+	if mutateErr != nil {
+		t.Fatalf("view mutation during prefetch failed: %v", mutateErr)
+	}
+	if !didMutate {
+		t.Fatal("view mutation never ran during prefetch, dep revalidation window not exercised")
+	}
+	if got := launcher.Calls(); got != 0 {
+		t.Fatalf("launcher calls = %d, want 0 (mutated dep and its dependent both suppressed)", got)
+	}
+	if entry, ok := running[dep.ID]; ok {
+		t.Fatalf("mutated dep recorded entry %+v, want no launch and no placeholder", entry)
+	}
+	if entry, ok := running[sub.ID]; ok {
+		t.Fatalf("dependent recorded entry %+v, want suppressed with no placeholder", entry)
+	}
+}
+
+// A running dependency removed during prefetch likewise suppresses
+// its dependent: the running entry alone no longer implies the
+// dependency is current, so the launch loop's live recheck against
+// the planned snapshot gates the dependent out this tick.
+func TestTickDependentSuppressedWhenRunningDepRemovedDuringPrefetch(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_, workloads, running := setupReconcilerTest(t)
+
+	dep := binSpec(uuid.New())
+	sub := binSpec(uuid.New())
+	sub.DependsOn = []uuid.UUID{dep.ID}
+	writeSpecEvent(t, workloads, dep, uuid.Nil)
+	writeSpecEvent(t, workloads, sub, uuid.Nil)
+	running[dep.ID] = &WorkloadEntry{
+		Spec:   dep,
+		Handle: &mockHandle{pid: 4242, exited: make(chan proc.ExitStatus, 1)},
+	}
+
+	mutated := dep
+	mutated.Removed = true
+	probe := stubFetchMutatingOnce(t, func() error {
+		payload, err := json.Marshal(mutated)
+		if err != nil {
+			return fmt.Errorf("marshal mutated dep spec: %w", err)
+		}
+		return workloads.Apply(context.Background(), journal.NewEvent(uuid.Nil, journalview.EventTypeWorkloadSpec, payload))
+	})
+
+	launcher := &proc.FakeLauncher{}
+	exitEvents := make(chan ExitEvent, 100)
+	reconcileTick(t.Context(), logs.NewTest(t), uuid.Nil, launcher, &mockJournal{}, workloads, running, newBlockedTracker(), exitEvents, nil, nil, nil, nil)
+
+	didMutate, mutateErr := probe()
+	if mutateErr != nil {
+		t.Fatalf("view mutation during prefetch failed: %v", mutateErr)
+	}
+	if !didMutate {
+		t.Fatal("view mutation never ran during prefetch, running-dep revalidation window not exercised")
+	}
+	if got := launcher.Calls(); got != 0 {
+		t.Fatalf("launcher calls = %d, want 0 (dependent suppressed behind removed running dep)", got)
+	}
+	if entry, ok := running[sub.ID]; ok {
+		t.Fatalf("dependent recorded entry %+v, want suppressed with no placeholder", entry)
+	}
 }

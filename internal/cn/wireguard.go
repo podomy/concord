@@ -322,17 +322,36 @@ func SyncTunnels(
 	desired, desiredSubnets := findDesiredPeers(members, nodeID)
 
 	// 2. Delete stale interfaces that belong to departed or failed nodes.
-	err = cleanupStaleLinks(desired, logger)
-	if err != nil {
-		return err
-	}
-
-	if len(desired) == 0 {
-		return nil
-	}
-
 	// 3. Provision or update point-to-point WireGuard links for all desired peers.
-	return syncDesiredTunnels(ctx, logger, desired, desiredSubnets, myKey, listenPort)
+	return syncTunnelsWithCleanup(ctx, logger, desired, desiredSubnets, myKey, listenPort, cleanupStaleLinks, syncDesiredTunnels)
+}
+
+// syncTunnelsWithCleanup runs stale-link cleanup, then desired-tunnel
+// provisioning. A cleanup failure is logged and joined into the
+// result instead of aborting the sync: desired tunnels still get
+// provisioned this round, and the caller sees the cleanup failure
+// alongside any provisioning failure rather than mistaking a
+// partially converged mesh for a clean one. With no desired tunnels
+// the cleanup failure is the whole result.
+func syncTunnelsWithCleanup(
+	ctx context.Context,
+	logger *logs.Logger,
+	desired map[string]peerdiscovery.Node,
+	desiredSubnets map[string]int,
+	myKey Key,
+	listenPort int,
+	cleanup func(map[string]peerdiscovery.Node, *logs.Logger) error,
+	syncFn func(context.Context, *logs.Logger, map[string]peerdiscovery.Node, map[string]int, Key, int) error,
+) error {
+	cleanupErr := cleanup(desired, logger)
+	if cleanupErr != nil {
+		logger.Warn("cleanup stale wireguard links failed, continuing to sync desired tunnels", logs.Error(cleanupErr))
+	}
+	if len(desired) == 0 {
+		return cleanupErr
+	}
+	syncErr := syncFn(ctx, logger, desired, desiredSubnets, myKey, listenPort)
+	return errors.Join(cleanupErr, syncErr) //nolint:wrapcheck // Join preserves each wrapped cause by construction
 }
 
 // findDesiredPeers evaluates cluster members, sorts them deterministically by node UUID,

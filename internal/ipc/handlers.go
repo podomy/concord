@@ -361,6 +361,17 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize with submit and delete under submitMu: the whole
+	// Get -> mutate -> RecordEvent sequence must be atomic locally,
+	// or two concurrent updates both read epoch N and both write
+	// epoch N+1, silently losing the first update's fields. The
+	// lock covers only local IPC handlers; a concurrent scheduler
+	// reassignment can still race this read-modify-write, and the
+	// view's epoch tiebreak (higher epoch wins) resolves that race
+	// deterministically instead of preventing the loser.
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
+
 	spec, err := s.workloads.Get(r.Context(), id)
 	if err != nil {
 		writeInternal(w, s.logger, err, "failed to get workload for update", logs.String("id", idStr))
@@ -421,6 +432,15 @@ func (s *Server) handleDeleteWorkload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid workload id: "+idStr)
 		return
 	}
+
+	// Serialize with submit and update under submitMu (see
+	// handleUpdateImage): the Get -> tombstone -> RecordEvent
+	// sequence must be atomic locally so a concurrent update cannot
+	// resurrect the spec this delete just read, or vice versa. A
+	// concurrent scheduler reassignment can still race it; the
+	// view's epoch tiebreak resolves that winner deterministically.
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
 
 	spec, err := s.workloads.Get(r.Context(), id)
 	if err != nil {
