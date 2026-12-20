@@ -187,6 +187,32 @@ func TestPeerConfigDomainValidation(t *testing.T) {
 	}
 }
 
+// TestPeerConfigPeerAddressesValidation checks unparseable
+// PeerAddresses entries are rejected instead of being silently
+// dropped by normalization, while parseable entries (bare IP,
+// IP with port, loopback) pass.
+func TestPeerConfigPeerAddressesValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, entry := range []string{"not-an-ip", "peer.local", "", "  "} {
+		bad := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", PeerAddresses: []string{entry}}
+		err := bad.Validate()
+		if err == nil {
+			t.Fatalf("validate entry %q succeeded, want error", entry)
+		}
+		_, err = dds.NormalizePeerConfig(bad)
+		if err == nil {
+			t.Fatalf("normalize entry %q succeeded, want error", entry)
+		}
+	}
+
+	good := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", PeerAddresses: []string{"192.0.2.1", "192.0.2.2:7411", "127.0.0.1"}}
+	err := good.Validate()
+	if err != nil {
+		t.Fatalf("validate parseable entries: %v", err)
+	}
+}
+
 // TestPeerRangeValidation checks unknown ranges are rejected.
 func TestPeerRangeValidation(t *testing.T) {
 	bad := dds.PeerConfig{DomainID: 0, PeerAddress: "127.0.0.1", Range: dataplane.DiscoveryRange(99)}

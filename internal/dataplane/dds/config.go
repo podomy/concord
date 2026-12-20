@@ -10,6 +10,7 @@ package dds
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/podomy/concord/internal/dataplane"
@@ -18,8 +19,14 @@ import (
 type PeerConfig struct {
 	// DomainID is the DDS domain to join.
 	DomainID uint32
-	// PeerAddress is the address of the DDS peer.
+	// PeerAddress is the address of the primary DDS peer.
 	PeerAddress string
+	// PeerAddresses holds additional operator-configured initial peer
+	// hosts beside PeerAddress, for example every rendezvous anchor in
+	// a known fleet. The backend seeds all of them as unicast fanout
+	// targets at construction, so bootstrap probes and guided sends
+	// reach each configured host instead of only the first one.
+	PeerAddresses []string
 	// Range is the discovery range for JoinDiscovery.
 	Range dataplane.DiscoveryRange
 	// Security carries DDS Security material for this backend. The zero
@@ -46,10 +53,12 @@ func DefaultPeerConfig() PeerConfig {
 
 // Validate checks the peer configuration for usable values.
 //
-// It rejects a domain above dataplane.MaxDomainID, an empty peer, and
-// an unknown discovery range. DiscoveryRangeNotSet is accepted here and
-// normalized to SystemDefault by NormalizePeerConfig so the zero value
-// config still joins with a concrete range.
+// It rejects a domain above dataplane.MaxDomainID, an empty peer, an
+// unknown discovery range, and any PeerAddresses entry that is blank
+// or does not parse as an IP literal (an optional port is allowed).
+// DiscoveryRangeNotSet is accepted here and normalized to
+// SystemDefault by NormalizePeerConfig so the zero value config
+// still joins with a concrete range.
 func (c PeerConfig) Validate() error {
 	if c.DomainID > dataplane.MaxDomainID {
 		return fmt.Errorf("dds: domain id %d above maximum %d", c.DomainID, dataplane.MaxDomainID)
@@ -57,6 +66,15 @@ func (c PeerConfig) Validate() error {
 
 	if strings.TrimSpace(c.PeerAddress) == "" {
 		return errors.New("dds: peer address is empty") //nolint:wrapcheck // new error, nothing to wrap
+	}
+
+	for _, entry := range c.PeerAddresses {
+		if strings.TrimSpace(entry) == "" {
+			return errors.New("dds: peer addresses entry is empty") //nolint:wrapcheck // new error, nothing to wrap
+		}
+		if !peerAddressEntryParses(entry) {
+			return fmt.Errorf("dds: peer addresses entry %q is not a parseable IP", entry)
+		}
 	}
 
 	switch c.Range {
@@ -77,6 +95,25 @@ func (c PeerConfig) Validate() error {
 	}
 
 	return nil
+}
+
+// peerAddressEntryParses reports whether one PeerAddresses entry
+// parses as an IP literal, optionally carrying a port. Loopback
+// entries parse here and drop out later in normalization, so only
+// genuinely unparseable input fails validation.
+func peerAddressEntryParses(entry string) bool {
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return false
+	}
+	if net.ParseIP(trimmed) != nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return false
+	}
+	return net.ParseIP(host) != nil
 }
 
 // EffectivePeer returns the configured peer or the localhost default.
@@ -123,9 +160,32 @@ func NormalizePeerConfig(cfg PeerConfig) (PeerConfig, error) {
 
 	cfg.DomainID = resolved
 	cfg.PeerAddress = cfg.EffectivePeer()
+	cfg.PeerAddresses = cleanPeerAddresses(cfg.PeerAddresses, cfg.PeerAddress)
 	if cfg.Range == dataplane.DiscoveryRangeNotSet {
 		cfg.Range = dataplane.DiscoveryRangeSystemDefault
 	}
 
 	return cfg, nil
+}
+
+// cleanPeerAddresses trims additional peer hosts, dropping blanks and
+// duplicates plus any entry equal to the primary peer, preserving
+// first-seen order. An empty result stays nil so a config without
+// additional peers compares equal to its pre-list form.
+func cleanPeerAddresses(addrs []string, primary string) []string {
+	seen := make(map[string]struct{}, len(addrs)+1)
+	seen[strings.TrimSpace(primary)] = struct{}{}
+	var out []string
+	for _, addr := range addrs {
+		trimmed := strings.TrimSpace(addr)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }

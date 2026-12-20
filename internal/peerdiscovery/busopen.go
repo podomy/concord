@@ -31,6 +31,34 @@ func FirstAnchorHost(anchors []nodepackage.AnchorEntry) string {
 	return ""
 }
 
+// AnchorHosts returns every valid non-loopback anchor IP in config
+// order, deduplicated. Empty means no anchors exist and backends stay
+// loopback only. Hints and discovery share it so both planes seed the
+// same initial peer set.
+func AnchorHosts(anchors []nodepackage.AnchorEntry) []string {
+	seen := make(map[string]struct{}, len(anchors))
+	var out []string
+	for _, entry := range anchors {
+		if !entry.Addr.IsValid() {
+			continue
+		}
+		ip := entry.Addr.Addr()
+		if !ip.IsValid() {
+			continue
+		}
+		if ip.IsLoopback() {
+			continue
+		}
+		host := ip.String()
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		out = append(out, host)
+	}
+	return out
+}
+
 // DDSPlane names one of the daemon's two DDS backends. The planes
 // are separate backends, so each needs its own identity cert: two
 // PeerConfigs sharing one cert derive the same GUID prefix and
@@ -73,14 +101,18 @@ func SecurityForPlane(config *nodepackage.DDSSecurityConfig, plane DDSPlane) bus
 
 // buildDDSOpenConfig builds the PeerConfig every daemon DDS backend
 // opens with: localhost scope, anchor unicast when anchors exist,
-// and the caller's per-plane security config.
+// and the caller's per-plane security config. The first anchor host
+// rides PeerAddress and the remaining anchor hosts ride
+// PeerAddresses, so bootstrap probes and guided fanout reach every
+// configured anchor instead of only the first.
 func buildDDSOpenConfig(anchors []nodepackage.AnchorEntry, security bus.DDSSecurityConfig) bus.DDSConfig {
 	cfg := bus.DefaultDDSConfig()
 	cfg.Range = bus.DiscoveryRangeLocalhost
 	cfg.Security = security
-	host := FirstAnchorHost(anchors)
-	if host != "" {
-		cfg.PeerAddress = host
+	hosts := AnchorHosts(anchors)
+	if len(hosts) > 0 {
+		cfg.PeerAddress = hosts[0]
+		cfg.PeerAddresses = hosts[1:]
 	}
 	return cfg
 }

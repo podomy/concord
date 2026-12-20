@@ -352,12 +352,21 @@ type Backend struct {
 	// peerHosts holds extra unicast hosts learned from incoming datagrams
 	// plus the configured initial peer. Empty means loopback only.
 	peerHosts map[string]struct{}
-	// legacyPeerHost is the single operator-configured peer host seeded
-	// at construction. Per-prefix fanout includes only this legacy host
-	// beside the prefix-bound hosts; learned-global hosts never fan out
-	// to a specific participant, so one sender cannot pollute another
-	// participant's send set through the global table.
-	legacyPeerHost string
+	// legacyPeerHosts holds the operator-configured peer hosts seeded
+	// at construction (PeerAddress plus PeerAddresses), sorted unique.
+	// Per-prefix fanout includes these hosts only for hint and
+	// discovery prefixes (see isConfiguredFanoutPrefix); other guided
+	// sends use loopback plus prefix-bound hosts. Learned-global
+	// hosts never fan out to a specific participant, so one sender
+	// cannot pollute another participant's send set through the
+	// global table.
+	legacyPeerHosts []string
+	// ownHost is this node's advertised unicast IP, learned at join
+	// from the bound socket. Configured hosts seeding every anchor
+	// include this node's own address, so guided fanout filters it
+	// out instead of sending datagrams to itself. Empty before join
+	// or on loopback-only setups. Guarded by mu.
+	ownHost string
 	// peerHostsByPrefix binds learned unicast hosts to the participant
 	// prefix that announced or sourced them. Guided sends fan out only
 	// to the target participant's hosts (plus loopback and the
@@ -523,9 +532,9 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 	}
 
 	hosts := make(map[string]struct{})
-	legacyHost := normalizePeerHost(normed.PeerAddress)
-	if legacyHost != "" {
-		hosts[legacyHost] = struct{}{}
+	configuredHosts := configuredPeerHosts(normed)
+	for _, host := range configuredHosts {
+		hosts[host] = struct{}{}
 	}
 
 	backend := &Backend{
@@ -540,7 +549,7 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 		sedpInterval:    defaultSEDPInterval,
 		routes:          make(map[GUIDPrefix][]int),
 		peerHosts:       hosts,
-		legacyPeerHost:  legacyHost,
+		legacyPeerHosts: configuredHosts,
 		rtpsSeq:         FirstSequenceNumber,
 		rtpsSeqByWriter: make(map[WriterGUID]uint64),
 	}
@@ -1324,6 +1333,7 @@ func (b *Backend) installLiveLocked(
 
 	b.peer = peer
 	b.uni = live.uni
+	b.ownHost = normalizePeerHost(live.uni.LocalAddr().IP.String())
 	b.mcast = live.sender
 	b.mcastRx = mcastRx
 	b.mcastUserRx = mcastUserRx
@@ -2537,6 +2547,42 @@ func normalizePeerHost(raw string) string {
 	return host
 }
 
+// configuredPeerHosts returns the sorted unique operator-configured
+// unicast hosts from cfg: the primary peer plus every additional
+// PeerAddresses entry, each normalized so loopback and invalid hosts
+// drop out. The list caps at maxPeerHosts in primary-first order so
+// construction seeding matches the learned-host cap. Hosts past the
+// cap drop with one Warn naming the dropped count instead of
+// silently truncating.
+func configuredPeerHosts(cfg PeerConfig) []string {
+	raw := make([]string, 0, len(cfg.PeerAddresses)+1)
+	raw = append(raw, cfg.PeerAddress)
+	raw = append(raw, cfg.PeerAddresses...)
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	dropped := 0
+	for _, entry := range raw {
+		host := normalizePeerHost(entry)
+		if host == "" {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		if len(out) >= maxPeerHosts {
+			dropped++
+			continue
+		}
+		out = append(out, host)
+	}
+	if dropped > 0 {
+		log.Printf("dds: warn: configured peer hosts truncated at %d, dropped %d host(s)", maxPeerHosts, dropped)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // notePeerHost records one remote unicast host for fanout.
 //
 // It self-locks and is safe for concurrent use. Loopback and invalid
@@ -2651,33 +2697,89 @@ func (b *Backend) unicastSendHosts() []string {
 	return out
 }
 
-// unicastSendHostsForPrefix returns loopback plus the
-// operator-configured legacy host plus prefix-bound hosts for one
-// participant.
+// unicastSendHostsForPrefix returns loopback plus prefix-bound
+// hosts for one participant, plus the operator-configured peer
+// hosts only when that participant carries a hint or discovery
+// endpoint (see isConfiguredFanoutPrefix).
 //
-// Guided sends use this so traffic for one participant fans out only
-// to hosts that participant announced or sourced, plus loopback and
-// the configured legacy peer. Learned-global hosts are deliberately
-// excluded: they stay available to the unscoped fanout in
-// unicastSendHosts, but one sender polluting the global table must
-// never redirect another participant's guided traffic.
+// Guided sends use this so DATA, heartbeat, fragment, and SEDP
+// traffic for ordinary participants fans out only to hosts that
+// participant announced or sourced, plus loopback. Configured
+// anchors exist so hint and discovery planes can bootstrap across
+// netns without multicast; spraying them at every participant
+// would send each guided datagram to the whole fleet. This node's
+// own advertised host never appears: anchor seeds list every node
+// including self. Learned-global hosts are deliberately excluded:
+// they stay available to the unscoped fanout in unicastSendHosts,
+// but one sender polluting the global table must never redirect
+// another participant's guided traffic.
 func (b *Backend) unicastSendHostsForPrefix(prefix GUIDPrefix) []string {
 	b.mu.RLock()
-	legacyHost := b.legacyPeerHost
+	configured := b.legacyPeerHosts
+	ownHost := b.ownHost
 	b.mu.RUnlock()
 
+	includeConfigured := len(configured) > 0 && b.isConfiguredFanoutPrefix(prefix)
+
 	bound := b.snapshotPeerHostsForPrefix(prefix)
-	out := make([]string, 0, len(bound)+2)
+	out := make([]string, 0, len(bound)+len(configured)+1)
 	out = append(out, loopbackHost)
-	if legacyHost != "" {
-		out = append(out, legacyHost)
+	add := func(host string) {
+		if host == "" {
+			return
+		}
+		if ownHost != "" && host == ownHost {
+			return
+		}
+		if slices.Contains(out, host) {
+			return
+		}
+		out = append(out, host)
 	}
-	for _, host := range bound {
-		if host != legacyHost {
-			out = append(out, host)
+	if includeConfigured {
+		for _, host := range configured {
+			add(host)
 		}
 	}
+	for _, host := range bound {
+		add(host)
+	}
 	return out
+}
+
+// isConfiguredFanoutPrefix reports whether participant prefix owns a
+// local or remote endpoint on the hint or discovery topic.
+//
+// Local endpoints cover guided sends keyed by a local writer GUID
+// (DATA, heartbeats, fragments); remote endpoints cover replies
+// keyed by the remote participant. The SEDP snapshots clone and
+// sort endpoints, so callers gate on a non-empty configured set
+// first: data-plane backends carry no configured peers and skip
+// the scan entirely.
+func (b *Backend) isConfiguredFanoutPrefix(prefix GUIDPrefix) bool {
+	b.mu.RLock()
+	idx := b.sedp
+	b.mu.RUnlock()
+	if idx == nil {
+		return false
+	}
+	for _, ep := range idx.LocalEndpoints() {
+		if GUIDPrefix(ep.ID.Prefix) == prefix && isConfiguredFanoutTopic(ep.ROSTopic) {
+			return true
+		}
+	}
+	for _, ep := range idx.RemoteEndpoints() {
+		if GUIDPrefix(ep.ID.Prefix) == prefix && isConfiguredFanoutTopic(ep.ROSTopic) {
+			return true
+		}
+	}
+	return false
+}
+
+// isConfiguredFanoutTopic reports whether one ROS topic is a daemon
+// hint or discovery plane topic.
+func isConfiguredFanoutTopic(topic string) bool {
+	return topic == ConcordHintsTopic || topic == ConcordDiscoveryTopic
 }
 
 // sendToPorts unicasts bytes to each port on loopback plus peers.

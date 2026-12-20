@@ -575,6 +575,34 @@ func TestFirstAnchorHostPrefersNonLoopback(t *testing.T) {
 	}
 }
 
+// TestAnchorHostsCollectsAllRoutable pins the multi-anchor seeding:
+// every valid non-loopback anchor host in config order, loopback,
+// invalid, and duplicate entries skipped.
+func TestAnchorHostsCollectsAllRoutable(t *testing.T) {
+	t.Parallel()
+
+	if got := AnchorHosts(nil); len(got) != 0 {
+		t.Fatalf("hosts = %v, want empty", got)
+	}
+	anchors := []nodepackage.AnchorEntry{
+		{Addr: netip.MustParseAddrPort("10.7.0.9:7946")},
+		{Addr: netip.MustParseAddrPort("127.0.0.1:7946")},
+		{Addr: netip.AddrPort{}},
+		{Addr: netip.MustParseAddrPort("10.7.0.10:7946")},
+		{Addr: netip.MustParseAddrPort("10.7.0.9:7947")},
+	}
+	got := AnchorHosts(anchors)
+	want := []string{"10.7.0.9", "10.7.0.10"}
+	if len(got) != len(want) {
+		t.Fatalf("hosts = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("hosts = %v, want %v", got, want)
+		}
+	}
+}
+
 // TestBusDiscoveryCloseUnblocksTake closes while the collector blocks in
 // TakeBytes: the live context cancels, the loops drain, and Close
 // returns instead of hanging on wg.Wait.
