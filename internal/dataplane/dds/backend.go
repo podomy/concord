@@ -58,6 +58,11 @@ const (
 	maxRoutesPerPrefix = 16
 	// maxPeerHosts caps learned unicast hosts for cross host fanout.
 	maxPeerHosts = 32
+	// peerHostTTL expires learned global hosts not seen again
+	// within the window; expired entries prune on snapshot and on
+	// insert, and a full table evicts the least recently seen host
+	// instead of refusing newcomers forever.
+	peerHostTTL = 5 * time.Minute
 	// fallbackAckInterval is the minimum gap between fallback broadcasts.
 	fallbackAckInterval = 100 * time.Millisecond
 	// demuxDropLogEvery samples high-volume drop logs every Nth drop.
@@ -350,8 +355,9 @@ type Backend struct {
 	// partition and break wire compat with peers that announce no partition.
 	routes map[GUIDPrefix][]int
 	// peerHosts holds extra unicast hosts learned from incoming datagrams
-	// plus the configured initial peer. Empty means loopback only.
-	peerHosts map[string]struct{}
+	// plus the configured initial peer, each with its last-seen
+	// time for TTL expiry. Empty means loopback only.
+	peerHosts map[string]time.Time
 	// legacyPeerHost is the single operator-configured peer host seeded
 	// at construction. Per-prefix fanout includes only this legacy host
 	// beside the prefix-bound hosts; learned-global hosts never fan out
@@ -434,7 +440,13 @@ type Backend struct {
 	// secReplayMu guards the live-open replay window below.
 	secReplayMu sync.Mutex
 	// secReplaySeen records claimed nonces (origin, key, session, suffix).
+	// It stays FIFO-bounded for reporting and as a redundant set;
+	// replay authority inside the window is secReplayWindows,
+	// which survives seen eviction.
 	secReplaySeen map[secReplayKey]struct{}
+	// secReplayWindows holds the sliding replay window per
+	// (origin, transform, revision, session) stream.
+	secReplayWindows map[secReplayWindowStateKey]*secReplayWindowState
 	// secReplayOrder FIFO-tracks claims for bounded eviction.
 	secReplayOrder []secReplayKey
 	// secReplayFloor records the highest opened session per stream;
@@ -472,8 +484,98 @@ type secReplayStream struct {
 	revision    uint32
 }
 
-// secReplayWindow bounds remembered nonces per backend.
+// secReplayWindow bounds remembered seen nonces per backend (the
+// FIFO seen set). Replay protection proper is the per-stream
+// sliding window below, which survives seen eviction.
 const secReplayWindow = 4096
+
+// secReplayWindowBits is the per-stream suffixes remembered by the
+// sliding replay window, mirroring security/crypto Transform.
+const secReplayWindowBits = 4096
+
+// secReplayWindowStateKey names one (origin, transform, revision,
+// session) stream for sliding-window replay tracking. The session
+// joins the key because suffix counters restart per session.
+type secReplayWindowStateKey struct {
+	origin      [16]byte
+	transformID uint32
+	revision    uint32
+	session     uint32
+}
+
+// secReplayWindowState is one stream's sliding replay window,
+// mirroring crypto replayWindowState: high is the highest claimed
+// suffix, bits holds one bit per suffix modulo
+// secReplayWindowBits, and advancing high clears bits for suffixes
+// entering the window (or all bits on a full-window jump).
+type secReplayWindowState struct {
+	// high is the highest claimed suffix in this stream.
+	high uint64
+	// hasHigh reports high is meaningful (at least one claim).
+	hasHigh bool
+	// bits is the circular suffix bitmap.
+	bits [secReplayWindowBits / 64]uint64
+}
+
+// secWindowBitIndex splits one suffix into bitmap word plus bit.
+func secWindowBitIndex(suffix uint64) (int, uint) {
+	pos := suffix % secReplayWindowBits
+
+	return int(pos / 64), uint(pos % 64)
+}
+
+// hasSecSuffix reports whether suffix's window bit is set.
+func (w *secReplayWindowState) hasSecSuffix(suffix uint64) bool {
+	word, bit := secWindowBitIndex(suffix)
+
+	return w.bits[word]&(1<<bit) != 0
+}
+
+// setSecSuffix marks suffix claimed in the bitmap.
+func (w *secReplayWindowState) setSecSuffix(suffix uint64) {
+	word, bit := secWindowBitIndex(suffix)
+	w.bits[word] |= 1 << bit
+}
+
+// clearSecSuffix unmarks suffix in the bitmap.
+func (w *secReplayWindowState) clearSecSuffix(suffix uint64) {
+	word, bit := secWindowBitIndex(suffix)
+	w.bits[word] &^= 1 << bit
+}
+
+// claimSecSuffix records suffix, advancing the high-water mark.
+//
+// Callers checked replay already.
+func (w *secReplayWindowState) claimSecSuffix(suffix uint64) {
+	if !w.hasHigh {
+		w.bits = [secReplayWindowBits / 64]uint64{}
+		w.high = suffix
+		w.hasHigh = true
+		w.setSecSuffix(suffix)
+
+		return
+	}
+
+	if suffix > w.high {
+		delta := suffix - w.high
+		if delta >= secReplayWindowBits {
+			w.bits = [secReplayWindowBits / 64]uint64{}
+		} else {
+			for entered := w.high + 1; entered <= suffix; entered++ {
+				w.clearSecSuffix(entered)
+			}
+		}
+
+		w.high = suffix
+	}
+
+	w.setSecSuffix(suffix)
+}
+
+// belowSecWindow reports whether suffix aged out of the window.
+func (w *secReplayWindowState) belowSecWindow(suffix uint64) bool {
+	return w.hasHigh && w.high >= secReplayWindowBits && suffix <= w.high-secReplayWindowBits
+}
 
 // publishSnapshot carries publisher state for one publish without holding mu.
 //
@@ -522,10 +624,10 @@ func NewBackendWithClock(cfg PeerConfig, clock Clock) (*Backend, error) {
 		return nil, fmt.Errorf("dds: invalid backend config: %w", err)
 	}
 
-	hosts := make(map[string]struct{})
+	hosts := make(map[string]time.Time)
 	legacyHost := normalizePeerHost(normed.PeerAddress)
 	if legacyHost != "" {
-		hosts[legacyHost] = struct{}{}
+		hosts[legacyHost] = clock.Now()
 	}
 
 	backend := &Backend{
@@ -2541,32 +2643,98 @@ func normalizePeerHost(raw string) string {
 //
 // It self-locks and is safe for concurrent use. Loopback and invalid
 // hosts stay untracked so the default path sends loopback only.
+//
+// This is the legacy global binding (legacy SPDP/SEDP demux,
+// parse-only acceptance), so secure mode skips it entirely: an
+// unauthenticated parseable datagram must never plant a fanout
+// host when a suite is enabled. Authenticated RTPS traffic binds
+// per prefix through notePeerHostForPrefix instead. In tolerance
+// mode entries carry a last-seen time: re-noting refreshes,
+// expired entries prune, and a full table evicts the least
+// recently seen host (never the operator-configured legacy host)
+// rather than refusing newcomers forever.
 func (b *Backend) notePeerHost(host string) {
 	trimmed := normalizePeerHost(host)
 	if trimmed == "" {
 		return
 	}
+	if b.secureEnabled() {
+		return
+	}
+
+	now := b.backendNow()
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.peerHosts == nil {
-		b.peerHosts = make(map[string]struct{})
+		b.peerHosts = make(map[string]time.Time)
 	}
-	_, ok := b.peerHosts[trimmed]
-	if ok {
+	_, exists := b.peerHosts[trimmed]
+	if exists {
+		b.peerHosts[trimmed] = now
+
 		return
 	}
+	b.pruneExpiredPeerHostsLocked(now)
 	if len(b.peerHosts) >= maxPeerHosts {
-		return
+		b.evictOldestPeerHostLocked()
 	}
-	b.peerHosts[trimmed] = struct{}{}
+	b.peerHosts[trimmed] = now
+}
+
+// pruneExpiredPeerHostsLocked drops learned hosts unseen past the
+// TTL. The caller holds b.mu (write) and passes now so no clock
+// read happens under the lock.
+func (b *Backend) pruneExpiredPeerHostsLocked(now time.Time) {
+	for host, lastSeen := range b.peerHosts {
+		if host == b.legacyPeerHost {
+			continue
+		}
+
+		if now.Sub(lastSeen) > peerHostTTL {
+			delete(b.peerHosts, host)
+		}
+	}
+}
+
+// evictOldestPeerHostLocked drops the least recently seen learned
+// host. The caller holds b.mu (write). The operator-configured
+// legacy host is exempt: it is configuration, not learned state.
+func (b *Backend) evictOldestPeerHostLocked() {
+	var oldest string
+
+	var oldestAt time.Time
+
+	found := false
+
+	for host, lastSeen := range b.peerHosts {
+		if host == b.legacyPeerHost {
+			continue
+		}
+
+		if !found || lastSeen.Before(oldestAt) {
+			oldest = host
+			oldestAt = lastSeen
+			found = true
+		}
+	}
+
+	if found {
+		delete(b.peerHosts, oldest)
+	}
 }
 
 // snapshotPeerHosts returns extra unicast hosts for fanout.
 //
-// It self-locks with RLock and is safe for concurrent use.
+// It self-locks and is safe for concurrent use. Expired learned
+// hosts prune here so fanout never sends to a host unseen past
+// the TTL even if no insert ever sweeps it.
 func (b *Backend) snapshotPeerHosts() []string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	now := b.backendNow()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneExpiredPeerHostsLocked(now)
 	if len(b.peerHosts) == 0 {
 		return nil
 	}
@@ -4986,10 +5154,12 @@ func (b *Backend) plainSpdpBootstrapIngressAllowed(header rtps.Header, sub rtps.
 //
 // Auth-class generics are the handshake bootstrap and pass plain pre-auth;
 // the driver validates every token at the Manager layer and installs
-// nothing on failure. Volatile crypto-token generics pass only from an
-// authenticated sender: their Kx-sealed payloads are the protection, so the
-// discovery egress mirror does not apply to this channel. Every other
-// class, and undecodable generic payloads, drop fail-closed.
+// nothing on failure. Volatile crypto-token generics and volatile
+// acks pass only from an authenticated sender: volatile payloads
+// are Kx-sealed, and an ack is proof only from the authenticated
+// installer itself, so the discovery egress mirror does not apply
+// to this channel. Every other class, and undecodable generic
+// payloads, drop fail-closed.
 func (b *Backend) plainGenericIngressAllowed(header rtps.Header, sub rtps.RawSubmessage) bool {
 	if sub.ID != rtps.SubmessageData {
 		return false
@@ -5010,6 +5180,10 @@ func (b *Backend) plainGenericIngressAllowed(header rtps.Header, sub rtps.RawSub
 	}
 
 	if isVolatileGenericClass(msg.ClassID) {
+		return b.authenticateSender(header)
+	}
+
+	if msg.ClassID == tokens.ClassVolatileAck {
 		return b.authenticateSender(header)
 	}
 
@@ -8327,9 +8501,11 @@ func sealFramedWithOrigin(kind, transformID, session uint32, suffix uint64, sess
 // plaintext-free attempt burns the nonce. Claiming per candidate
 // revision lets a post-rekey revision-two packet reuse session and
 // suffix values revision one already claimed, because a rekey resets
-// the session counter. The seen window hands out-of-order delivery
-// within secReplayWindow nonces, matching that transform's reorder
-// allowance.
+// the session counter. The per-stream sliding window hands
+// out-of-order delivery within secReplayWindowBits suffixes of the
+// stream high-water mark, matching that transform's reorder
+// allowance, and keeps aged-out suffixes refused after seen-map
+// eviction.
 //
 // Wire-kind enforcement runs on the cryptographic success path
 // before the session floor advances: the SEC_PREFIX kind must stay
@@ -8430,27 +8606,81 @@ func (b *Backend) tryOpenTripleRevision(store *crypto.KeyStore, origin [16]byte,
 	return opened, nil, false
 }
 
-// claimSecNonce records one nonce before decryption and reports replay.
+// secReplayWindowForClaimLocked runs the floor, window, and seen
+// replay checks for one claim and returns its stream window.
 //
-// It self-locks and is safe for concurrent use. Sessions below the
-// stream floor refuse as rolled-over replays, mirroring the Transform
-// floor in security/crypto.
-func (b *Backend) claimSecNonce(key secReplayKey) error {
-	b.secReplayMu.Lock()
-	defer b.secReplayMu.Unlock()
-
+// The caller holds secReplayMu. The window is created when missing
+// so the caller can claim into it directly after a nil error.
+func (b *Backend) secReplayWindowForClaimLocked(key secReplayKey) (*secReplayWindowState, error) {
 	stream := secReplayStream{origin: key.origin, transformID: key.transformID, revision: key.revision}
 	floor, hasFloor := b.secReplayFloor[stream]
 	if hasFloor && key.session < floor {
-		return fmt.Errorf("dds: secure replay session %d below floor %d: %w", key.session, floor, ErrSecuredTransformUnavailable)
+		return nil, fmt.Errorf("dds: secure replay session %d below floor %d: %w", key.session, floor, ErrSecuredTransformUnavailable)
 	}
 	if b.secReplaySeen == nil {
 		b.secReplaySeen = make(map[secReplayKey]struct{})
 	}
+	if b.secReplayWindows == nil {
+		b.secReplayWindows = make(map[secReplayWindowStateKey]*secReplayWindowState)
+	}
+
+	wkey := secReplayWindowStateKey{origin: key.origin, transformID: key.transformID, revision: key.revision, session: key.session}
+
+	win, hasWin := b.secReplayWindows[wkey]
+	if hasWin {
+		err := checkSecReplayWindow(win, key)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	_, seen := b.secReplaySeen[key]
 	if seen {
+		return nil, fmt.Errorf("dds: secure replay session %d suffix %d: %w", key.session, key.suffix, ErrSecuredTransformUnavailable)
+	}
+
+	if !hasWin {
+		win = &secReplayWindowState{}
+		b.secReplayWindows[wkey] = win
+	}
+
+	return win, nil
+}
+
+// checkSecReplayWindow reports whether key replays inside win.
+func checkSecReplayWindow(win *secReplayWindowState, key secReplayKey) error {
+	if win.belowSecWindow(key.suffix) {
+		return fmt.Errorf("dds: secure replay session %d suffix %d below window: %w", key.session, key.suffix, ErrSecuredTransformUnavailable)
+	}
+
+	if win.hasHigh && key.suffix <= win.high && win.hasSecSuffix(key.suffix) {
 		return fmt.Errorf("dds: secure replay session %d suffix %d: %w", key.session, key.suffix, ErrSecuredTransformUnavailable)
 	}
+
+	return nil
+}
+
+// claimSecNonce records one nonce before decryption and reports replay.
+//
+// It self-locks and is safe for concurrent use. Sessions below the
+// stream floor refuse as rolled-over replays, mirroring the Transform
+// floor in security/crypto. Replay authority inside a session is
+// the per-stream sliding window: a suffix at or below high minus
+// secReplayWindowBits refuses even after its seen entry evicted
+// from the bounded FIFO set, an in-window suffix refuses on its
+// window bit (also eviction-proof), and an unseen in-window suffix
+// accepts out of order.
+func (b *Backend) claimSecNonce(key secReplayKey) error {
+	b.secReplayMu.Lock()
+	defer b.secReplayMu.Unlock()
+
+	win, err := b.secReplayWindowForClaimLocked(key)
+	if err != nil {
+		return err
+	}
+
+	win.claimSecSuffix(key.suffix)
+
 	b.secReplaySeen[key] = struct{}{}
 	b.secReplayOrder = append(b.secReplayOrder, key)
 
@@ -8475,6 +8705,11 @@ func (b *Backend) claimSecNonce(key secReplayKey) error {
 // It blanks the claim's order entry and compacts the order slice,
 // mirroring Transform releaseClaim plus compactOrderLocked in
 // security/crypto, so failed opens leave no stale entries behind.
+// The window bit clears for an in-window suffix; releasing the
+// high-water suffix rebuilds the window from the stream's
+// remaining seen claims (or drops it when none remain) so a forged
+// far-future claim cannot wedge the stream past legitimate
+// suffixes after its open fails.
 func (b *Backend) releaseSecNonce(key secReplayKey) {
 	b.secReplayMu.Lock()
 	defer b.secReplayMu.Unlock()
@@ -8485,6 +8720,78 @@ func (b *Backend) releaseSecNonce(key secReplayKey) {
 		}
 	}
 	b.compactSecReplayOrderLocked()
+
+	b.releaseSecWindowLocked(key)
+}
+
+// releaseSecWindowLocked rolls one released claim back out of its
+// stream window.
+//
+// The caller holds secReplayMu and already dropped the seen entry.
+// Releasing the high-water suffix rebuilds the window from the
+// stream's remaining seen claims, or drops the window when none
+// remain.
+func (b *Backend) releaseSecWindowLocked(key secReplayKey) {
+	wkey := secReplayWindowStateKey{origin: key.origin, transformID: key.transformID, revision: key.revision, session: key.session}
+
+	win, ok := b.secReplayWindows[wkey]
+	if !ok || !win.hasHigh {
+		return
+	}
+
+	if key.suffix <= win.high && !win.belowSecWindow(key.suffix) {
+		win.clearSecSuffix(key.suffix)
+	}
+
+	if key.suffix != win.high {
+		return
+	}
+
+	members, maxSuffix, found := b.secWindowMembersLocked(key)
+	if !found {
+		delete(b.secReplayWindows, wkey)
+
+		return
+	}
+
+	win.bits = [secReplayWindowBits / 64]uint64{}
+	win.high = maxSuffix
+
+	for _, memberSuffix := range members {
+		if maxSuffix >= secReplayWindowBits && memberSuffix <= maxSuffix-secReplayWindowBits {
+			continue
+		}
+
+		win.setSecSuffix(memberSuffix)
+	}
+}
+
+// secWindowMembersLocked collects the remaining seen suffixes for
+// one stream-session plus their maximum.
+//
+// The caller holds secReplayMu.
+func (b *Backend) secWindowMembersLocked(key secReplayKey) ([]uint64, uint64, bool) {
+	var maxSuffix uint64
+
+	var members []uint64
+
+	found := false
+
+	for member := range b.secReplaySeen {
+		if member.origin != key.origin || member.transformID != key.transformID ||
+			member.revision != key.revision || member.session != key.session {
+			continue
+		}
+
+		members = append(members, member.suffix)
+
+		if !found || member.suffix > maxSuffix {
+			maxSuffix = member.suffix
+			found = true
+		}
+	}
+
+	return members, maxSuffix, found
 }
 
 // compactSecReplayOrderLocked drops order entries that are no longer
@@ -8513,6 +8820,15 @@ func (b *Backend) advanceSecSessionFloor(key secReplayKey) {
 	stream := secReplayStream{origin: key.origin, transformID: key.transformID, revision: key.revision}
 	if key.session > b.secReplayFloor[stream] {
 		b.secReplayFloor[stream] = key.session
+	}
+
+	// Superseded-session windows are dead state: the floor above
+	// rejects those sessions outright, so drop their windows.
+	for wk := range b.secReplayWindows {
+		if wk.origin == key.origin && wk.transformID == key.transformID &&
+			wk.revision == key.revision && wk.session < key.session {
+			delete(b.secReplayWindows, wk)
+		}
 	}
 }
 
@@ -9398,6 +9714,11 @@ func (b *Backend) evictCryptoKeysForSender(sender [16]byte) {
 	for stream := range b.secReplayFloor {
 		if stream.origin == sender {
 			delete(b.secReplayFloor, stream)
+		}
+	}
+	for wk := range b.secReplayWindows {
+		if wk.origin == sender {
+			delete(b.secReplayWindows, wk)
 		}
 	}
 	b.compactSecReplayOrderLocked()

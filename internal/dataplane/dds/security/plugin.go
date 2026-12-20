@@ -1835,7 +1835,13 @@ func (s *Suite) isAuthenticated(identity string) bool {
 		// Refresh rotated material (including the revoked set) when
 		// files changed or the cache went stale; a failed reload
 		// leaves the previous revoked set in place for the recheck.
-		s.verifiedState()
+		// Unverified material fails closed: a bound certificate
+		// alone must not authorize when governance, permissions,
+		// or identity verification is not currently OK.
+		_, _, _, verifiedOK, _ := s.verifiedState()
+		if !verifiedOK {
+			return false
+		}
 	}
 
 	base := canonicalIdentity(identity)

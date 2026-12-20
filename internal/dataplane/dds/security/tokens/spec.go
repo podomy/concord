@@ -27,6 +27,13 @@ const (
 	ClassWriterTokens = "dds.sec.datawriter_crypto_tokens"
 	// ClassReaderTokens names datareader crypto token exchange.
 	ClassReaderTokens = "dds.sec.datareader_crypto_tokens"
+	// ClassVolatileAck names volatile-delivery acknowledgements on
+	// the auth generic channel. A receiver sends one after a
+	// successful volatile install, keyed by the owner endpoint and
+	// the acknowledged volatile SourceSeq (echoed in RelatedSeq),
+	// so the sender clears its pending volatile only on proof of
+	// delivery instead of on a local socket write.
+	ClassVolatileAck = "dds.sec.volatile_ack"
 )
 
 // Spec token class ids for PKI-DH and crypto tokens.

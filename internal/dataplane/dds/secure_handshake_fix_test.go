@@ -324,17 +324,12 @@ func TestSecureHandshakeBadReplyResets(t *testing.T) {
 		Signature:       []byte("sig"),
 	}
 
-	holder, err := tokens.BuildHandshakeReply(bad)
-	if err != nil {
-		t.Fatalf("build bad reply: %v", err)
-	}
-
 	msg := tokens.GenericMessage{
 		SourceGUID: genericWriterGUID16(prefix),
 		SourceSeq:  777,
 	}
 
-	driver.handleHandshakeReply(sess, manager, holder, 777, now, msg)
+	driver.handleHandshakeReply(sess, manager, bad, 777, now, msg)
 
 	driver.mu.Lock()
 	_, present := driver.peers[remote]
@@ -692,12 +687,17 @@ func TestSecureHandshakeSimultaneousOpenYield(t *testing.T) {
 		t.Fatalf("build request holder: %v", err)
 	}
 
+	parsedReqB, err := tokens.ParseHandshakeRequest(holder)
+	if err != nil {
+		t.Fatalf("parse request holder: %v", err)
+	}
+
 	msg := tokens.GenericMessage{
 		SourceGUID: genericWriterGUID16(prefixB),
 		SourceSeq:  int64(reqBID), //nolint:gosec // G115: Manager ids stay far below int64 max
 	}
 
-	driver.handleHandshakeRequest(sess, managerA, holder, reqBID, now, msg)
+	driver.handleHandshakeRequest(sess, managerA, parsedReqB, reqBID, now, msg)
 
 	driver.mu.Lock()
 	yielded, present := driver.peers[hexB]
@@ -898,11 +898,27 @@ func TestSecureHandshakeTickFlushesPendingVolatile(t *testing.T) {
 
 	driverA.tick()
 
-	driverA.mu.Lock()
-	_, still := driverA.pendingVolatile[owner][hexB]
-	driverA.mu.Unlock()
+	// Acked delivery: the tick resend alone must not clear the
+	// pending entry. Beta receives the fresh-sequence volatile,
+	// installs the identical material, and acks; only that ack
+	// (processed on A's dispatch loop) clears pending. Poll for
+	// the ack-driven clear instead of expecting the local write
+	// to settle it.
+	deadline := time.Now().Add(10 * time.Second)
 
-	if still {
-		t.Fatalf("tick left pending volatile for owner %x to %s", owner, hexB)
+	for {
+		driverA.mu.Lock()
+		_, still := driverA.pendingVolatile[owner][hexB]
+		driverA.mu.Unlock()
+
+		if !still {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("tick resend was never acked: pending volatile for owner %x to %s survived", owner, hexB)
+		}
+
+		time.Sleep(25 * time.Millisecond)
 	}
 }

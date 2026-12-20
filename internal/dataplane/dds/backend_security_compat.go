@@ -500,24 +500,24 @@ func wireKindSatisfies(wireKind uint32, protectionKind string) bool {
 // AES256_GCM for the 32-byte material it mints), while per-channel
 // sealing still picks GMAC for SIGN governance and GCM for ENCRYPT
 // governance from that same material. Exact kind equality would
-// therefore reject every legitimate SIGN seal, so the pin gates on
-// capability instead: the wire kind must use the pinned key size,
-// and it may encrypt only when the pinned kind itself encrypts (a
-// GMAC pin never upgrades to a GCM wire kind). A zero pin imposes
-// no constraint.
+// therefore reject every legitimate SIGN seal, and a key-size
+// equality rule would lock out legitimate peers that negotiated
+// (or sealed with) the other key size, so the pin gates on
+// capability only: both kinds must be known wire kinds, and the
+// wire kind may encrypt only when the pinned kind itself encrypts
+// (a GMAC pin never upgrades to a GCM wire kind). Governance
+// satisfaction stays the exact check in wireKindSatisfies. A zero
+// pin imposes no constraint.
 func wireKindWithinNegotiatedPin(wireKind, pinned uint32) bool {
 	if pinned == 0 {
 		return true
 	}
-	wireSize, werr := secKindKeySize(wireKind)
+	_, werr := secKindKeySize(wireKind)
 	if werr != nil {
 		return false
 	}
-	pinSize, perr := secKindKeySize(pinned)
+	_, perr := secKindKeySize(pinned)
 	if perr != nil {
-		return false
-	}
-	if wireSize != pinSize {
 		return false
 	}
 	if secKindEncrypts(wireKind) && !secKindEncrypts(pinned) {
