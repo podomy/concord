@@ -475,7 +475,7 @@ func auditManager(t *testing.T, name, cn string, ca *x509.Certificate, caKey *ec
 // the failure records pending volatile for owner and remote, and a
 // later tick (sender healed) retries completion and flushes.
 //
-//nolint:cyclop // bare-manager completion plus failing/healed sender asserts share one deterministic flow by design
+//nolint:cyclop,gocognit // bare-manager completion plus failing/healed sender asserts share one deterministic flow by design
 func TestSecureCompletionVolatileFailureSeedsPending(t *testing.T) {
 	ca, caKey, caPEM := secureConstructionCA(t, "hs-seed-ca", 99)
 
@@ -540,12 +540,17 @@ func TestSecureCompletionVolatileFailureSeedsPending(t *testing.T) {
 		t.Fatalf("build reply holder: %v", err)
 	}
 
+	parsedReply, err := tokens.ParseHandshakeReply(holder)
+	if err != nil {
+		t.Fatalf("parse reply holder: %v", err)
+	}
+
 	msg := tokens.GenericMessage{
 		SourceGUID: genericWriterGUID16(prefixB),
 		SourceSeq:  int64(replyID), //nolint:gosec // G115: Manager ids stay far below int64 max
 	}
 
-	driver.handleHandshakeReply(sess, managerA, holder, replyID, now, msg)
+	driver.handleHandshakeReply(sess, managerA, parsedReply, replyID, now, msg)
 
 	owner := participantGUID16(localPrefix)
 
@@ -598,8 +603,11 @@ func TestSecureCompletionVolatileFailureSeedsPending(t *testing.T) {
 	completedAfter := sess.completed
 	driver.mu.Unlock()
 
-	if pendingAfter {
-		t.Fatalf("tick left pending volatile for owner %x remote %s after sender healed", owner, hexB)
+	// Acked-volatile semantics: the tick flush completing and
+	// writing the datagram locally does NOT clear pending. Only
+	// the receiver ack does, and the capture socket never acks.
+	if !pendingAfter {
+		t.Fatalf("tick cleared pending volatile on local send success without an ack, owner %x remote %s", owner, hexB)
 	}
 
 	if !completedAfter {
@@ -611,4 +619,68 @@ func TestSecureCompletionVolatileFailureSeedsPending(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatalf("tick flush sent no datagram to healed sender")
 	}
+
+	// Decode the flushed volatile generic and answer it with the
+	// ack a real receiver sends after install: pending must clear
+	// exactly then.
+	captured := auditCapturedGeneric(t, got)
+
+	if captured.SourceEndpointGUID != owner {
+		t.Fatalf("captured volatile owner = %x, want %x", captured.SourceEndpointGUID, owner)
+	}
+
+	ackMsg := tokens.GenericMessage{
+		SourceGUID:         genericWriterGUID16(prefixB),
+		SourceSeq:          9001,
+		RelatedSourceGUID:  captured.SourceGUID,
+		RelatedSeq:         captured.SourceSeq,
+		SourceEndpointGUID: captured.SourceEndpointGUID,
+		ClassID:            tokens.ClassVolatileAck,
+		Data:               []tokens.DataHolder{{ClassID: tokens.TokenCrypto}},
+	}
+
+	driver.handleVolatileAck(prefixB, ackMsg)
+
+	driver.mu.Lock()
+	pendingAcked := driver.pendingVolatile[owner][hexB]
+	driver.mu.Unlock()
+
+	if pendingAcked {
+		t.Fatalf("volatile ack did not clear pending for owner %x remote %s", owner, hexB)
+	}
+}
+
+// auditCapturedGeneric decodes the first ParticipantGenericMessage
+// DATA payload out of one captured RTPS datagram.
+func auditCapturedGeneric(t *testing.T, raw []byte) tokens.GenericMessage {
+	t.Helper()
+
+	var drops rtps.Counter
+
+	_, raws, err := rtps.DecodeMessage(raw, &drops)
+	if err != nil {
+		t.Fatalf("decode captured datagram: %v", err)
+	}
+
+	for _, subRaw := range raws {
+		sub, err := rtps.DecodeSubmessage(subRaw, &drops)
+		if err != nil {
+			continue
+		}
+
+		if sub.Data == nil {
+			continue
+		}
+
+		generic, err := tokens.DecodeGenericPayload(sub.Data.Payload)
+		if err != nil {
+			t.Fatalf("decode captured generic: %v", err)
+		}
+
+		return generic
+	}
+
+	t.Fatalf("captured datagram held no DATA generic")
+
+	return tokens.GenericMessage{}
 }

@@ -114,15 +114,24 @@ func sessionNonce(session uint32, suffix uint64) [12]byte {
 	return out
 }
 
-// MaxSeenEntries bounds the replay window before oldest-first eviction.
+// MaxSeenEntries bounds the seen-nonce map before oldest-first eviction.
 //
 // The bound keeps a busy receiver from growing memory without limit.
-// Eviction reopens the replay window for the evicted nonce, so the
-// value stays large enough that reuse of an evicted session plus
-// suffix pair is impractical while the key is live. Session
-// monotonicity below closes the rest: once a newer session arrives,
-// older sessions reject outright instead of racing eviction.
+// Eviction from the seen map no longer reopens replay: the
+// per-stream sliding window below (high-water plus bitmap)
+// remembers the newest replayWindowBits suffixes of each
+// (sender, key, revision, session) stream independently of seen-map
+// eviction, suffixes at or below high minus the window reject
+// outright, and session monotonicity closes the rest: once a newer
+// session arrives, older sessions reject outright instead of racing
+// eviction.
 const MaxSeenEntries = 1 << 16
+
+// replayWindowBits is the per-stream suffixes remembered by the
+// sliding replay window: a suffix more than this many positions
+// behind the stream high-water mark rejects even after its seen-map
+// entry evicted, while unseen suffixes inside the window accept.
+const replayWindowBits = 4096
 
 // streamKey names one sender plus key plus revision stream for session
 // floor tracking.
@@ -132,6 +141,95 @@ type streamKey struct {
 	revision uint32
 }
 
+// windowKey names one sender plus key plus revision plus session
+// stream for sliding-window replay tracking. The session joins the
+// key because suffix counters restart per session: a new session's
+// low suffixes must not refuse against the old session's window.
+type windowKey struct {
+	sender   [16]byte
+	keyID    uint32
+	revision uint32
+	session  uint32
+}
+
+// replayWindowState is one stream's sliding replay window.
+//
+// high is the highest claimed suffix; bits holds one bit per suffix
+// modulo replayWindowBits (bit position suffix % replayWindowBits).
+// Moving high clears the bits of suffixes entering the window (or
+// all bits on a jump of a full window or more), so a set bit always
+// means that exact in-window suffix was claimed and not released.
+type replayWindowState struct {
+	// high is the highest claimed suffix in this stream.
+	high uint64
+	// hasHigh reports high is meaningful (at least one claim).
+	hasHigh bool
+	// bits is the circular suffix bitmap.
+	bits [replayWindowBits / 64]uint64
+}
+
+// windowBitIndex splits one suffix into bitmap word plus bit.
+func windowBitIndex(suffix uint64) (int, uint) {
+	pos := suffix % replayWindowBits
+
+	return int(pos / 64), uint(pos % 64)
+}
+
+// hasSuffix reports whether suffix's window bit is set.
+func (w *replayWindowState) hasSuffix(suffix uint64) bool {
+	word, bit := windowBitIndex(suffix)
+
+	return w.bits[word]&(1<<bit) != 0
+}
+
+// setSuffix marks suffix claimed in the bitmap.
+func (w *replayWindowState) setSuffix(suffix uint64) {
+	word, bit := windowBitIndex(suffix)
+	w.bits[word] |= 1 << bit
+}
+
+// clearSuffix unmarks suffix in the bitmap.
+func (w *replayWindowState) clearSuffix(suffix uint64) {
+	word, bit := windowBitIndex(suffix)
+	w.bits[word] &^= 1 << bit
+}
+
+// claimSuffix records suffix, advancing the high-water mark.
+//
+// Callers checked replay already. Advancing clears bits for every
+// suffix entering the window so stale modulo collisions from a
+// previous lap read as unseen.
+func (w *replayWindowState) claimSuffix(suffix uint64) {
+	if !w.hasHigh {
+		w.bits = [replayWindowBits / 64]uint64{}
+		w.high = suffix
+		w.hasHigh = true
+		w.setSuffix(suffix)
+
+		return
+	}
+
+	if suffix > w.high {
+		delta := suffix - w.high
+		if delta >= replayWindowBits {
+			w.bits = [replayWindowBits / 64]uint64{}
+		} else {
+			for entered := w.high + 1; entered <= suffix; entered++ {
+				w.clearSuffix(entered)
+			}
+		}
+
+		w.high = suffix
+	}
+
+	w.setSuffix(suffix)
+}
+
+// belowWindow reports whether suffix aged out of the window.
+func (w *replayWindowState) belowWindow(suffix uint64) bool {
+	return w.hasHigh && w.high >= replayWindowBits && suffix <= w.high-replayWindowBits
+}
+
 // Transform encrypts DATA payloads with AES-GCM session keys.
 type Transform struct {
 	// store holds master keys for encode plus decode.
@@ -139,7 +237,12 @@ type Transform struct {
 	// mu guards seen nonces for replay detection.
 	mu sync.Mutex
 	// seen tracks decoded nonces per sender plus key plus session.
+	// It stays bounded by MaxSeenEntries for reporting and as a
+	// redundant check; replay authority for in-window suffixes is
+	// windows below, which survives seen eviction.
 	seen map[string]struct{}
+	// windows holds the sliding replay window per stream.
+	windows map[windowKey]*replayWindowState
 	// order holds seen keys oldest first for eviction.
 	order []string
 	// start is the first live entry in order.
@@ -157,7 +260,11 @@ func NewTransform(store *KeyStore) (*Transform, error) {
 		return nil, fmt.Errorf("crypto: transform without store: %w", ErrTransformInvalid)
 	}
 
-	return &Transform{store: store, seen: make(map[string]struct{})}, nil
+	return &Transform{
+		store:   store,
+		seen:    make(map[string]struct{}),
+		windows: make(map[windowKey]*replayWindowState),
+	}, nil
 }
 
 // seenKey names one decoded nonce for replay detection.
@@ -171,6 +278,27 @@ func seenKey(sender [16]byte, keyID, revision, session uint32, suffix uint64) st
 	binary.BigEndian.PutUint64(raw[28:36], suffix)
 
 	return string(raw[:])
+}
+
+// parseSeenKey splits one seen-map key back into its fields.
+//
+// It reports false for keys that are not 36 byte seenKey encodings
+// (blanked order entries never reach the seen map, so any key here
+// that parses is a claim the window rebuild may consult).
+func parseSeenKey(key string) (windowKey, uint64, bool) {
+	var out windowKey
+
+	if len(key) != 36 {
+		return out, 0, false
+	}
+
+	copy(out.sender[:], key[:16])
+	out.keyID = binary.BigEndian.Uint32([]byte(key[16:20]))
+	out.revision = binary.BigEndian.Uint32([]byte(key[20:24]))
+	out.session = binary.BigEndian.Uint32([]byte(key[24:28]))
+	suffix := binary.BigEndian.Uint64([]byte(key[28:36]))
+
+	return out, suffix, true
 }
 
 // gcmForKey returns one AES-GCM handle for a session key.
@@ -270,6 +398,70 @@ func (t *Transform) Decode(sender [16]byte, keyID, revision uint32, headerBytes,
 	return t.DecodeWithOrigin(sender, keyID, revision, headerBytes, ciphertext, [16]byte{}, aad)
 }
 
+// claimDecodeNonce claims one nonce for DecodeWithOrigin under one
+// critical section.
+//
+// Replay authority is the per-stream sliding window: a suffix at
+// or below high minus replayWindowBits rejects even when its
+// seen-map entry already evicted, an in-window suffix rejects on
+// its window bit (which also survives seen eviction), and an
+// unseen in-window suffix accepts out of order. The seen map stays
+// as a redundant set.
+func (t *Transform) claimDecodeNonce(sender [16]byte, keyID, revision, session uint32, suffix uint64, key string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	floor, ok := t.minSession[streamKey{sender: sender, keyID: keyID, revision: revision}]
+	if ok && session < floor {
+		return fmt.Errorf("crypto: replay from superseded session %d: %w", session, ErrReplay)
+	}
+
+	if t.windows == nil {
+		t.windows = make(map[windowKey]*replayWindowState)
+	}
+
+	wkey := windowKey{sender: sender, keyID: keyID, revision: revision, session: session}
+
+	win, hasWin := t.windows[wkey]
+	if hasWin {
+		err := checkReplayWindow(win, session, suffix)
+		if err != nil {
+			return err
+		}
+	}
+
+	_, seen := t.seen[key]
+	if seen {
+		return fmt.Errorf("crypto: replay session %d suffix %d: %w", session, suffix, ErrReplay)
+	}
+
+	if !hasWin {
+		win = &replayWindowState{}
+		t.windows[wkey] = win
+	}
+
+	win.claimSuffix(suffix)
+
+	t.seen[key] = struct{}{}
+	t.order = append(t.order, key)
+	t.evictLocked()
+
+	return nil
+}
+
+// checkReplayWindow reports whether suffix replays inside win.
+func checkReplayWindow(win *replayWindowState, session uint32, suffix uint64) error {
+	if win.belowWindow(suffix) {
+		return fmt.Errorf("crypto: replay session %d suffix %d below window: %w", session, suffix, ErrReplay)
+	}
+
+	if win.hasHigh && suffix <= win.high && win.hasSuffix(suffix) {
+		return fmt.Errorf("crypto: replay session %d suffix %d: %w", session, suffix, ErrReplay)
+	}
+
+	return nil
+}
+
 // DecodeWithOrigin decrypts one payload with the origin bound into AAD.
 //
 // The GCM additional data is origin plus header plus external AAD; a
@@ -297,24 +489,12 @@ func (t *Transform) DecodeWithOrigin(sender [16]byte, keyID, revision uint32, he
 	// claimed before decryption, so two concurrent decodes of the
 	// same bytes cannot both pass the check. A failed decryption
 	// releases the claim because no plaintext was delivered.
-	t.mu.Lock()
-	floor, ok := t.minSession[streamKey{sender: sender, keyID: keyID, revision: revision}]
-	if ok && header.SessionID < floor {
-		t.mu.Unlock()
-		return nil, fmt.Errorf("crypto: replay from superseded session %d: %w", header.SessionID, ErrReplay)
-	}
-	_, seen := t.seen[key]
-	if seen {
-		t.mu.Unlock()
-
-		return nil, fmt.Errorf("crypto: replay session %d suffix %d: %w", header.SessionID, suffix, ErrReplay)
+	err = t.claimDecodeNonce(sender, keyID, revision, header.SessionID, suffix, key)
+	if err != nil {
+		return nil, err
 	}
 
-	t.seen[key] = struct{}{}
-	t.order = append(t.order, key)
-	t.evictLocked()
 	stream := streamKey{sender: sender, keyID: keyID, revision: revision}
-	t.mu.Unlock()
 
 	nonce := sessionNonce(header.SessionID, suffix)
 	fullAAD := append(append(append([]byte(nil), origin[:]...), headerBytes...), aad...)
@@ -353,6 +533,16 @@ func (t *Transform) advanceFloor(stream streamKey, session uint32) {
 	if !ok || session > cur {
 		t.minSession[stream] = session
 	}
+
+	// Superseded-session windows are dead state: the floor above
+	// rejects those sessions outright, so drop their windows to
+	// bound per-stream window memory across session rollovers.
+	for wk := range t.windows {
+		if wk.sender == stream.sender && wk.keyID == stream.keyID &&
+			wk.revision == stream.revision && wk.session < session {
+			delete(t.windows, wk)
+		}
+	}
 }
 
 // ResetStream drops replay state for one stream so a re-created key
@@ -366,6 +556,11 @@ func (t *Transform) ResetStream(sender [16]byte, keyID, revision uint32) {
 	for k := range t.seen {
 		if matchesStream(k, sender, keyID, revision) {
 			delete(t.seen, k)
+		}
+	}
+	for wk := range t.windows {
+		if wk.sender == sender && wk.keyID == keyID && wk.revision == revision {
+			delete(t.windows, wk)
 		}
 	}
 	t.compactOrderLocked()
@@ -383,6 +578,11 @@ func (t *Transform) ResetSender(sender [16]byte) {
 	for k := range t.seen {
 		if len(k) == 36 && k[:16] == string(sender[:]) {
 			delete(t.seen, k)
+		}
+	}
+	for wk := range t.windows {
+		if wk.sender == sender {
+			delete(t.windows, wk)
 		}
 	}
 	t.compactOrderLocked()
@@ -439,7 +639,10 @@ func openWithKey(keyBytes, salt []byte, kind, session uint32, nonce [12]byte, fu
 	return out, nil
 }
 
-// evictLocked drops oldest nonces past the bound; caller holds mu.
+// evictLocked drops oldest seen-map entries past the bound; caller
+// holds mu. Window state deliberately survives seen eviction: the
+// sliding window (floor plus bitmap) is what keeps evicted nonces
+// from replaying.
 func (t *Transform) evictLocked() {
 	for len(t.order)-t.start > MaxSeenEntries {
 		delete(t.seen, t.order[t.start])
@@ -455,14 +658,17 @@ func (t *Transform) evictLocked() {
 }
 
 // releaseClaim drops one nonce claim after a failed decryption.
+//
+// The window bit clears when the released suffix is inside the
+// window (an aged-out suffix's bit position belongs to a newer
+// lap and must stay untouched). When the released suffix was the
+// high-water mark, the window rebuilds from the stream's remaining
+// seen claims so a forged far-future suffix cannot wedge the
+// stream by raising the floor past every legitimate suffix; a
+// stream with no remaining claims loses its window entirely.
 func (t *Transform) releaseClaim(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	_, ok := t.seen[key]
-	if !ok {
-		return
-	}
 
 	delete(t.seen, key)
 
@@ -471,6 +677,75 @@ func (t *Transform) releaseClaim(key string) {
 			t.order[i] = ""
 		}
 	}
+
+	wkey, suffix, parsed := parseSeenKey(key)
+	if !parsed {
+		return
+	}
+
+	t.releaseWindowLocked(wkey, suffix)
+}
+
+// releaseWindowLocked rolls one released suffix out of its window.
+//
+// The caller holds t.mu and already dropped the seen entry.
+func (t *Transform) releaseWindowLocked(wkey windowKey, suffix uint64) {
+	win, ok := t.windows[wkey]
+	if !ok || !win.hasHigh {
+		return
+	}
+
+	if suffix <= win.high && !win.belowWindow(suffix) {
+		win.clearSuffix(suffix)
+	}
+
+	if suffix != win.high {
+		return
+	}
+
+	members, maxSuffix, found := t.windowMembersLocked(wkey)
+	if !found {
+		delete(t.windows, wkey)
+
+		return
+	}
+
+	win.bits = [replayWindowBits / 64]uint64{}
+	win.high = maxSuffix
+
+	for _, memberSuffix := range members {
+		if maxSuffix >= replayWindowBits && memberSuffix <= maxSuffix-replayWindowBits {
+			continue
+		}
+
+		win.setSuffix(memberSuffix)
+	}
+}
+
+// windowMembersLocked collects remaining seen suffixes for one
+// window stream plus their maximum. The caller holds t.mu.
+func (t *Transform) windowMembersLocked(wkey windowKey) ([]uint64, uint64, bool) {
+	var maxSuffix uint64
+
+	var members []uint64
+
+	found := false
+
+	for k := range t.seen {
+		memberKey, memberSuffix, memberOK := parseSeenKey(k)
+		if !memberOK || memberKey != wkey {
+			continue
+		}
+
+		members = append(members, memberSuffix)
+
+		if !found || memberSuffix > maxSuffix {
+			maxSuffix = memberSuffix
+			found = true
+		}
+	}
+
+	return members, maxSuffix, found
 }
 
 // SeenCount reports the number of tracked nonces for audit.

@@ -9,7 +9,10 @@ import (
 )
 
 // Restoring the same master never moves the session epoch backward:
-// suffixes already emitted under the old epoch must not repeat.
+// suffixes already emitted under the old epoch must not repeat. The
+// lower-session re-store carries the suffix high-water forward, so
+// allocation resumes where the old epoch left off instead of
+// rewinding to suffix zero under the same (key, session) nonce space.
 func TestKeyStoreReStoreKeepsSessionMonotonic(t *testing.T) {
 	t.Parallel()
 
@@ -27,15 +30,27 @@ func TestKeyStoreReStoreKeepsSessionMonotonic(t *testing.T) {
 	if err := store.Store(mk(5)); err != nil {
 		t.Fatalf("store: %v", err)
 	}
+	for i := range 41 {
+		_, suffix, err := store.AllocateSuffix(sender, 7, 3)
+		if err != nil {
+			t.Fatalf("allocate %d: %v", i, err)
+		}
+		if suffix != uint64(i) {
+			t.Fatalf("allocate %d suffix = %d, want %d", i, suffix, i)
+		}
+	}
 	if err := store.Store(mk(1)); err != nil {
 		t.Fatalf("re-store: %v", err)
 	}
-	_, suffix, err := store.AllocateSuffix(sender, 7, 3)
+	session, suffix, err := store.AllocateSuffix(sender, 7, 3)
 	if err != nil {
-		t.Fatalf("allocate: %v", err)
+		t.Fatalf("allocate after re-store: %v", err)
 	}
-	if suffix != 0 {
-		t.Fatalf("suffix = %d, want 0 for a fresh epoch", suffix)
+	if session != 5 {
+		t.Fatalf("session = %d, want 5 carried forward", session)
+	}
+	if suffix != 41 {
+		t.Fatalf("suffix = %d, want 41 (high-water carried forward, no rewind)", suffix)
 	}
 }
 

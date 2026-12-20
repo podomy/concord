@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -60,8 +61,17 @@ import (
 // GenericMessage payload with that same id and touches the send time.
 // Duplicate inbound tokens (replay ids per Manager) resend the cached reply
 // or final from the driver cache, which covers a lost reply or final where
-// the Manager itself refuses the duplicate id. Volatile retransmission has
-// no ack channel yet and stays a deferred item.
+// the Manager itself refuses the duplicate id. Volatile delivery is
+// acked: the receiver sends a dds.sec.volatile_ack generic after a
+// successful install, keyed by owner and the volatile SourceSeq it
+// acked, and the sender clears a pending volatile only on that ack.
+// A local socket write proves nothing about the peer, so pending
+// entries survive send success and the tick resends with a fresh
+// sequence until the ack arrives. This also covers a volatile that
+// overtakes the handshake final and drops at the receiver's
+// authenticateSender gate: by the next tick the receiver is bound
+// and the resend installs. An ack lost in flight costs one duplicate
+// resend, which reinstalls byte-identical material harmlessly.
 
 const (
 	// secureHandshakeTickInterval paces initiator-start and resend checks.
@@ -84,6 +94,10 @@ const (
 	// token holders on the generic writer. It is a Concord driver-local
 	// property name; spec interop for volatile framing is deferred.
 	sealedKeymatProperty = "dds.sec.sealed_keymat"
+	// volatileAckSeqProperty carries the acked volatile SourceSeq
+	// inside the ack holder, mirroring GenericMessage.RelatedSeq so
+	// receivers can cross-check the echo.
+	volatileAckSeqProperty = "dds.sec.volatile_ack_seq"
 	// secureHandshakeMaxPeers caps driver sessions mirroring the Manager cap.
 	secureHandshakeMaxPeers = 512
 	// secureLocatorTTL bounds how long first-pre-auth locators may pin
@@ -203,6 +217,20 @@ type secureHandshakeDriver struct {
 	rtpsSeq atomic.Uint64
 	// volatileSeq allocates GenericMessage source sequences for volatile.
 	volatileSeq atomic.Uint64
+	// ackSeq allocates GenericMessage source sequences for volatile acks.
+	ackSeq atomic.Uint64
+	// stopCh closes when this driver is replaced (key-store swap);
+	// the tick loop selects on it so a replaced driver goroutine
+	// exits instead of running until backend teardown.
+	stopCh chan struct{}
+	// stopOnce guards closing stopCh exactly once.
+	stopOnce sync.Once
+	// exited closes when the tick loop returns.
+	exited chan struct{}
+	// maxPeers caps driver sessions, mirroring the Manager cap.
+	// Zero means secureHandshakeMaxPeers; tests shrink it per
+	// driver instead of mutating shared package state.
+	maxPeers int
 	// materials holds distinct retained key material per local owner
 	// GUID16, minted on first completion or lazy registration and
 	// reused byte-identically for every re-exchange to that owner.
@@ -216,9 +244,18 @@ type secureHandshakeDriver struct {
 	// registration or redistribution to the next seal.
 	registerMu sync.Mutex
 	// pendingVolatile maps one owner GUID16 to the remote hex keys
-	// whose volatile envelope for that owner still needs delivery
-	// after a failed lazy distribution.
+	// whose volatile envelope for that owner still needs delivery.
+	// An entry is recorded before each send attempt and cleared
+	// only by the receiver's volatile ack (or session reset), never
+	// by a local socket-write success: bytes written locally say
+	// nothing about delivery or install on the peer.
 	pendingVolatile map[[16]byte]map[string]bool
+	// volatileSentSeq maps owner to remote to the last volatile
+	// SourceSeq recorded for send. Acks validate against it: an
+	// acked sequence must be positive and no newer than the last
+	// sent sequence for that pair. Entries clear on ack of the
+	// latest sequence, on session reset, and on send failure.
+	volatileSentSeq map[[16]byte]map[string]int64
 	// kindOnce pins the negotiated transform kind suite-wide exactly once.
 	kindOnce sync.Once
 }
@@ -302,6 +339,14 @@ func (b *Backend) ensureSecureHandshake() *secureHandshakeDriver {
 		return nil
 	}
 
+	// A replaced driver (key-store swap) must not leak its tick
+	// goroutine until backend teardown: stop the old loop now.
+	// The replacement was built successfully first, so a failed
+	// build leaves the old driver running untouched.
+	if b.secureHS != nil {
+		b.secureHS.stop()
+	}
+
 	b.secureHS = driver
 	b.startSecureHandshakeLoopLocked(driver)
 
@@ -346,7 +391,25 @@ func newSecureHandshakeDriver(b *Backend, store *crypto.KeyStore) *secureHandsha
 		store:           store,
 		materials:       make(map[[16]byte]tokens.KeyMaterial),
 		pendingVolatile: make(map[[16]byte]map[string]bool),
+		volatileSentSeq: make(map[[16]byte]map[string]int64),
+		stopCh:          make(chan struct{}),
+		exited:          make(chan struct{}),
 	}
+}
+
+// stop signals the tick loop to exit.
+//
+// It is idempotent: a manual driver without a stop channel tolerates
+// the call, and a second stop on a replaced driver is a no-op. The
+// caller holds no driver lock; ensureSecureHandshake calls it on
+// store swap while holding b.mu, and the loop never takes b.mu in a
+// way that waits on a locked-out sender.
+func (d *secureHandshakeDriver) stop() {
+	if d == nil || d.stopCh == nil {
+		return
+	}
+
+	d.stopOnce.Do(func() { close(d.stopCh) })
 }
 
 // startSecureHandshakeLoopLocked launches the resend goroutine when possible.
@@ -364,9 +427,14 @@ func (b *Backend) startSecureHandshakeLoopLocked(driver *secureHandshakeDriver) 
 	go driver.loop(b.done)
 }
 
-// loop runs resend ticks until the backend done channel closes.
+// loop runs resend ticks until the backend done channel closes or
+// this driver is stopped on replacement.
 func (d *secureHandshakeDriver) loop(done chan struct{}) {
 	defer d.backend.runWG.Done()
+
+	if d.exited != nil {
+		defer close(d.exited)
+	}
 
 	ticker := time.NewTicker(secureHandshakeTickInterval)
 	defer ticker.Stop()
@@ -374,6 +442,8 @@ func (d *secureHandshakeDriver) loop(done chan struct{}) {
 	for {
 		select {
 		case <-done:
+			return
+		case <-d.stopCh:
 			return
 		case <-ticker.C:
 			d.tick()
@@ -750,6 +820,14 @@ func (d *secureHandshakeDriver) dropPendingRemoteLocked(remote string) {
 			delete(d.pendingVolatile, owner)
 		}
 	}
+
+	for owner, remotes := range d.volatileSentSeq {
+		delete(remotes, remote)
+
+		if len(remotes) == 0 {
+			delete(d.volatileSentSeq, owner)
+		}
+	}
 }
 
 // noteAnnouncement records ports, hosts, and initiator scheduling for one
@@ -857,18 +935,44 @@ func (d *secureHandshakeDriver) recordAnnouncementLocatorsLocked(sess *securePee
 	}
 }
 
+// peerCap returns the driver session cap for this driver.
+func (d *secureHandshakeDriver) peerCap() int {
+	if d.maxPeers > 0 {
+		return d.maxPeers
+	}
+
+	return secureHandshakeMaxPeers
+}
+
 // sessionLocked returns the session for one remote, creating it when missing.
 //
-// The caller holds d.mu. Creation past the peer cap drops the oldest
-// incomplete session first, mirroring the Manager session cap.
+// The caller holds d.mu. Creation past the peer cap evicts the
+// oldest incomplete session with the full reset cascade (Manager,
+// suite, Kx, and key-store records), never a bare driver delete:
+// a bare delete strands the Manager session in ReqSent with no
+// cached payload to resend, wedging the pair. The cascade runs
+// unlocked between victim selection and creation; the caller lock
+// is reacquired before returning so the locked contract holds at
+// every return.
 func (d *secureHandshakeDriver) sessionLocked(prefix GUIDPrefix, remote string) *securePeerSession {
 	sess, ok := d.peers[remote]
 	if ok {
 		return sess
 	}
 
-	if len(d.peers) >= secureHandshakeMaxPeers {
-		d.evictOldestIncompleteLocked()
+	if len(d.peers) >= d.peerCap() {
+		victim := d.oldestIncompleteLocked()
+
+		if victim != nil {
+			d.mu.Unlock()
+			d.resetPeerSession(victim)
+			d.mu.Lock()
+
+			existing, exists := d.peers[remote]
+			if exists {
+				return existing
+			}
+		}
 	}
 
 	sess = &securePeerSession{
@@ -882,42 +986,43 @@ func (d *secureHandshakeDriver) sessionLocked(prefix GUIDPrefix, remote string) 
 	return sess
 }
 
-// evictOldestIncompleteLocked drops the oldest incomplete session.
+// oldestIncompleteLocked picks the oldest incomplete session.
 //
-// The caller holds d.mu. Completed sessions keep their caches for duplicate
-// handling and volatile re-derivation and only evict when nothing else goes.
-func (d *secureHandshakeDriver) evictOldestIncompleteLocked() {
-	var victimKey string
+// The caller holds d.mu. Completed sessions keep their caches for
+// duplicate handling and volatile re-derivation and only evict when
+// nothing else goes. The victim is returned, not deleted: the
+// caller cascades through resetPeerSession without d.mu held, which
+// deletes the driver entry only when it still names this pointer.
+func (d *secureHandshakeDriver) oldestIncompleteLocked() *securePeerSession {
+	var victim *securePeerSession
 
 	var victimAt time.Time
 
 	found := false
 
-	for key, sess := range d.peers {
+	for _, sess := range d.peers {
 		if sess.completed {
 			continue
 		}
 
 		if !found || sess.lastSeen.Before(victimAt) {
-			victimKey = key
+			victim = sess
 			victimAt = sess.lastSeen
 			found = true
 		}
 	}
 
 	if !found {
-		for key, sess := range d.peers {
+		for _, sess := range d.peers {
 			if !found || sess.lastSeen.Before(victimAt) {
-				victimKey = key
+				victim = sess
 				victimAt = sess.lastSeen
 				found = true
 			}
 		}
 	}
 
-	if found {
-		delete(d.peers, victimKey)
-	}
+	return victim
 }
 
 // secureTickWork is one due handshake action collected under d.mu.
@@ -954,8 +1059,15 @@ func (d *secureHandshakeDriver) tick() {
 	now := b.backendNow()
 
 	d.mu.Lock()
-	works := d.collectTickWorkLocked(manager, now)
+	works, victims := d.collectTickWorkLocked(manager, now)
 	d.mu.Unlock()
+
+	// Failed-session expiry cascades through resetPeerSession
+	// (Manager, suite, Kx, key-store records) instead of a bare
+	// driver delete, which would strand the Manager session.
+	for _, victim := range victims {
+		d.resetPeerSession(victim)
+	}
 
 	for i := range works {
 		work := works[i]
@@ -1005,18 +1117,26 @@ func (d *secureHandshakeDriver) flushPendingVolatile() {
 
 // collectTickWorkLocked builds due actions for every peer session.
 //
-// The caller holds d.mu and may delete failed sessions inside here.
-func (d *secureHandshakeDriver) collectTickWorkLocked(manager *auth.Manager, now time.Time) []secureTickWork {
+// The caller holds d.mu. Expired failed sessions come back as
+// victims for the caller to cascade-reset after unlocking; nothing
+// is deleted here under the lock.
+func (d *secureHandshakeDriver) collectTickWorkLocked(manager *auth.Manager, now time.Time) ([]secureTickWork, []*securePeerSession) {
 	var works []secureTickWork
 
-	for key, sess := range d.peers {
-		work, hasWork := d.tickWorkForSessionLocked(key, sess, manager, now)
+	var victims []*securePeerSession
+
+	for _, sess := range d.peers {
+		work, hasWork, victim := d.tickWorkForSessionLocked(sess, manager, now)
 		if hasWork {
 			works = append(works, work)
 		}
+
+		if victim != nil {
+			victims = append(victims, victim)
+		}
 	}
 
-	return works
+	return works, victims
 }
 
 // expireStaleLocatorsLocked clears pre-auth locators past their TTL.
@@ -1047,19 +1167,22 @@ func (d *secureHandshakeDriver) expireStaleLocatorsLocked(sess *securePeerSessio
 // tickWorkForSessionLocked decides one session's due action, if any.
 //
 // The caller holds d.mu. Starting marks the session started here so
-// concurrent ticks never double-start; failed sessions idle past twice the
-// lease delete here.
-func (d *secureHandshakeDriver) tickWorkForSessionLocked(key string, sess *securePeerSession, manager *auth.Manager, now time.Time) (secureTickWork, bool) {
+// concurrent ticks never double-start; failed sessions idle past
+// twice the lease come back as the victim return for cascade reset
+// by the caller. The key parameter is gone: victim identity is the
+// session pointer itself, and resetPeerSession deletes the driver
+// entry only when it still names that pointer.
+func (d *secureHandshakeDriver) tickWorkForSessionLocked(sess *securePeerSession, manager *auth.Manager, now time.Time) (secureTickWork, bool, *securePeerSession) {
 	if sess.failed {
 		if now.Sub(sess.lastSeen) > 2*DefaultLeaseDuration {
-			delete(d.peers, key)
+			return secureTickWork{}, false, sess
 		}
 
-		return secureTickWork{}, false
+		return secureTickWork{}, false, nil
 	}
 
 	if sess.completed {
-		return secureTickWork{}, false
+		return secureTickWork{}, false, nil
 	}
 
 	d.expireStaleLocatorsLocked(sess, now)
@@ -1067,24 +1190,34 @@ func (d *secureHandshakeDriver) tickWorkForSessionLocked(key string, sess *secur
 	if sess.initiatorPending && !sess.started && !sess.peerInitiated && !now.Before(sess.initiatorDue) {
 		sess.started = true
 
-		return secureTickWork{sess: sess, start: true}, true
+		return secureTickWork{sess: sess, start: true}, true, nil
 	}
 
 	if !sess.started {
-		return secureTickWork{}, false
+		return secureTickWork{}, false, nil
 	}
 
 	id, needs := manager.NeedsResend(sess.remote, now, secureHandshakeResendTimeout)
 	if !needs {
-		return secureTickWork{}, false
+		return secureTickWork{}, false, nil
 	}
 
 	payload := sess.payloadForIDLocked(id)
 	if payload == nil {
-		return secureTickWork{}, false
+		// Orphaned Manager session: the Manager holds a
+		// ReqSent/RepSent session this driver session has no
+		// cached payload for (the driver session was recreated
+		// after the Manager session started). Resending is
+		// impossible; route through startInitiator instead,
+		// which detects the orphan and restarts cleanly.
+		if managerHoldsOutboundState(manager, sess.remote) {
+			return secureTickWork{sess: sess, start: true}, true, nil
+		}
+
+		return secureTickWork{}, false, nil
 	}
 
-	return secureTickWork{sess: sess, resendPayload: payload, resendID: id}, true
+	return secureTickWork{sess: sess, resendPayload: payload, resendID: id}, true, nil
 }
 
 // payloadForIDLocked returns the cached payload for one Manager message id.
@@ -1102,6 +1235,40 @@ func (s *securePeerSession) payloadForIDLocked(id uint64) []byte {
 	}
 
 	return nil
+}
+
+// isOrphanedManagerSession reports whether the Manager holds a live
+// outbound session this driver session cannot serve.
+//
+// The test is a Manager session in ReqSent or RepSent while the
+// driver session caches no payload for its last outbound id
+// (payloadForIDLocked nil for both request and reply ids, and no
+// final payload): the driver session was recreated after the
+// Manager session began, so resends have nothing to send and
+// completion has no cached challenges. Authenticated sessions are
+// never orphans here: their completion path runs off Manager state
+// and duplicate tokens, not the initiator start.
+func (d *secureHandshakeDriver) isOrphanedManagerSession(sess *securePeerSession, manager *auth.Manager) bool {
+	d.mu.Lock()
+	cached := sess.payloadForIDLocked(sess.requestSeq) != nil ||
+		sess.payloadForIDLocked(sess.replySeq) != nil ||
+		sess.finalPayload != nil
+	d.mu.Unlock()
+
+	if cached {
+		return false
+	}
+
+	return managerHoldsOutboundState(manager, sess.remote)
+}
+
+// managerHoldsOutboundState reports whether the Manager session for
+// remote is in ReqSent or RepSent (a live outbound handshake waits
+// on the peer).
+func managerHoldsOutboundState(manager *auth.Manager, remote string) bool {
+	state, ok := manager.SessionState(remote)
+
+	return ok && (state == auth.StateReqSent || state == auth.StateRepSent)
 }
 
 // startInitiator runs Manager.StartInitiator for one session and sends the
@@ -1126,11 +1293,52 @@ func (d *secureHandshakeDriver) startInitiator(sess *securePeerSession) {
 	now := b.backendNow()
 
 	token, msgID, err := manager.StartInitiator(sess.remote, now)
+	if err != nil && errors.Is(err, auth.ErrHandshakeInProgress) && d.isOrphanedManagerSession(sess, manager) {
+		// Orphaned Manager session: the Manager holds a live
+		// ReqSent/RepSent session but this driver session has
+		// no cached payload for it, so neither resending nor
+		// completion can ever proceed from here. Reset both
+		// layers and retry the initiator start once against a
+		// fresh driver session with the started latch clear.
+		log.Printf("dds: secure handshake orphaned manager session for %s, resetting and re-initiating", sess.remote)
+
+		orphanPrefix := sess.prefix
+		orphanRemote := sess.remote
+
+		// The recreated session's locators came from the
+		// token-valid announcement that recreated it moments
+		// ago, so carry them across the reset: discarding them
+		// would strand the fresh request with nowhere to send
+		// until the next SPDP alive re-records.
+		d.mu.Lock()
+		orphanPorts := append([]int(nil), sess.ports...)
+		orphanHosts := append([]string(nil), sess.hosts...)
+		orphanRecorded := sess.locatorsRecorded
+		orphanRecordedAt := sess.locatorsRecordedAt
+		orphanLastSeen := sess.lastSeen
+		d.mu.Unlock()
+
+		d.resetPeerSession(sess)
+
+		d.mu.Lock()
+		sess = d.sessionLocked(orphanPrefix, orphanRemote)
+		sess.started = false
+		sess.initiatorPending = true
+		sess.ports = orphanPorts
+		sess.hosts = orphanHosts
+		sess.locatorsRecorded = orphanRecorded
+		sess.locatorsRecordedAt = orphanRecordedAt
+		sess.lastSeen = orphanLastSeen
+		d.mu.Unlock()
+
+		token, msgID, err = manager.StartInitiator(sess.remote, now)
+	}
 	if err != nil {
 		// ErrHandshakeInProgress means a live handshake already owns
 		// the session (simultaneous open: we replied and await the
-		// final, or we already initiated). Stop initiating and let
-		// completion arrive through the reply/final path; never
+		// final, or we already initiated) with payloads this driver
+		// session can resend or complete from. Stop initiating and
+		// let completion arrive through the reply/final path; never
 		// clobber the in-flight session.
 		if errors.Is(err, auth.ErrHandshakeInProgress) || errors.Is(err, auth.ErrWrongState) {
 			return
@@ -1176,6 +1384,7 @@ func (d *secureHandshakeDriver) startInitiator(sess *securePeerSession) {
 	sess.challenge1 = token.Challenge1
 	sess.hasChallenge1 = true
 	sess.initiatorPending = false
+	sess.started = true
 	d.mu.Unlock()
 
 	err = d.sendToPeer(sess, payload)
@@ -1279,6 +1488,12 @@ func (b *Backend) handleSecureGenericData(header rtps.Header, decoded *rtps.Data
 		return
 	}
 
+	if msg.ClassID == tokens.ClassVolatileAck {
+		driver.handleVolatileAck(GUIDPrefix(srcPrefix), msg)
+
+		return
+	}
+
 	if isVolatileGenericClass(msg.ClassID) {
 		driver.handleVolatileMessage(GUIDPrefix(srcPrefix), msg)
 
@@ -1298,6 +1513,13 @@ func isVolatileGenericClass(classID string) bool {
 // Duplicate ids resend the cached reply or final: the Manager refuses
 // replays with ErrStaleHandshake, and a lost reply or final would otherwise
 // stall the peer until its resend timer fires the same duplicate back.
+//
+// The holder token parses by kind BEFORE any driver session is
+// created: a malformed or unknown-class token from a fresh remote
+// must not mint driver session state (which would diverge from the
+// Manager, pollute the peer cap, and could wedge a later legitimate
+// initiation). The session is created only once the token struct
+// exists; stale and resend handling still runs against it after.
 func (d *secureHandshakeDriver) handleAuthMessage(prefix GUIDPrefix, msg tokens.GenericMessage) {
 	b := d.backend
 	manager := b.snapshotHandshakeManager()
@@ -1323,32 +1545,59 @@ func (d *secureHandshakeDriver) handleAuthMessage(prefix GUIDPrefix, msg tokens.
 	now := b.backendNow()
 	holder := msg.Data[0]
 
-	d.mu.Lock()
-	sess := d.sessionLocked(prefix, remote)
-	sess.lastSeen = now
-	d.mu.Unlock()
-
 	switch holder.ClassID {
 	case tokens.TokenReq:
-		d.handleHandshakeRequest(sess, manager, holder, inboundID, now, msg)
+		request, err := tokens.ParseHandshakeRequest(holder)
+		if err != nil {
+			sampleDropLog("dds: secure handshake request parse: %v", err)
+
+			return
+		}
+
+		d.mu.Lock()
+		sess := d.sessionLocked(prefix, remote)
+		sess.lastSeen = now
+		d.mu.Unlock()
+
+		d.handleHandshakeRequest(sess, manager, request, inboundID, now, msg)
 	case tokens.TokenReply:
-		d.handleHandshakeReply(sess, manager, holder, inboundID, now, msg)
+		reply, err := tokens.ParseHandshakeReply(holder)
+		if err != nil {
+			sampleDropLog("dds: secure handshake reply parse: %v", err)
+
+			return
+		}
+
+		d.mu.Lock()
+		sess := d.sessionLocked(prefix, remote)
+		sess.lastSeen = now
+		d.mu.Unlock()
+
+		d.handleHandshakeReply(sess, manager, reply, inboundID, now, msg)
 	case tokens.TokenFinal:
-		d.handleHandshakeFinal(sess, manager, holder, inboundID)
+		final, err := tokens.ParseHandshakeFinal(holder)
+		if err != nil {
+			sampleDropLog("dds: secure handshake final parse: %v", err)
+
+			return
+		}
+
+		d.mu.Lock()
+		sess := d.sessionLocked(prefix, remote)
+		sess.lastSeen = now
+		d.mu.Unlock()
+
+		d.handleHandshakeFinal(sess, manager, final, inboundID)
 	default:
 		sampleDropLog("dds: secure auth generic token class %q dropped", holder.ClassID)
 	}
 }
 
 // handleHandshakeRequest processes one initiator request on the replier side.
-func (d *secureHandshakeDriver) handleHandshakeRequest(sess *securePeerSession, manager *auth.Manager, holder tokens.DataHolder, inboundID uint64, now time.Time, msg tokens.GenericMessage) {
-	request, err := tokens.ParseHandshakeRequest(holder)
-	if err != nil {
-		sampleDropLog("dds: secure handshake request parse: %v", err)
-
-		return
-	}
-
+//
+// The caller parsed the request token before creating the driver
+// session (see handleAuthMessage).
+func (d *secureHandshakeDriver) handleHandshakeRequest(sess *securePeerSession, manager *auth.Manager, request tokens.HandshakeRequestToken, inboundID uint64, now time.Time, msg tokens.GenericMessage) {
 	reply, replyID, err := manager.HandleRequest(sess.remote, request, inboundID, now)
 
 	retry := false
@@ -1431,14 +1680,10 @@ func (d *secureHandshakeDriver) handleHandshakeRequest(sess *securePeerSession, 
 
 // handleHandshakeReply processes one replier reply on the initiator side and
 // runs the completion hook after sending the final.
-func (d *secureHandshakeDriver) handleHandshakeReply(sess *securePeerSession, manager *auth.Manager, holder tokens.DataHolder, inboundID uint64, now time.Time, msg tokens.GenericMessage) {
-	reply, err := tokens.ParseHandshakeReply(holder)
-	if err != nil {
-		sampleDropLog("dds: secure handshake reply parse: %v", err)
-
-		return
-	}
-
+//
+// The caller parsed the reply token before creating the driver
+// session (see handleAuthMessage).
+func (d *secureHandshakeDriver) handleHandshakeReply(sess *securePeerSession, manager *auth.Manager, reply tokens.HandshakeReplyToken, inboundID uint64, now time.Time, msg tokens.GenericMessage) {
 	final, finalID, err := manager.HandleReply(sess.remote, reply, inboundID, now)
 	if err != nil {
 		if errors.Is(err, auth.ErrStaleHandshake) || errors.Is(err, auth.ErrWrongState) {
@@ -1509,15 +1754,11 @@ func (d *secureHandshakeDriver) handleHandshakeReply(sess *securePeerSession, ma
 
 // handleHandshakeFinal processes one initiator final on the replier side and
 // runs the completion hook.
-func (d *secureHandshakeDriver) handleHandshakeFinal(sess *securePeerSession, manager *auth.Manager, holder tokens.DataHolder, inboundID uint64) {
-	final, err := tokens.ParseHandshakeFinal(holder)
-	if err != nil {
-		sampleDropLog("dds: secure handshake final parse: %v", err)
-
-		return
-	}
-
-	err = manager.HandleFinal(sess.remote, final, inboundID)
+//
+// The caller parsed the final token before creating the driver
+// session (see handleAuthMessage).
+func (d *secureHandshakeDriver) handleHandshakeFinal(sess *securePeerSession, manager *auth.Manager, final tokens.HandshakeFinalToken, inboundID uint64) {
+	err := manager.HandleFinal(sess.remote, final, inboundID)
 	if err != nil {
 		if errors.Is(err, auth.ErrStaleHandshake) || errors.Is(err, auth.ErrWrongState) {
 			d.retryCompletion(sess, manager)
@@ -1766,14 +2007,18 @@ func (d *secureHandshakeDriver) registerLocalKeys(sess *securePeerSession, owner
 
 // distributeVolatile sends one sealed envelope per local owner to the peer.
 //
-// A send failure seeds pending volatile for that owner and remote so
-// the tick flush retries delivery instead of waiting for a duplicate
-// handshake token that may never arrive. Success clears any pending
-// entry an earlier attempt recorded for the same pair.
+// Every send records pending volatile for that owner and remote
+// before the attempt and the entry clears only on the receiver's
+// ack, so a lost datagram (or one dropped pre-binding at the
+// receiver) retries from the tick flush with a fresh sequence
+// instead of waiting for a duplicate handshake token that may
+// never arrive. A local send success still reports completion
+// success here: the tick flush owns the ack wait, and completion
+// state (suite binding, local keys) is already sound.
 func (d *secureHandshakeDriver) distributeVolatile(sess *securePeerSession, owners [][16]byte, remoteParticipant [16]byte) bool {
 	for _, owner := range owners {
-		err := d.sendVolatileForOwner(sess, owner, remoteParticipant)
-		d.noteVolatileResult(owner, sess.remote, err)
+		seq, err := d.sendVolatileForOwner(sess, owner, remoteParticipant)
+		d.noteVolatileResult(owner, sess.remote, seq, err)
 
 		if err != nil {
 			log.Printf("dds: secure handshake volatile for %x to %s: %v", owner, sess.remote, err)
@@ -2041,8 +2286,8 @@ func (d *secureHandshakeDriver) distributeOwnerVolatile(owner [16]byte, only map
 	targets := d.completedSessionTargets(owner, only)
 
 	for _, sess := range targets {
-		err := d.sendVolatileForOwner(sess, owner, participantGUID16(sess.prefix))
-		d.noteVolatileResult(owner, sess.remote, err)
+		seq, err := d.sendVolatileForOwner(sess, owner, participantGUID16(sess.prefix))
+		d.noteVolatileResult(owner, sess.remote, seq, err)
 
 		if err != nil {
 			log.Printf("dds: secure handshake lazy volatile for %x to %s: %v", owner, sess.remote, err)
@@ -2075,55 +2320,125 @@ func (d *secureHandshakeDriver) completedSessionTargets(owner [16]byte, only map
 	}
 
 	if only != nil {
-		for remote := range d.pendingVolatile[owner] {
-			_, liveSess := d.peers[remote]
-			if !liveSess {
-				delete(d.pendingVolatile[owner], remote)
-			}
-		}
-
-		if len(d.pendingVolatile[owner]) == 0 {
-			delete(d.pendingVolatile, owner)
-		}
+		d.pruneStaleVolatileLocked(owner)
 	}
 
 	return targets
 }
 
+// pruneStaleVolatileLocked drops pending and sent-mark entries for
+// remotes with no live driver session.
+//
+// The caller holds d.mu.
+func (d *secureHandshakeDriver) pruneStaleVolatileLocked(owner [16]byte) {
+	for remote := range d.pendingVolatile[owner] {
+		_, liveSess := d.peers[remote]
+		if !liveSess {
+			delete(d.pendingVolatile[owner], remote)
+		}
+	}
+
+	if len(d.pendingVolatile[owner]) == 0 {
+		delete(d.pendingVolatile, owner)
+	}
+
+	if d.volatileSentSeq == nil {
+		return
+	}
+
+	for remote := range d.volatileSentSeq[owner] {
+		_, liveSess := d.peers[remote]
+		if !liveSess {
+			delete(d.volatileSentSeq[owner], remote)
+		}
+	}
+
+	if len(d.volatileSentSeq[owner]) == 0 {
+		delete(d.volatileSentSeq, owner)
+	}
+}
+
 // noteVolatileResult records one volatile delivery outcome.
 //
-// Success clears any pending entry for the remote; failure records
-// one so the next seal or tick flush for the owner retries delivery.
-// Completion-time distribution uses the same recording, so a failed
-// completion leaves its marker for the tick flush.
-func (d *secureHandshakeDriver) noteVolatileResult(owner [16]byte, remote string, err error) {
+// Pending volatile clears only on the receiver's ack, never here:
+// a socket-write success proves bytes left this host, not that the
+// peer received or installed them (the datagram can drop in flight
+// or at the receiver's pre-binding authenticateSender gate). The
+// send path records the attempt (pending entry plus sent sequence)
+// before writing, so a fast ack racing this call still finds its
+// entry. On success this call therefore ensures the pending entry
+// only while this sequence is still the latest unacked send; an
+// ack already processed cleared both maps and must not resurrect
+// the entry. On failure the pending entry stays for the tick flush
+// and the undelivered sequence is forgotten so no ack can validate
+// against a send that never left the host.
+func (d *secureHandshakeDriver) noteVolatileResult(owner [16]byte, remote string, seq int64, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.pendingVolatile == nil {
-		d.pendingVolatile = make(map[[16]byte]map[string]bool)
+	d.ensureVolatileTrackLocked()
+
+	if d.pendingVolatile[owner] == nil {
+		d.pendingVolatile[owner] = make(map[string]bool)
 	}
 
-	if err == nil {
-		remotes, ok := d.pendingVolatile[owner]
-		if ok {
-			delete(remotes, remote)
+	if d.volatileSentSeq[owner] == nil {
+		d.volatileSentSeq[owner] = make(map[string]int64)
+	}
 
-			if len(remotes) == 0 {
-				delete(d.pendingVolatile, owner)
+	if err != nil {
+		d.pendingVolatile[owner][remote] = true
+
+		if d.volatileSentSeq[owner][remote] == seq {
+			delete(d.volatileSentSeq[owner], remote)
+
+			if len(d.volatileSentSeq[owner]) == 0 {
+				delete(d.volatileSentSeq, owner)
 			}
 		}
 
 		return
 	}
 
-	remotes, ok := d.pendingVolatile[owner]
-	if !ok {
-		remotes = make(map[string]bool)
-		d.pendingVolatile[owner] = remotes
+	if d.volatileSentSeq[owner][remote] == seq {
+		d.pendingVolatile[owner][remote] = true
+	}
+}
+
+// ensureVolatileTrackLocked initializes the volatile tracking maps.
+//
+// The caller holds d.mu.
+func (d *secureHandshakeDriver) ensureVolatileTrackLocked() {
+	if d.pendingVolatile == nil {
+		d.pendingVolatile = make(map[[16]byte]map[string]bool)
 	}
 
-	remotes[remote] = true
+	if d.volatileSentSeq == nil {
+		d.volatileSentSeq = make(map[[16]byte]map[string]int64)
+	}
+}
+
+// recordVolatileSendAttempt marks one volatile send in flight.
+//
+// It records the pending entry and sent sequence BEFORE the socket
+// write so a receiver ack racing the write still validates (the
+// ack handler clears both). The caller holds no lock.
+func (d *secureHandshakeDriver) recordVolatileSendAttempt(owner [16]byte, remote string, seq int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.ensureVolatileTrackLocked()
+
+	if d.pendingVolatile[owner] == nil {
+		d.pendingVolatile[owner] = make(map[string]bool)
+	}
+
+	if d.volatileSentSeq[owner] == nil {
+		d.volatileSentSeq[owner] = make(map[string]int64)
+	}
+
+	d.pendingVolatile[owner][remote] = true
+	d.volatileSentSeq[owner][remote] = seq
 }
 
 // localKeyOwnerGUIDs enumerates GUID16s that need local key records.
@@ -2182,19 +2497,27 @@ func (b *Backend) localKeyOwnerGUIDs() [][16]byte {
 }
 
 // sendVolatileForOwner seals and sends one volatile envelope for one owner.
-func (d *secureHandshakeDriver) sendVolatileForOwner(sess *securePeerSession, owner, remoteParticipant [16]byte) error {
+//
+// It returns the allocated SourceSeq (zero when sealing failed
+// before allocation) so the caller can record the outcome against
+// the exact sequence. Every attempt allocates a fresh sequence
+// from the driver counter, including tick resends: the receiver's
+// replay marks drop only at-or-below sequences, so a resend must
+// never reuse one. The pending entry and sent mark are recorded
+// before the socket write (see recordVolatileSendAttempt).
+func (d *secureHandshakeDriver) sendVolatileForOwner(sess *securePeerSession, owner, remoteParticipant [16]byte) (int64, error) {
 	b := d.backend
 
 	sealed, err := d.exch.CreateSealedLocalTokens(owner, remoteParticipant, secureHandshakeKeyID, secureHandshakeRevision)
 	if err != nil {
-		return fmt.Errorf("dds: secure volatile seal: %w", err)
+		return 0, fmt.Errorf("dds: secure volatile seal: %w", err)
 	}
 
 	classID := tokens.ClassWriterTokens
 
 	localPrefix, ok := b.localParticipantPrefix()
 	if !ok {
-		return fmt.Errorf("dds: secure volatile without local participant: %w", ErrDataPathNotWired)
+		return 0, fmt.Errorf("dds: secure volatile without local participant: %w", ErrDataPathNotWired)
 	}
 
 	if owner == participantGUID16(localPrefix) {
@@ -2221,15 +2544,21 @@ func (d *secureHandshakeDriver) sendVolatileForOwner(sess *securePeerSession, ow
 
 	payload, err := tokens.EncodeGenericPayload(msg)
 	if err != nil {
-		return fmt.Errorf("dds: secure volatile encode: %w", err)
+		return 0, fmt.Errorf("dds: secure volatile encode: %w", err)
 	}
+
+	// Record pending plus the sent mark before the write: the
+	// receiver ack can race the caller-side outcome recording,
+	// and the ack must find its entry. The pending entry clears
+	// only on that ack (see noteVolatileResult).
+	d.recordVolatileSendAttempt(owner, sess.remote, int64(seq)) //nolint:gosec // G115: driver counter stays far below int64 max
 
 	err = d.sendToPeer(sess, payload)
 	if err != nil {
-		return fmt.Errorf("dds: secure volatile send: %w", err)
+		return int64(seq), fmt.Errorf("dds: secure volatile send: %w", err) //nolint:gosec // G115: driver counter stays far below int64 max
 	}
 
-	return nil
+	return int64(seq), nil //nolint:gosec // G115: driver counter stays far below int64 max
 }
 
 // handleVolatileMessage opens one sealed volatile envelope and installs keys.
@@ -2244,7 +2573,13 @@ func (d *secureHandshakeDriver) sendVolatileForOwner(sess *securePeerSession, ow
 // SourceSeq marks drop any sequence at or below the highest installed
 // mark, so a replayed envelope never reinstalls; marks advance only
 // after a successful install, and re-sends always carry fresh
-// sequences from the sender counter.
+// sequences from the sender counter. A successful install is
+// acked (see sendVolatileAck) so the sender clears its pending
+// entry on proof of delivery; a lost ack costs one fresh-sequence
+// resend, which reinstalls byte-identical material and acks
+// again. Exact-sequence replays drop before install and earn no
+// ack: the sender's pending entry for that sequence only clears
+// via the fresh-sequence resend path.
 func (d *secureHandshakeDriver) handleVolatileMessage(prefix GUIDPrefix, msg tokens.GenericMessage) {
 	remote := hex.EncodeToString(prefix[:])
 
@@ -2301,6 +2636,213 @@ func (d *secureHandshakeDriver) handleVolatileMessage(prefix GUIDPrefix, msg tok
 	}
 
 	d.noteVolatileSeq(remote, sourceEndpoint, msg.SourceSeq)
+
+	d.sendVolatileAck(remote, sourceEndpoint, msg)
+}
+
+// sendVolatileAck confirms one volatile install to its sender.
+//
+// The ack rides the generic channel with class dds.sec.volatile_ack,
+// the owner as SourceEndpointGUID, and the acked volatile sequence
+// echoed in RelatedSeq (plus the holder property). Routing needs
+// the sender's driver session for its announced ports; a missing
+// session skips the ack (the sender resends and re-acks later). A
+// failed ack send is logged only: the sender's tick resend with a
+// fresh sequence reinstalls identical material and re-acks.
+func (d *secureHandshakeDriver) sendVolatileAck(remote string, owner [16]byte, volatileMsg tokens.GenericMessage) {
+	d.mu.Lock()
+	sess, ok := d.peers[remote]
+	d.mu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	localPrefix, ok := d.backend.localParticipantPrefix()
+	if !ok {
+		return
+	}
+
+	var ackedRaw [8]byte
+
+	acked := uint64(volatileMsg.SourceSeq) //nolint:gosec // G115: handler rejected non-positive sequences above
+
+	binary.BigEndian.PutUint64(ackedRaw[:], acked)
+
+	holder := tokens.DataHolder{
+		ClassID: tokens.TokenCrypto,
+		BinaryProperties: []tokens.BinaryProperty{
+			{Name: volatileAckSeqProperty, Value: ackedRaw[:]},
+		},
+	}
+
+	seq := d.ackSeq.Add(1)
+
+	msg := tokens.GenericMessage{
+		SourceGUID:                 genericWriterGUID16(localPrefix),
+		SourceSeq:                  int64(seq), //nolint:gosec // G115: driver counter stays far below int64 max
+		RelatedSourceGUID:          volatileMsg.SourceGUID,
+		RelatedSeq:                 volatileMsg.SourceSeq,
+		DestinationParticipantGUID: participantGUID16(sess.prefix),
+		SourceEndpointGUID:         owner,
+		ClassID:                    tokens.ClassVolatileAck,
+		Data:                       []tokens.DataHolder{holder},
+	}
+
+	payload, err := tokens.EncodeGenericPayload(msg)
+	if err != nil {
+		log.Printf("dds: secure volatile ack encode for %x to %s: %v", owner, remote, err)
+
+		return
+	}
+
+	err = d.sendToPeer(sess, payload)
+	if err != nil {
+		sampleDropLog("dds: secure volatile ack send for %x to %s: %v", owner, remote, err)
+	}
+}
+
+// handleVolatileAck clears pending volatile on proof of install.
+//
+// Ingress already required an authenticated sender (see
+// plainGenericIngressAllowed). The ack must name an owner under
+// the LOCAL prefix (the ack sender installed a volatile this
+// driver sent for a local owner, so the owner is ours, unlike
+// the volatile direction where the owner belongs to the sender),
+// echo a volatile this driver sent (RelatedSourceGUID is our
+// generic writer and RelatedSeq is no newer than the last sent
+// mark for the pair), and carry a holder sequence agreeing with
+// RelatedSeq when present. A valid ack clears the pending entry;
+// the sent mark clears too when the acked sequence is the latest
+// send.
+func (d *secureHandshakeDriver) handleVolatileAck(prefix GUIDPrefix, msg tokens.GenericMessage) {
+	owner, remote, ok := d.validateVolatileAck(prefix, msg)
+	if !ok {
+		return
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	sent, known := d.volatileSentSeq[owner][remote]
+	if !known || msg.RelatedSeq > sent {
+		sampleDropLog("dds: secure volatile ack seq %d beyond sent mark %d for owner %x from %s dropped", msg.RelatedSeq, sent, owner, remote)
+
+		return
+	}
+
+	sess, sessExists := d.peers[remote]
+	if sessExists {
+		sess.lastSeen = d.backend.backendNow()
+	}
+
+	// Clear under the same lock hold that validated the sent
+	// mark: pending always clears on a valid ack, and the sent
+	// mark clears too when this ack names the latest send.
+	remotes, pendingExists := d.pendingVolatile[owner]
+	if pendingExists {
+		delete(remotes, remote)
+
+		if len(remotes) == 0 {
+			delete(d.pendingVolatile, owner)
+		}
+	}
+
+	sentRemotes, sentExists := d.volatileSentSeq[owner]
+	if sentExists && sentRemotes[remote] == msg.RelatedSeq {
+		delete(sentRemotes, remote)
+
+		if len(sentRemotes) == 0 {
+			delete(d.volatileSentSeq, owner)
+		}
+	}
+}
+
+// validateVolatileAck checks one ack's owner, sequence echoes, and
+// related source against local identity.
+//
+// It returns the owner GUID16 and sender remote hex on success.
+// Every rejection logs a sampled drop and reports false.
+func (d *secureHandshakeDriver) validateVolatileAck(prefix GUIDPrefix, msg tokens.GenericMessage) ([16]byte, string, bool) {
+	remote := hex.EncodeToString(prefix[:])
+	owner := msg.SourceEndpointGUID
+
+	var zeroGUID [16]byte
+
+	if owner == zeroGUID {
+		sampleDropLog("dds: secure volatile ack without owner from %s dropped", remote)
+
+		return owner, remote, false
+	}
+
+	localPrefix, ok := d.backend.localParticipantPrefix()
+	if !ok {
+		return owner, remote, false
+	}
+
+	var ownerPrefixArr [12]byte
+	copy(ownerPrefixArr[:], owner[:12])
+
+	var localPrefixArr [12]byte
+	copy(localPrefixArr[:], localPrefix[:])
+
+	if ownerPrefixArr != localPrefixArr {
+		sampleDropLog("dds: secure volatile ack owner %x prefix mismatches local %x, dropped", ownerPrefixArr, localPrefixArr)
+
+		return owner, remote, false
+	}
+
+	if msg.RelatedSeq <= 0 {
+		sampleDropLog("dds: secure volatile ack non-positive related sequence %d from %s dropped", msg.RelatedSeq, remote)
+
+		return owner, remote, false
+	}
+
+	if !ackHolderSeqAgrees(msg, remote) {
+		return owner, remote, false
+	}
+
+	var relatedArr [12]byte
+	copy(relatedArr[:], msg.RelatedSourceGUID[:12])
+
+	if relatedArr != localPrefixArr {
+		sampleDropLog("dds: secure volatile ack related source %x mismatches local %x, dropped", relatedArr, localPrefixArr)
+
+		return owner, remote, false
+	}
+
+	return owner, remote, true
+}
+
+// ackHolderSeqAgrees reports whether the ack holder sequence, when
+// present, agrees with RelatedSeq.
+func ackHolderSeqAgrees(msg tokens.GenericMessage, remote string) bool {
+	if len(msg.Data) == 0 {
+		return true
+	}
+
+	raw, ok := tokens.FindBinaryProperty(msg.Data[0], volatileAckSeqProperty)
+	if !ok {
+		return true
+	}
+
+	if len(raw) != 8 {
+		sampleDropLog("dds: secure volatile ack sequence property need 8 have %d from %s dropped", len(raw), remote)
+
+		return false
+	}
+
+	fromHolder := binary.BigEndian.Uint64(raw)
+
+	// RelatedSeq validated positive by the caller before this
+	// helper runs, so the conversion cannot wrap negative.
+	if fromHolder != uint64(msg.RelatedSeq) { //nolint:gosec // G115: RelatedSeq validated positive by caller
+		sampleDropLog("dds: secure volatile ack sequence mismatch holder %d related %d from %s dropped", fromHolder, msg.RelatedSeq, remote)
+
+		return false
+	}
+
+	return true
 }
 
 // checkVolatileSeq reports whether one volatile sequence is fresh for

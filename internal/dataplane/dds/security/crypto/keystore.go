@@ -181,9 +181,13 @@ func (s *KeyStore) Store(record MasterRecord) error {
 	old, ok := s.masters[key]
 	if ok {
 		if old.Session > cloned.Session {
+			// A lower-session re-store keeps the carried-forward
+			// session epoch AND its suffix high-water: zeroing the
+			// suffix would re-hand-out suffixes already emitted
+			// under that epoch, reusing (key, nonce) pairs.
 			cloned.Session = old.Session
-			cloned.NextSuffix = 0
-			cloned.Blocks = 0
+			cloned.NextSuffix = old.NextSuffix
+			cloned.Blocks = old.Blocks
 		} else if old.Session == cloned.Session {
 			// Equal sessions share one nonce space: carry the high-water
 			// suffix and block counts forward so a re-store never rewinds
