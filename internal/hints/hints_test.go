@@ -88,6 +88,21 @@ func TestHintSendCoalesced(t *testing.T) {
 	}
 }
 
+// Hints for many distinct origins queue without dropping while the
+// pull loop is busy: the loop drains them all per wakeup and keeps
+// the latest tip per origin, so no origin waits for the ticker.
+func TestHintChannelBuffersManyOrigins(t *testing.T) {
+	t.Parallel()
+	ch := hints.NewChannel()
+	const origins = 32
+	for range origins {
+		hints.SendHint(ch, hints.Hint{Origin: uuid.New(), Tip: uuid.New()})
+	}
+	if got := len(ch); got != origins {
+		t.Fatalf("queued hints = %d, want %d", got, origins)
+	}
+}
+
 // waitRelayHint waits for one relayed hint or fails.
 func waitRelayHint(t *testing.T, ch <-chan hints.Hint, what string) hints.Hint {
 	t.Helper()
