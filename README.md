@@ -45,6 +45,31 @@ To run your binaries, make sure each host has everything those binaries need. Fo
 
 Compile-tested on Linux for amd64, arm64, armv7, armv6, and riscv64. The idle daemon measures **around 24 MB RSS**, so boards as small as a **Pi Zero** are comfortable.
 
+## Benchmarks
+
+Measured head to head against k0s and Nomad on the same host and kernel, 40 cold units each. Green is Concord, blue is k0s, amber is Nomad in every chart.
+
+<p align="center"><img src="assets/benchmarks/cold-start.svg" alt="Cold start chart: cumulative units executing after cold begin. Concord reaches 40 units in one continuous landing within about 6 seconds; k0s and Nomad lag behind." width="640"></p>
+<p align="center"><em>Cold start: time for 40 submitted units to begin executing, per system on the same host (<a href="https://podomy.com/methodology/">see methodology</a>).</em></p>
+
+<p align="center"><img src="assets/benchmarks/kill-recovery.svg" alt="Kill recovery chart: percentage of pre-kill units beating within the last 10 seconds after the kill. Concord holds survivor continuity; k0s stays degraded after losing its worker; Nomad stays at 100 percent on orphan and replacement continuity." width="640"></p>
+<p align="center"><em>Kill recovery: share of pre-kill units beating within the last 10 s. The k0s run stays degraded, with 15 units resuming only at +312 s off chart.</em></p>
+
+<p align="center"><img src="assets/benchmarks/headline-latencies.svg" alt="Bar chart: cold submit-to-exec p50 in milliseconds on the left, kill last-resume time on a log scale on the right. Concord leads on cold start; kill bars are comparable for Concord and Nomad while k0s hit the 180 second window cap." width="640"></p>
+<p align="center"><em>Headline latencies. Single runs on the same host and kernel, 40 cold units each. Methodology: <a href="https://podomy.com/methodology/">read the benchmark methodology</a>.</em></p>
+
+<p align="center"><img src="assets/benchmarks/control-plane-cost.svg" alt="Bar chart: control-plane RSS in megabytes on the left and CPU-seconds per cold unit on the right. Concord is smallest on both measures; k0s is largest by an order of magnitude on RSS." width="640"></p>
+<p align="center"><em>Control-plane cost: footprint RSS (left) and CPU-seconds per cold unit (right). Methods differ per system. Single runs on the same host and kernel, 40 cold units each (<a href="https://podomy.com/methodology/">see methodology</a>).</em></p>
+
+| Metric | Concord | k0s | Nomad |
+| --- | --- | --- | --- |
+| Cold exec p50 | 298 ms | 1,293 ms | 1,873 ms |
+| Kill last resume | 2,721 ms | 180,000 ms (window cap) | 1,961 ms |
+| Control-plane RSS | 124 MB | 2,071.8 MB | 404 MB |
+| CPU per cold unit | 0.129 s | 0.542 s | 0.1 s |
+
+Caveats, plainly: single runs vary, so medians over repetitions are the showable form. Kill numbers mean different things per system: Nomad's reschedule had already happened during the preceding blackout, so its headline measures continuity, and k0s did not reconverge in this run. Memory and CPU are not measured the same way: Concord has no separate control-plane processes to add, since each node's daemon is its control plane and workload deployer, so daemon RSS is the whole stack per node; Nomad is server plus agents, and k0s is the controller tree including pods. Full method: [podomy.com/methodology](https://podomy.com/methodology/).
+
 ## Docs and SDK
 
 Full docs live in [docs/](/docs). DDS and MQTT conformance claims and their test evidence are defined in [docs/conformance.md](/docs/conformance.md).
