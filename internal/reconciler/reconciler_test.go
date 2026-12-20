@@ -314,11 +314,14 @@ func TestRecordInstanceEventAppliesViews(t *testing.T) {
 // Start config carries the spec command minus its head: argv zero is
 // always the staged binary, never the spec path.
 func TestBuildStartConfigUsesSpecCommand(t *testing.T) {
-	spec := workload.Spec{ID: uuid.New(), Command: []string{"/bin/sh", "-c", "x"}}
+	spec := workload.Spec{ID: uuid.New(), AssignmentEpoch: 3, Command: []string{"/bin/sh", "-c", "x"}}
 
 	cfg, err := buildStartConfig(spec, "/stage/app/bin", node.NewSampler())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Epoch != spec.AssignmentEpoch {
+		t.Errorf("Epoch = %d, want spec AssignmentEpoch %d", cfg.Epoch, spec.AssignmentEpoch)
 	}
 	if len(cfg.Args) != 2 || cfg.Args[0] != "-c" || cfg.Args[1] != "x" {
 		t.Fatalf("args = %v, want command tail", cfg.Args)

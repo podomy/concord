@@ -357,11 +357,18 @@ func TestBuildImageStartConfigShape(t *testing.T) {
 	imgCfg.Config.Env = []string{"A=1", "B=2"}
 	imgCfg.Config.WorkingDir = "/app"
 	spec := imageSpec()
+	spec.AssignmentEpoch = 5
 	spec.Env = map[string]string{"B": "override", "C": "3"}
 
 	cfg, err := buildImageStartConfig(spec, imgCfg, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.ID != spec.ID {
+		t.Errorf("ID = %v, want spec ID %v", cfg.ID, spec.ID)
+	}
+	if cfg.Epoch != spec.AssignmentEpoch {
+		t.Errorf("Epoch = %d, want spec AssignmentEpoch %d", cfg.Epoch, spec.AssignmentEpoch)
 	}
 	if cfg.BinPath != "/app/entry" {
 		t.Errorf("BinPath = %q, want /app/entry", cfg.BinPath)
@@ -542,6 +549,41 @@ func imageLayerTarBytes(t *testing.T, name string, content []byte) []byte {
 	return buf.Bytes()
 }
 
+// requireIdentityLeaseOrSkip probes one identity launch of the
+// staged payload. A named workload requires its identity cgroup
+// lease, so hosts that cannot create one (no cgroup delegation)
+// skip the live deploy test instead of failing it, just like the
+// Probe failures in the caller.
+func requireIdentityLeaseOrSkip(t *testing.T, ctx context.Context, spec workload.Spec) {
+	t.Helper()
+	probeRootfs, _, err := stageImageRootfs(ctx, logs.NewTest(t), spec, t.TempDir())
+	if err != nil {
+		t.Skipf("probe stage failed, skipping live image deploy: %v", err)
+	}
+	probe, err := sandbox.New(sandbox.Spec{
+		Exec:            "/hello",
+		Root:            probeRootfs,
+		Network:         true,
+		MemoryBytes:     1024 << 20,
+		WorkloadID:      spec.ID.String(),
+		AssignmentEpoch: spec.AssignmentEpoch,
+	})
+	if err != nil {
+		t.Skipf("identity probe setup failed, skipping live image deploy: %v", err)
+	}
+	err = probe.Start(ctx)
+	if err != nil {
+		_ = probe.Destroy() //nolint:errcheck // best-effort teardown after failed start
+		t.Skipf("host cannot create identity cgroup lease, skipping live image deploy: %v", err)
+	}
+	if _, waitErr := probe.Wait(); waitErr != nil {
+		t.Logf("identity probe payload wait: %v", waitErr)
+	}
+	if destroyErr := probe.Destroy(); destroyErr != nil {
+		t.Logf("identity probe destroy: %v", destroyErr)
+	}
+}
+
 // TestStartImageProcessDeploysRealImage runs the full image deploy
 // path with the real sandbox launcher: manifest and config fetch,
 // layer assembly into a rootfs, sandbox launch, payload output
@@ -566,6 +608,9 @@ func TestStartImageProcessDeploysRealImage(t *testing.T) {
 
 	spec := imageSpec()
 	spec.Resources.MemoryMB = 1024
+
+	requireIdentityLeaseOrSkip(t, ctx, spec)
+
 	sampler := node.NewSampler()
 	running := map[uuid.UUID]*WorkloadEntry{}
 	exitEvents := make(chan ExitEvent, 100)
