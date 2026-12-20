@@ -138,6 +138,27 @@ func plausibleGeneration(gen uint64, now time.Time) bool {
 	return gen <= uint64(limit)
 }
 
+// clampGeneration bounds one generation to now plus the future
+// skew, mirroring the MQTT discovery cache: a generation beyond
+// the watermark stores as the watermark instead of being rejected,
+// so a legitimately clock-skewed signed sender is not locked out
+// forever while a poison value stays bounded. The second result
+// reports whether clamping happened. Zero passes through unchanged
+// (callers reject it before clamping).
+func clampGeneration(gen uint64, now time.Time) (uint64, bool) {
+	if gen == 0 {
+		return gen, false
+	}
+	limit := now.Add(busGenerationMaxFutureSkew).UnixNano()
+	if limit < 0 {
+		return gen, false
+	}
+	if gen <= uint64(limit) {
+		return gen, false
+	}
+	return uint64(limit), true
+}
+
 // busPeer is one remembered remote announcement with its freshness.
 type busPeer struct {
 	addr       netip.AddrPort
@@ -586,17 +607,18 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 		return
 	}
 	now := time.Now()
-	if !bd.announcementTrusted(id, addr, wire.Generation, wire.Mac, now) {
+	generation, trusted := bd.announcementTrusted(id, addr, wire.Generation, wire.Mac, now)
+	if !trusted {
 		return
 	}
 	bd.mu.Lock()
 	defer bd.mu.Unlock()
 	cur, known := bd.peers[id]
-	if known && wire.Generation <= cur.generation {
+	if known && generation <= cur.generation {
 		return
 	}
 	if !known {
-		if bd.rejectedByTombstoneLocked(id, wire.Generation, now) {
+		if bd.rejectedByTombstoneLocked(id, generation, now) {
 			return
 		}
 		if len(bd.peers) >= maxBusPeers {
@@ -604,7 +626,7 @@ func (bd *BusDiscovery) record(topic string, payload []byte) {
 		}
 		delete(bd.tombstones, id)
 	}
-	bd.peers[id] = busPeer{addr: addr, generation: wire.Generation, lastSeen: now}
+	bd.peers[id] = busPeer{addr: addr, generation: generation, lastSeen: now}
 }
 
 // parseAnnouncement decodes and shape-checks one announcement
@@ -628,17 +650,39 @@ func (bd *BusDiscovery) parseAnnouncement(payload []byte) (busAnnouncement, uuid
 }
 
 // announcementTrusted applies the generation-poisoning bound and
-// the MAC check. Generations are wall-clock nanos plus a small
-// counter, so an absurd future value (MaxUint64) can never be
-// honest and must not pin this ID. Within the skew bound an
-// attacker without the gossip key can still pin an ID until its
-// entry expires (TTL) after they stop; signed announcements close
-// that residual for key-holding fleets.
-func (bd *BusDiscovery) announcementTrusted(id uuid.UUID, addr netip.AddrPort, generation uint64, mac string, now time.Time) bool {
-	if !plausibleGeneration(generation, now) {
-		return false
+// the MAC check, returning the generation to store. Generation 0
+// never trusts. With an auth key configured the MAC verifies
+// first: a valid MAC accepts even a far-future generation, clamped
+// to now plus the future skew (see clampGeneration), because the
+// signer holds the gossip key and a skewed honest clock must not
+// lock the ID out forever. Residual, documented: an honest
+// follow-up generation below the clamped watermark stays blocked
+// while the clamped entry lives, and after the entry expires the
+// tombstone carries the clamped value for busTombstoneTTL, so the
+// honest announcement can be blocked for that bounded window. A
+// backward receiver clock against a fresh tombstone behaves the
+// same way and is left as-is. Without an auth key there is no MAC
+// to verify, so the plausibility cap rejects far-future
+// generations outright: an absurd future value (MaxUint64) must
+// not pin this ID for an unauthenticated sender. Within the skew
+// bound an attacker without the gossip key can still pin an ID
+// until its entry expires (TTL) after they stop; signed
+// announcements close that residual for key-holding fleets.
+func (bd *BusDiscovery) announcementTrusted(id uuid.UUID, addr netip.AddrPort, generation uint64, mac string, now time.Time) (uint64, bool) {
+	if generation == 0 {
+		return 0, false
 	}
-	return bd.verifyAnnouncementMAC(id, addr, generation, mac)
+	if len(bd.authKey) > 0 {
+		if !bd.verifyAnnouncementMAC(id, addr, generation, mac) {
+			return 0, false
+		}
+		clamped, _ := clampGeneration(generation, now)
+		return clamped, true
+	}
+	if !plausibleGeneration(generation, now) {
+		return 0, false
+	}
+	return generation, true
 }
 
 // verifyAnnouncementMAC checks a signed announcement when this

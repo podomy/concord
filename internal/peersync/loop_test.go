@@ -79,6 +79,7 @@ func testPullState(syncer PeerSync, cursors map[uuid.UUID]string) pullState {
 		port:       8443,
 		cursors:    cursors,
 		quarantine: newPeerQuarantine(),
+		peerLocks:  newPeerLockSet(),
 	}
 }
 
@@ -1161,7 +1162,8 @@ func TestPeerQuarantineAllowReclaimsStaleProbe(t *testing.T) {
 	q.probing[id] = probeClaim{at: now.Add(-peerQuarantineWindow - time.Second), gen: 1}
 	q.genSeq = 1
 	q.mu.Unlock()
-	if _, ok := q.allow(id); !ok {
+	reclaimedGen, ok := q.allow(id)
+	if !ok {
 		t.Fatal("stale (wedged) probe was not reclaimed")
 	}
 	// The re-claim refreshed the timestamp: a duplicate allow is
@@ -1169,14 +1171,16 @@ func TestPeerQuarantineAllowReclaimsStaleProbe(t *testing.T) {
 	if _, ok := q.allow(id); ok {
 		t.Fatal("fresh probe re-claim must refuse a duplicate allow")
 	}
-	// probeDone releases only the slot; the expired window still
-	// lets the next caller probe.
-	q.probeDone(id)
-	if _, ok := q.allow(id); !ok {
+	// probeDoneGen under the claimed generation releases only the
+	// slot; the expired window still lets the next caller probe.
+	q.probeDoneGen(id, reclaimedGen)
+	nextGen, ok := q.allow(id)
+	if !ok {
 		t.Fatal("allow after probeDone must succeed")
 	}
-	// Success clears both maps: afterwards allows are unconditional.
-	q.recordSuccess(id)
+	// Success under the claimed generation clears both maps:
+	// afterwards allows are unconditional.
+	q.recordSuccessGen(id, nextGen)
 	if _, ok := q.allow(id); !ok {
 		t.Fatal("cleared quarantine must allow (first allow)")
 	}
@@ -1285,6 +1289,289 @@ func TestPeerQuarantineGenerationTokensAbsentAndLegacy(t *testing.T) {
 	q.recordSuccessGen(legacyID, 0)
 	if _, ok := q.allow(legacyID); !ok {
 		t.Fatal("legacy gen0 recordSuccess must clear the quarantine")
+	}
+}
+
+// Generation-0 records must not clobber a probe owned by a nonzero
+// claim: a stale direct (gen0) success during gen1's half-open
+// probe leaves both the window and the slot intact, a gen0 timeout
+// arms the window but leaves the slot for its owner, and only the
+// owning generation clears both.
+func TestPeerQuarantineGen0DoesNotClobberProbe(t *testing.T) {
+	t.Parallel()
+
+	q := newPeerQuarantine()
+	id := uuid.New()
+	gen := claimExpiredProbeForTest(t, q, id)
+	q.mu.Lock()
+	untilBefore := q.until[id]
+	q.mu.Unlock()
+
+	// Gen0 success and probeDone during the live probe: fully no-op.
+	q.recordSuccessGen(id, 0)
+	q.probeDoneGen(id, 0)
+	assertProbeAndUntil(t, q, id, gen, untilBefore, true)
+
+	// Gen0 timeout: arms a fresh window but does not delete the slot.
+	q.recordTimeoutGen(id, 0)
+	assertProbeArmed(t, q, id, gen)
+
+	// The owning generation records normally and clears both.
+	q.recordSuccessGen(id, gen)
+	assertProbeAndUntil(t, q, id, 0, time.Time{}, false)
+}
+
+// claimExpiredProbeForTest arms quarantine for id, backdates the
+// window, and claims the half-open probe through allow.
+func claimExpiredProbeForTest(t *testing.T, q *peerQuarantine, id uuid.UUID) uint64 {
+	t.Helper()
+	q.recordTimeoutGen(id, 0)
+	q.mu.Lock()
+	q.until[id] = time.Now().Add(-time.Second)
+	q.mu.Unlock()
+	gen, ok := q.allow(id)
+	if !ok || gen == 0 {
+		t.Fatalf("probe claim = (%d, %v), want a nonzero generation and true", gen, ok)
+	}
+	return gen
+}
+
+// assertProbeAndUntil fails unless id's quarantine window matches
+// wantArmed/wantUntil and its probing slot is owned by wantGen
+// (wantGen 0 means no probe owns the slot).
+func assertProbeAndUntil(t *testing.T, q *peerQuarantine, id uuid.UUID, wantGen uint64, wantUntil time.Time, wantArmed bool) {
+	t.Helper()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	until, armed := q.until[id]
+	claim, probing := q.probing[id]
+	if armed != wantArmed {
+		t.Fatalf("quarantine armed = %v (until %v), want armed %v", armed, until, wantArmed)
+	}
+	if wantArmed && !until.Equal(wantUntil) {
+		t.Fatalf("quarantine until = %v, want %v", until, wantUntil)
+	}
+	if wantGen == 0 {
+		if probing {
+			t.Fatalf("probing = %+v, want no probe owning the slot", claim)
+		}
+		return
+	}
+	if !probing || claim.gen != wantGen {
+		t.Fatalf("probing = %+v (present %v), want gen %d owning the slot", claim, probing, wantGen)
+	}
+}
+
+// assertProbeArmed fails unless id has a fresh future quarantine
+// window and its probing slot is still owned by wantGen.
+func assertProbeArmed(t *testing.T, q *peerQuarantine, id uuid.UUID, wantGen uint64) {
+	t.Helper()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	until, armed := q.until[id]
+	claim, probing := q.probing[id]
+	if !armed || !until.After(time.Now()) {
+		t.Fatalf("quarantine armed = %v until %v, want a fresh future window", armed, until)
+	}
+	if !probing || claim.gen != wantGen {
+		t.Fatalf("probing = %+v (present %v), want gen %d owning the slot", claim, probing, wantGen)
+	}
+}
+
+// sweepExpired removes expired quarantine windows only when no
+// probe owns the peer; a probing entry keeps its (expired) window
+// for the reclaim path in allow.
+func TestPeerQuarantineSweepExpired(t *testing.T) {
+	t.Parallel()
+
+	var nilQ *peerQuarantine
+	nilQ.sweepExpired(time.Now()) // must not panic
+
+	now := time.Now()
+	q := newPeerQuarantine()
+	expiredID := uuid.New()
+	boundaryID := uuid.New()
+	probingID := uuid.New()
+	futureID := uuid.New()
+	q.until[expiredID] = now.Add(-time.Minute)
+	q.until[boundaryID] = now
+	q.until[probingID] = now.Add(-time.Minute)
+	q.until[futureID] = now.Add(time.Minute)
+	q.probing[probingID] = probeClaim{at: now, gen: 7}
+
+	q.sweepExpired(now)
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, ok := q.until[expiredID]; ok {
+		t.Fatal("expired unprobed quarantine entry kept after sweep")
+	}
+	if _, ok := q.until[boundaryID]; ok {
+		t.Fatal("boundary-expired quarantine entry kept after sweep")
+	}
+	if _, ok := q.until[probingID]; !ok {
+		t.Fatal("probing quarantine entry swept; reclaim needs its window")
+	}
+	if _, ok := q.until[futureID]; !ok {
+		t.Fatal("unexpired quarantine entry swept")
+	}
+}
+
+// gatedFirstSyncer blocks its first Sync call until released and
+// answers every later call at once.
+type gatedFirstSyncer struct {
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+	release chan struct{}
+	resp    transport.SyncResponse
+}
+
+// Sync blocks the first call on the gate (or ctx), then answers.
+func (f *gatedFirstSyncer) Sync(ctx context.Context, _ netip.AddrPort, _ transport.Peer, _ transport.SyncRequest) (transport.SyncResponse, error) {
+	f.mu.Lock()
+	f.calls++
+	first := f.calls == 1
+	f.mu.Unlock()
+	if first {
+		close(f.entered)
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return transport.SyncResponse{}, fmt.Errorf("gated sync: %w", ctx.Err())
+		}
+	}
+	return f.resp, nil
+}
+
+// callCount returns the recorded Sync calls.
+func (f *gatedFirstSyncer) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// Overlapping syncOne runs for the same peer serialize on the
+// per-peer lock: the second returns immediately without dialing,
+// advancing the cursor, or recording a probe outcome, and the
+// holder's single advance stands when it completes.
+func TestSyncOneOverlappingSamePeerTryLock(t *testing.T) {
+	t.Parallel()
+
+	peerID := uuid.New()
+	member := keyedNode(peerID, "192.0.2.40:7946")
+	fake := &gatedFirstSyncer{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		resp:    transport.SyncResponse{NextCursor: cursorWA},
+	}
+	cursors := map[uuid.UUID]string{}
+	state := testPullState(fake, cursors)
+
+	// Claim a probe generation so the holder's record is checkable.
+	gen := claimExpiredProbeForTest(t, state.quarantine, peerID)
+	state.quarantine.mu.Lock()
+	untilBefore := state.quarantine.until[peerID]
+	state.quarantine.mu.Unlock()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- syncOneWithClaim(context.Background(), logs.NewNop(), state, member, gen)
+	}()
+	select {
+	case <-fake.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first syncOne never reached Sync")
+	}
+
+	started := time.Now()
+	if syncOneWithClaim(context.Background(), logs.NewNop(), state, member, gen) {
+		t.Fatal("overlapping syncOne reported success")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("overlapping syncOne took %v, want immediate TryLock return", elapsed)
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("calls = %d, want 1 (second run must not dial)", got)
+	}
+	if cursors[peerID] != "" {
+		t.Fatalf("cursor = %q, want unadvanced while holder still gated", cursors[peerID])
+	}
+	assertProbeAndUntil(t, state.quarantine, peerID, gen, untilBefore, true)
+
+	close(fake.release)
+	select {
+	case synced := <-done:
+		if !synced {
+			t.Fatal("holder syncOne reported failure after release")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("holder syncOne did not return after release")
+	}
+	if cursors[peerID] != cursorWA {
+		t.Fatalf("cursor = %q, want %q (holder advance exactly once)", cursors[peerID], cursorWA)
+	}
+	assertProbeAndUntil(t, state.quarantine, peerID, 0, time.Time{}, false)
+}
+
+// A hint pull wedged behind a context-respecting stalled peer must
+// return within the tick budget instead of wedging the pull loop:
+// the next hint is processed right after. Not parallel: it shrinks
+// the package tick budget.
+func TestHandleHintWedgedSyncBoundedLoopContinues(t *testing.T) {
+	oldBudget := pullTickBudget
+	pullTickBudget = 300 * time.Millisecond
+	t.Cleanup(func() { pullTickBudget = oldBudget })
+
+	self := uuid.New()
+	stallID := uuid.New()
+	fastID := uuid.New()
+	stall := keyedNode(stallID, "192.0.2.31:7946")
+	fast := keyedNode(fastID, "192.0.2.32:7946")
+	src := &fakeMembers{list: []peerdiscovery.Node{stall, fast}}
+	fake := &ctxRespectingStallSyncer{calls: map[string]int{}, blockAddr: "192.0.2.31:8443"}
+	j := &memJournal{}
+	state := testPullState(fake, map[uuid.UUID]string{})
+	state.journal = j
+	state.byID = &journalIndex{j: j}
+	hintCh := make(chan hints.Hint, 2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runPullLoop(ctx, logs.NewNop(), self, src, fake, j, nil, &journalIndex{j: j}, nil, hintCh, time.Hour)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Errorf("RunPullLoop did not stop")
+		}
+	})
+
+	// Direct handleHint timing: the wedged sync returns near budget.
+	started := time.Now()
+	_ = handleHint(ctx, logs.NewNop(), self, src, state, map[uuid.UUID]peerdiscovery.Node{},
+		hints.Hint{Origin: stallID, Tip: uuid.New()})
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("handleHint took %v with a wedged peer, want it bounded near the %v budget", elapsed, pullTickBudget)
+	}
+	if got := fake.callsFor("192.0.2.31:8443"); got != 1 {
+		t.Fatalf("wedged hint calls = %d, want 1", got)
+	}
+
+	// The loop goroutine itself is not wedged: a healthy hint sent
+	// to the loop is processed promptly.
+	hintCh <- hints.Hint{Origin: stallID, Tip: uuid.New()}
+	hintCh <- hints.Hint{Origin: fastID, Tip: uuid.New()}
+	deadline := time.Now().Add(5 * time.Second)
+	for fake.callsFor("192.0.2.32:8443") < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("healthy hint never processed after wedged hint; fast calls = %d", fake.callsFor("192.0.2.32:8443"))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
