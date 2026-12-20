@@ -95,6 +95,14 @@ func isLeader(myID uuid.UUID, peerService MemberSource) bool {
 // At most maxEvictionsPerTick preemptions happen per call, and at most one
 // preemption per victim node per evictionPacingTicks ticks; the rest wait
 // for later ticks so one arrival wave cannot evict the whole node.
+// advanceTick reports whether this call advances the eviction pacing
+// clock: true only for slow-ticker runs. Wakeup-driven runs pass false
+// so event bursts cannot compress the pacing and cooldown wall windows
+// (their stamps prune only when ticker ticks advance the clock). The
+// per-call eviction budget still applies per wakeup run; wakeups are
+// coalesced by the buffered-1 wake channel in RunLoop, and the pacing
+// stamp on a victim node still bars a second eviction off that node
+// until ticker ticks prune it.
 func scheduleWorkloads(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -103,11 +111,16 @@ func scheduleWorkloads(
 	peerService MemberSource,
 	nodeID uuid.UUID,
 	views []journalview.View,
+	advanceTick bool,
 ) {
-	// Advance at entry, before any early return, so every tick
+	// Advance at entry, before any early return, so every ticker
 	// observation ages eviction cooldown/pacing stamps in wall-clock
 	// ticks even while members are unavailable or no node is alive.
-	advanceEvictTick()
+	// Wakeup runs skip the advance: their pacing and cooldown stamps
+	// age only on ticker ticks.
+	if advanceTick {
+		advanceEvictTick()
+	}
 	if peerService == nil {
 		return
 	}
@@ -136,6 +149,11 @@ func scheduleWorkloads(
 	// arrivals claim room before the best-effort crowd. Both orders are
 	// stable: view order decides within a class.
 	pending := pendingIndexes(specs, alive)
+	// counts, reserved, and evictions are per scheduleWorkloads call:
+	// every call, including every wakeup-driven run in a wake burst,
+	// starts them at zero. Zero-memory spread therefore relies on gossip
+	// catching up between calls, with per-node eviction pacing bounding
+	// the damage when it has not; that tradeoff is accepted.
 	reserved := make(map[uuid.UUID]uint64)
 	counts := make(map[uuid.UUID]int)
 	evictions := 0
@@ -318,7 +336,8 @@ var evictTracker = struct {
 }{last: make(map[uuid.UUID]uint64), lastByNode: make(map[uuid.UUID]uint64)}
 
 // advanceEvictTick moves the scheduler clock one tick and prunes expired
-// cooldowns and pacing stamps. Call once per scheduleWorkloads.
+// cooldowns and pacing stamps. Called once per ticker-driven
+// scheduleWorkloads run (advanceTick true).
 func advanceEvictTick() {
 	evictTracker.Lock()
 	defer evictTracker.Unlock()

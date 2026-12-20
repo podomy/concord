@@ -549,7 +549,8 @@ func (f *flakyJournal) Append(_ context.Context, event journal.Event) error {
 func (f *flakyJournal) Close() error { return nil }
 
 // A stall edge lost to a journal failure at the threshold retries on
-// later ticks until it records exactly once.
+// later runs until it records exactly once. The wait is aged by wall
+// time: backdating since past the threshold stands in for 60s passing.
 func TestNoteBlockedTickRetriesAfterJournalFailure(t *testing.T) {
 	spec := workload.Spec{ID: uuid.New(), DependsOn: []uuid.UUID{uuid.New()}}
 	blocked := newBlockedTracker()
@@ -557,7 +558,9 @@ func TestNoteBlockedTickRetriesAfterJournalFailure(t *testing.T) {
 	logger := logs.NewTest(t)
 	nodeID := uuid.New()
 
-	for range blockedTickStallThreshold + 2 {
+	noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
+	blocked.since[spec.ID] = clock.Now().Add(-blockedStallThreshold - time.Second)
+	for range 3 {
 		noteBlockedTick(t.Context(), logger, rec, nil, nodeID, spec, blocked)
 	}
 	if len(rec.events) != 0 {
@@ -604,7 +607,7 @@ func TestSchedulerInitialAssignmentRollsBack(t *testing.T) {
 	view, node, logger, nodeID, fail := rollbackFixture(t)
 	initial := workload.Spec{ID: uuid.New(), Image: "x"}
 	seedSchedulerSpec(t, view, initial)
-	scheduleWorkloads(t.Context(), logger, fail, view, fakeMemberSource{members: []peerdiscovery.Node{node}}, nodeID, []journalview.View{view})
+	scheduleWorkloads(t.Context(), logger, fail, view, fakeMemberSource{members: []peerdiscovery.Node{node}}, nodeID, []journalview.View{view}, true)
 	got, err := view.Get(t.Context(), initial.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -620,7 +623,7 @@ func TestSchedulerOrphanRollsBack(t *testing.T) {
 	deadOwner := uuid.New()
 	orphan := workload.Spec{ID: uuid.New(), Image: "x", AssignedNodeID: deadOwner, AssignmentEpoch: 3}
 	seedSchedulerSpec(t, view, orphan)
-	scheduleWorkloads(t.Context(), logger, fail, view, fakeMemberSource{members: []peerdiscovery.Node{node}}, nodeID, []journalview.View{view})
+	scheduleWorkloads(t.Context(), logger, fail, view, fakeMemberSource{members: []peerdiscovery.Node{node}}, nodeID, []journalview.View{view}, true)
 	got, err := view.Get(t.Context(), orphan.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -646,7 +649,7 @@ func TestSchedulerPreemptRollsBack(t *testing.T) {
 	arrival := workload.Spec{ID: uuid.New(), Image: "x", QoS: workload.QoSGuaranteed, Resources: workload.Resources{MemoryMB: 800}}
 	seedSchedulerSpec(t, view, victim)
 	seedSchedulerSpec(t, view, arrival)
-	scheduleWorkloads(t.Context(), logger, fail, view, fakeMemberSource{members: []peerdiscovery.Node{full}}, nodeID, []journalview.View{view})
+	scheduleWorkloads(t.Context(), logger, fail, view, fakeMemberSource{members: []peerdiscovery.Node{full}}, nodeID, []journalview.View{view}, true)
 	gotVictim, err := view.Get(t.Context(), victim.ID)
 	if err != nil {
 		t.Fatal(err)

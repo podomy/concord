@@ -5,6 +5,7 @@ package reconciler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -91,7 +92,8 @@ func TestScheduleCapsEvictionsPerTick(t *testing.T) {
 // Tick counts preserve wall times at the 1s slow tick: the cooldown is
 // 15 ticks (15s, was 3 ticks at 5s), eviction pacing is one eviction per
 // victim node per 5 ticks (5s, was one per tick at 5s), and the blocked
-// stall threshold stays 60 ticks (60s, was 12 at 5s).
+// stall threshold is a 60s wall-time window (was 60 ticks at the 1s
+// tick, 12 at 5s), so wakeup-driven runs cannot shrink it.
 func TestSchedulerTickCountsPreserveWallTimes(t *testing.T) {
 	t.Parallel()
 
@@ -104,8 +106,8 @@ func TestSchedulerTickCountsPreserveWallTimes(t *testing.T) {
 	if maxEvictionsPerTick != 1 {
 		t.Fatalf("maxEvictionsPerTick = %d, want 1", maxEvictionsPerTick)
 	}
-	if blockedTickStallThreshold != 60 {
-		t.Fatalf("blockedTickStallThreshold = %d, want 60 (60s at 1s tick)", blockedTickStallThreshold)
+	if blockedStallThreshold != 60*time.Second {
+		t.Fatalf("blockedStallThreshold = %v, want 60s wall time", blockedStallThreshold)
 	}
 }
 

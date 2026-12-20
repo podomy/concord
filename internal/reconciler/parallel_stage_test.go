@@ -415,8 +415,8 @@ func TestStartingDependencyUnblocksDependentSameTick(t *testing.T) {
 	for _, id := range []uuid.UUID{dep.ID, sub.ID} {
 		assertLiveRunningEntry(t, running, id)
 	}
-	if _, ok := blocked.counts[sub.ID]; ok {
-		t.Fatal("dependent stall counter not reset after starting-set unblock")
+	if _, ok := blocked.since[sub.ID]; ok {
+		t.Fatal("dependent stall wait not reset after starting-set unblock")
 	}
 }
 
@@ -444,8 +444,8 @@ func TestStoppingDependencyBlocksDependentSameTick(t *testing.T) {
 	if entry, ok := running[sub.ID]; ok && entry != nil && entry.ExitStatus == nil {
 		t.Fatal("dependent started against a stopping dependency")
 	}
-	if got := blocked.counts[sub.ID]; got != 1 {
-		t.Fatalf("dependent blocked ticks = %d, want 1", got)
+	if got, ok := blocked.since[sub.ID]; !ok || got.IsZero() {
+		t.Fatalf("dependent wait start = %v (present %v), want one recorded wait", got, ok)
 	}
 }
 
