@@ -70,8 +70,10 @@ and AES-GCM on). Note what is missing from the table: N. Per-node
 gossip bandwidth is nearly flat with fleet size; only the log factor
 moves. Dissemination takes gossip rounds of 200ms times ~log3(N):
 about 1.3s at N=1000. Failure detection runs
-3 x log10(N) x 1s plus probe timeouts, roughly 4s at N=10 stretching
-to 9s at N=1000, so orphan failover degrades gracefully, not
+2 x log10(N) x 600ms (SuspicionMult=2, ProbeInterval=600ms) plus
+probe timeouts: a 1.2s suspicion floor at small N, declare-dead
+around 1.7s to 2.2s there, stretching to roughly 4s to 5s at
+N=1000, so orphan failover degrades gracefully, not
 suddenly. Push/pull full-state runs every 15s up to 32 nodes, then
 scales (45s at N=100, 90s at N=1000); at N=1000 each round is one
 transfer of ~400B x N per 90s, about 4.4 KB/s. Trivial.
