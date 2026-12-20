@@ -2133,7 +2133,7 @@ func (c *pingFakeConn) snapshot() []byte {
 
 // newPingFakeNetConn builds a hand-rolled session over fake with
 // the client keepalive set to seconds.
-func newPingFakeNetConn(fake *pingFakeConn, seconds uint16) *netConn {
+func newPingFakeNetConn(fake *pingFakeConn, seconds uint16) *netConn { //nolint:unparam // every caller pins the 60 s keepalive
 	conn := &netConn{
 		version:      Version5,
 		conn:         fake,
@@ -3494,14 +3494,16 @@ func TestRepublishPendingOversizeDropAndDefer(t *testing.T) {
 
 // TestFlushDeferredReplaysOversizeHandsBudgetToGood pins the
 // deferred-flush budget handoff: with budget one and deferred
-// entries [oversize, good], one flush pass drops the oversize
-// entry without consuming the slot and still sends the good entry
-// on the same pass. Flush order follows map iteration, so the
-// oversize-first ordering (the pre-fix stall) only shows up
-// across runs; run with -count=10 to exercise both orderings. In
-// the good-first ordering the oversize entry is pruned after the
-// send budget is spent, because undeliverable drops consume no
-// budget.
+// entries [oversize, good], the good entry is sent on the first
+// flush pass. Flush order follows map iteration, so the
+// oversize-first ordering (the pre-fix stall) only shows up across
+// runs; run with -count=10 to exercise both orderings. In the
+// oversize-first ordering the oversize entry drops mid-pass
+// without consuming the slot. In the good-first ordering the
+// budget is spent before the oversize entry is reached, so the
+// budget-before-encode gate leaves it deferred untouched until a
+// later pass with budget (simulated here by acking the good entry
+// and flushing again), when it drops as undeliverable.
 func TestFlushDeferredReplaysOversizeHandsBudgetToGood(t *testing.T) {
 	t.Parallel()
 
@@ -3528,16 +3530,28 @@ func TestFlushDeferredReplaysOversizeHandsBudgetToGood(t *testing.T) {
 	expectNoPipePacket(t, pipe.packets)
 
 	conn.mu.Lock()
-	_, bigPresent := conn.inflight[1]
 	good, goodPresent := conn.inflight[2]
 	conn.mu.Unlock()
 
-	if bigPresent {
-		t.Fatalf("oversize entry retained after flush, want dropped in same pass")
-	}
-
 	if !goodPresent || good.deferredReplay {
 		t.Fatalf("good entry present=%v deferred=%v, want sent (not deferred) after flush", goodPresent, good.deferredReplay)
+	}
+
+	// Free the sent slot (the ack the good entry would get) and
+	// flush again: any oversize entry the good-first ordering left
+	// deferred now runs with budget and drops.
+	conn.mu.Lock()
+	delete(conn.inflight, 2)
+	conn.signalInflightLocked()
+	conn.mu.Unlock()
+	conn.flushDeferredReplays()
+
+	conn.mu.Lock()
+	_, bigPresent := conn.inflight[1]
+	conn.mu.Unlock()
+
+	if bigPresent {
+		t.Fatalf("oversize entry retained after budget-backed flush, want dropped")
 	}
 
 	if dropped := conn.Dropped(); dropped != 1 {
@@ -3545,6 +3559,51 @@ func TestFlushDeferredReplaysOversizeHandsBudgetToGood(t *testing.T) {
 	}
 
 	expectOversizeWaiterFailed(t, pipe.ackBig)
+}
+
+// TestFlushDeferredReplayBudgetExhaustedSkipsEncode proves the
+// budget-before-encode gate: with the ReceiveMaximum budget fully
+// spent by a sent entry, a flush pass leaves the deferred entry
+// untouched - still deferred, no socket write, and no drop counted
+// even though the entry is oversize and would drop if encoded.
+func TestFlushDeferredReplayBudgetExhaustedSkipsEncode(t *testing.T) {
+	t.Parallel()
+
+	pipe := newReplayPipe(t)
+	conn := pipe.conn
+
+	// One sent (non-deferred) entry spends the rig budget of one;
+	// the deferred entry is oversize under the rig maximum, so
+	// encoding it would drop it. The budget gate must skip the
+	// encode entirely.
+	conn.mu.Lock()
+	delete(conn.inflight, 3)
+	delete(conn.waiters, 3)
+	conn.inflight[1] = pendingPublish{topic: "t/a", qos: 1, payload: []byte("held")}
+	conn.inflight[2] = pendingPublish{topic: "t/a", qos: 1, payload: make([]byte, 100), deferredReplay: true}
+	conn.mu.Unlock()
+
+	droppedBefore := conn.Dropped()
+
+	conn.flushDeferredReplays()
+
+	expectNoPipePacket(t, pipe.packets)
+
+	conn.mu.Lock()
+	deferred, present := conn.inflight[2]
+	conn.mu.Unlock()
+
+	if !present {
+		t.Fatalf("deferred entry dropped at zero budget, want retained deferred without encode")
+	}
+
+	if !deferred.deferredReplay {
+		t.Fatalf("deferred entry flag cleared at zero budget, want still deferred")
+	}
+
+	if dropped := conn.Dropped(); dropped != droppedBefore {
+		t.Fatalf("dropped = %d, want unchanged %d at zero budget", dropped, droppedBefore)
+	}
 }
 
 // TestWaitInflightSlotBoundedByAckTimeout pins the slot-wait bound:
@@ -3657,5 +3716,138 @@ func TestCloseAfterFatalSkipsGoodbye(t *testing.T) {
 
 	if !closed {
 		t.Fatalf("normal close left socket open")
+	}
+}
+
+// assertClosersGated fails if any closer result arrives within a
+// short window while teardown stays gated.
+func assertClosersGated(t *testing.T, results <-chan error) {
+	t.Helper()
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-results:
+			t.Fatalf("concurrent close returned %v while teardown gated on reconMu", err)
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// TestConcurrentCloseWaitsForTeardown proves concurrent Close calls
+// wait out the first closer's teardown instead of returning nil
+// mid-teardown: with teardown gated on reconMu no closer returns,
+// and after release every closer reports nil with the goodbye sent
+// exactly once.
+func TestConcurrentCloseWaitsForTeardown(t *testing.T) {
+	t.Parallel()
+
+	fake := &pingFakeConn{}
+	conn := newPingFakeNetConn(fake, 60)
+
+	conn.reconMu.Lock()
+
+	unlocked := false
+
+	defer func() {
+		if !unlocked {
+			conn.reconMu.Unlock()
+		}
+	}()
+
+	results := make(chan error, 5)
+
+	for range 5 {
+		go func() {
+			results <- conn.Close()
+		}()
+	}
+
+	waitSessionClosed(t, conn, func() {})
+
+	assertClosersGated(t, results)
+
+	conn.reconMu.Unlock()
+	unlocked = true
+
+	for range 5 {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("concurrent close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrent close never returned after teardown released")
+		}
+	}
+
+	if accepted := fake.snapshot(); string(accepted) != string(EncodeDisconnect(Version5)) {
+		t.Fatalf("concurrent close wrote % x, want exactly one DISCONNECT % x", accepted, EncodeDisconnect(Version5))
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("late close: %v", err)
+	}
+
+	if accepted := fake.snapshot(); string(accepted) != string(EncodeDisconnect(Version5)) {
+		t.Fatalf("late close rewrote goodbye: % x, want exactly one DISCONNECT", accepted)
+	}
+}
+
+// TestPublishDuringCloseFailsClosed proves a publish racing gated
+// teardown fails with ErrBackendClosed instead of writing to the
+// dying socket and reporting success: both the QoS 0 Publish entry
+// and the central writePacketLocked closed check refuse before any
+// bytes move.
+func TestPublishDuringCloseFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	fake := &pingFakeConn{}
+	conn := newPingFakeNetConn(fake, 60)
+
+	conn.reconMu.Lock()
+
+	unlocked := false
+
+	defer func() {
+		if !unlocked {
+			conn.reconMu.Unlock()
+		}
+	}()
+
+	closeErr := make(chan error, 1)
+
+	go func() {
+		closeErr <- conn.Close()
+	}()
+
+	waitSessionClosed(t, conn, func() {})
+
+	err := conn.Publish(context.Background(), "t/a", 0, false, []byte{0x01}, Properties{})
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
+		t.Fatalf("publish during close err = %v, want ErrBackendClosed", err)
+	}
+
+	err = conn.writePacketLocked([]byte{0x30, 0x00}, "publish")
+	if !errors.Is(err, dataplane.ErrBackendClosed) {
+		t.Fatalf("writePacketLocked during close err = %v, want ErrBackendClosed", err)
+	}
+
+	if accepted := fake.snapshot(); len(accepted) != 0 {
+		t.Fatalf("publish during close wrote % x to dying socket, want no bytes", accepted)
+	}
+
+	conn.reconMu.Unlock()
+	unlocked = true
+
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("gated close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("gated close never returned after release")
 	}
 }

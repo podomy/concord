@@ -79,6 +79,57 @@ func TestRegisterTypeCacheFailureCommitsNothing(t *testing.T) {
 	}
 }
 
+// TestZeroValueRegistryRegisters proves (&Registry{}) lazy
+// initializes its index maps: RegisterType, RegisterSource, and
+// RegisterFull all work on the zero value and lookups find them.
+func TestZeroValueRegistryRegisters(t *testing.T) {
+	r := &Registry{}
+	desc := IndividualTypeDescription{
+		TypeName: "pkg/msg/ZeroValue",
+		Fields:   []Field{{Name: "x", Type: FieldType{TypeID: FieldTypeInt32}}},
+	}
+
+	err := r.RegisterType(desc)
+	if err != nil {
+		t.Fatalf("zero-value RegisterType: %v", err)
+	}
+
+	got, ok := r.LookupType(desc.TypeName)
+	if !ok {
+		t.Fatalf("zero-value LookupType missed %q", desc.TypeName)
+	}
+
+	if got.TypeName != desc.TypeName || len(got.Fields) != 1 {
+		t.Fatalf("zero-value lookup = %+v, want one-field %q", got, desc.TypeName)
+	}
+
+	err = r.RegisterSource(TypeSource{TypeName: desc.TypeName, Encoding: EncodingDynamic})
+	if err != nil {
+		t.Fatalf("zero-value RegisterSource: %v", err)
+	}
+
+	if _, ok := r.LookupSource(desc.TypeName); !ok {
+		t.Fatalf("zero-value LookupSource missed %q", desc.TypeName)
+	}
+
+	fullRegistry := &Registry{}
+
+	h, err := fullRegistry.RegisterFull(headerDescription(), []TypeSource{
+		{TypeName: "std_msgs/msg/Header", Encoding: EncodingMsg, RawFileContents: "stamp frame_id"},
+	})
+	if err != nil {
+		t.Fatalf("zero-value RegisterFull: %v", err)
+	}
+
+	if _, ok := fullRegistry.LookupFull("std_msgs/msg/Header", h); !ok {
+		t.Fatalf("zero-value LookupFull missed header at %s", h.String())
+	}
+
+	if _, ok := fullRegistry.LookupType("builtin_interfaces/msg/Time"); !ok {
+		t.Fatalf("zero-value LookupType missed referenced Time")
+	}
+}
+
 // A storeFull cache or EQ failure must commit nothing across every
 // index (types, sources, full, wire, EQ, dep), with no partial state
 // from the failing entry. Before the fix, EQ failure returned after

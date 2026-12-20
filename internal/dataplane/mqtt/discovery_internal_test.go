@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -509,12 +510,48 @@ func TestInstallClampsPoisonGeneration(t *testing.T) {
 	}
 }
 
-// TestInstallClampsSkewedReceiverProgressively proves a receiver two
-// days behind a synced writer accepts the writer announces
-// progressively: each clamped install lands at receiver now plus
-// skew, which grows with receiver time, so the next synced
-// generation (also grown) clamps higher and wins.
-func TestInstallClampsSkewedReceiverProgressively(t *testing.T) {
+// assertSkewedStepsRejectedWithinAnchor advances both clocks one
+// hour per step inside the anchor window and proves each legit
+// update clamps to the anchor, equals the stored generation, and
+// neither installs nor counts. It returns the advanced clocks.
+func assertSkewedStepsRejectedWithinAnchor(t *testing.T, cache *endpointCache, key endpointKey, receiverNow, syncedNow, anchorCeiling uint64) (uint64, uint64) {
+	t.Helper()
+
+	for step := 1; step <= 2; step++ {
+		receiverNow += uint64(time.Hour)
+		syncedNow += uint64(time.Hour)
+
+		installed, clamped := cache.install(key, endpointRecord{Type: fmt.Sprintf("v%d", step), Alive: true, Generation: syncedNow})
+		if installed {
+			t.Fatalf("step %d inside anchor installed, want stale-rejected at anchor", step)
+		}
+
+		if !clamped {
+			t.Fatalf("step %d inside anchor clamped = %v, want clamped to anchor", step, clamped)
+		}
+
+		got := cachedRecord(t, cache, key)
+
+		if got.Type != "v0" || got.Generation != anchorCeiling || got.clampCeiling != anchorCeiling {
+			t.Fatalf("step %d stored = %+v, want untouched v0 at anchor %d", step, got, anchorCeiling)
+		}
+	}
+
+	if dropped := cache.droppedCount(); dropped != 1 {
+		t.Fatalf("dropped = %d inside anchor, want 1 (only the installing clamp counts)", dropped)
+	}
+
+	return receiverNow, syncedNow
+}
+
+// TestInstallClampsSkewedReceiverAnchored proves a receiver two
+// days behind a synced writer anchors the clamp ceiling at the
+// first clamped install: hourly legit updates inside the anchor
+// window clamp to the stored generation and are stale-rejected
+// (the documented tradeoff), and only after receiver time passes
+// the anchored ceiling does the next legit record re-anchor and
+// install clamped at the new watermark.
+func TestInstallClampsSkewedReceiverAnchored(t *testing.T) {
 	t.Parallel()
 
 	syncedNow := uint64(1700000000000000000)
@@ -524,27 +561,137 @@ func TestInstallClampsSkewedReceiverProgressively(t *testing.T) {
 
 	key := endpointKey{participant: "talker", kind: KindData, rosTopic: "/chatter"}
 
-	for step := range 3 {
-		if step > 0 {
-			// Both clocks advance one hour per step, in step.
-			receiverNow += uint64(time.Hour)
-			syncedNow += uint64(time.Hour)
-		}
+	installed, clamped := cache.install(key, endpointRecord{Type: "v0", Alive: true, Generation: syncedNow})
+	if !installed || !clamped {
+		t.Fatalf("first install = installed %v clamped %v, want clamped install", installed, clamped)
+	}
 
-		installed, clamped := cache.install(key, endpointRecord{Type: fmt.Sprintf("v%d", step), Alive: true, Generation: syncedNow})
-		if !installed || !clamped {
-			t.Fatalf("step %d install = installed %v clamped %v, want clamped install", step, installed, clamped)
-		}
+	anchorCeiling := receiverNow + maxGenerationFutureSkewNanos
 
-		wantGen := receiverNow + maxGenerationFutureSkewNanos
+	if got := cachedRecord(t, cache, key); got.Generation != anchorCeiling || got.clampCeiling != anchorCeiling {
+		t.Fatalf("stored gen/ceiling = %d/%d, want anchored %d", got.Generation, got.clampCeiling, anchorCeiling)
+	}
 
-		if got := cachedRecord(t, cache, key).Generation; got != wantGen {
-			t.Fatalf("step %d stored generation = %d, want %d", step, got, wantGen)
-		}
+	receiverNow, syncedNow = assertSkewedStepsRejectedWithinAnchor(t, cache, key, receiverNow, syncedNow, anchorCeiling)
 
-		if !hasTestEndpoint(cache) {
-			t.Fatalf("step %d endpoint missing after clamped install", step)
-		}
+	// Advance both clocks past the anchored ceiling: the anchor
+	// expires and the still-skewed legit generation re-anchors at
+	// the new watermark and installs clamped.
+	receiverNow += maxGenerationFutureSkewNanos
+	syncedNow += maxGenerationFutureSkewNanos
+
+	installed, clamped = cache.install(key, endpointRecord{Type: "v3", Alive: true, Generation: syncedNow})
+	if !installed || !clamped {
+		t.Fatalf("re-anchored install = installed %v clamped %v, want clamped install", installed, clamped)
+	}
+
+	wantGen := receiverNow + maxGenerationFutureSkewNanos
+
+	if got := cachedRecord(t, cache, key); got.Generation != wantGen || got.clampCeiling != wantGen || got.Type != "v3" {
+		t.Fatalf("re-anchored stored = %+v, want v3 at %d", got, wantGen)
+	}
+
+	if !hasTestEndpoint(cache) {
+		t.Fatalf("endpoint missing after re-anchored install")
+	}
+}
+
+// TestInstallStaleFutureFloodDoesNotInflateDropped proves clamped
+// counters tick only on installing clamps: flooding the slot with
+// future generations that clamp to the stored watermark installs
+// nothing and inflates neither dropped nor clamped.
+func TestInstallStaleFutureFloodDoesNotInflateDropped(t *testing.T) {
+	t.Parallel()
+
+	now := uint64(1700000000000000000)
+	cache := newEndpointCache()
+	cache.now = func() uint64 { return now }
+
+	key := endpointKey{participant: "talker", kind: KindData, rosTopic: "/chatter"}
+
+	installed, clamped := cache.install(key, endpointRecord{Type: "poison", Alive: true, Generation: ^uint64(0)})
+	if !installed || !clamped {
+		t.Fatalf("poison install = installed %v clamped %v, want clamped install", installed, clamped)
+	}
+
+	ceiling := now + maxGenerationFutureSkewNanos
+
+	for range 5 {
+		cache.install(key, endpointRecord{Type: "poison", Alive: true, Generation: ^uint64(0)})
+		cache.install(key, endpointRecord{Type: "flood", Alive: true, Generation: now + uint64(100*time.Hour)})
+	}
+
+	if got := cache.droppedCount(); got != 1 {
+		t.Fatalf("dropped = %d after stale future flood, want 1", got)
+	}
+
+	if got := cache.clampedCount(); got != 1 {
+		t.Fatalf("clamped = %d after stale future flood, want 1", got)
+	}
+
+	if got := cache.installCount(); got != 1 {
+		t.Fatalf("installs = %d after stale future flood, want 1", got)
+	}
+
+	if got := cachedRecord(t, cache, key); got.Generation != ceiling || got.clampCeiling != ceiling {
+		t.Fatalf("stored gen/ceiling = %d/%d after flood, want %d", got.Generation, got.clampCeiling, ceiling)
+	}
+}
+
+// TestInstallPoisonRepublishDoesNotExtendCeiling proves the anchor:
+// republishing poison at a later receiver time inside the anchor
+// window leaves generation, ceiling, and counters untouched, and
+// only a republish after the anchor expires re-anchors higher.
+func TestInstallPoisonRepublishDoesNotExtendCeiling(t *testing.T) {
+	t.Parallel()
+
+	now := uint64(1700000000000000000)
+	cache := newEndpointCache()
+	cache.now = func() uint64 { return now }
+
+	key := endpointKey{participant: "talker", kind: KindData, rosTopic: "/chatter"}
+
+	installed, clamped := cache.install(key, endpointRecord{Type: "poison", Alive: true, Generation: ^uint64(0)})
+	if !installed || !clamped {
+		t.Fatalf("poison install = installed %v clamped %v, want clamped install", installed, clamped)
+	}
+
+	ceiling := now + maxGenerationFutureSkewNanos
+
+	now += uint64(12 * time.Hour)
+
+	// The identical republish reports present (already stored) but
+	// must not install again or move the ceiling.
+	cache.install(key, endpointRecord{Type: "poison", Alive: true, Generation: ^uint64(0)})
+	if installs := cache.installCount(); installs != 1 {
+		t.Fatalf("installs = %d after in-anchor republish, want 1 (no new install)", installs)
+	}
+
+	if got := cachedRecord(t, cache, key); got.Generation != ceiling || got.clampCeiling != ceiling {
+		t.Fatalf("stored gen/ceiling after republish = %d/%d, want unextended %d", got.Generation, got.clampCeiling, ceiling)
+	}
+
+	if dropped := cache.droppedCount(); dropped != 1 {
+		t.Fatalf("dropped = %d after in-anchor republish, want 1", dropped)
+	}
+
+	// Past the anchored ceiling the anchor expires: the next
+	// poison republish re-anchors at the new watermark.
+	now = ceiling + uint64(time.Second)
+
+	installed, clamped = cache.install(key, endpointRecord{Type: "poison", Alive: true, Generation: ^uint64(0)})
+	if !installed || !clamped {
+		t.Fatalf("poison republish after expiry = installed %v clamped %v, want re-anchored install", installed, clamped)
+	}
+
+	wantCeiling := now + maxGenerationFutureSkewNanos
+
+	if got := cachedRecord(t, cache, key); got.Generation != wantCeiling || got.clampCeiling != wantCeiling {
+		t.Fatalf("stored gen/ceiling after re-anchor = %d/%d, want %d", got.Generation, got.clampCeiling, wantCeiling)
+	}
+
+	if dropped := cache.droppedCount(); dropped != 2 {
+		t.Fatalf("dropped = %d after re-anchor, want 2 installing clamps", dropped)
 	}
 }
 
@@ -951,5 +1098,71 @@ func TestTakeSecondCallerHonorsContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("first take never returned after close")
+	}
+}
+
+// errPumpErrorConn is the always-error fake connection failure.
+var errPumpErrorConn = errors.New("pump test: receive always fails")
+
+// pumpErrorConn is a Conn whose Receive always errors instantly,
+// counting calls so the pump retry cadence is observable.
+type pumpErrorConn struct {
+	calls atomic.Int32
+}
+
+// Publish is a no-op success; pump tests never publish.
+func (c *pumpErrorConn) Publish(_ context.Context, _ string, _ byte, _ bool, _ []byte, _ Properties) error {
+	return nil
+}
+
+// Receive counts the call and always fails.
+func (c *pumpErrorConn) Receive(_ context.Context) (ConnMessage, error) {
+	c.calls.Add(1)
+
+	return ConnMessage{}, fmt.Errorf("pump error conn receive: %w", errPumpErrorConn)
+}
+
+// Dropped reports no conn-level drops.
+func (c *pumpErrorConn) Dropped() uint64 { return 0 }
+
+// Close is a no-op success.
+func (c *pumpErrorConn) Close() error { return nil }
+
+// TestPumpReceiveErrorBackoffBoundsSpin proves the pump retry loop
+// backs off exponentially on persistent Receive errors: over a
+// 1.2 s window an always-erroring conn sees only a handful of
+// calls, where the old fixed 10 ms cadence would exceed 100.
+func TestPumpReceiveErrorBackoffBoundsSpin(t *testing.T) {
+	t.Parallel()
+
+	conn := &pumpErrorConn{}
+	backend := newDiscoveryBackendWithConn(t, conn)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		backend.pump(ctx)
+	}()
+
+	time.Sleep(1200 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("pump never stopped on context cancel")
+	}
+
+	calls := conn.calls.Load()
+
+	if calls == 0 {
+		t.Fatalf("pump never called Receive, want retrying pump")
+	}
+
+	if calls > 20 {
+		t.Fatalf("Receive calls = %d over 1.2s, want <= 20 with exponential backoff (fixed 10ms cadence exceeds 100)", calls)
 	}
 }

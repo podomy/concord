@@ -246,6 +246,42 @@ func TestSweepEmptyLeaves(t *testing.T) {
 	}
 }
 
+// The delegated sweep covers <unitDir>/concord, which the
+// mount-point sweep never reaches: planDelegated leaves are created
+// under the unit dir, so their leftovers need their own once-per-dir
+// sweep on first delegated entry.
+func TestSweepDelegatedLeavesOnce(t *testing.T) {
+	unitDir := t.TempDir()
+	parent := filepath.Join(unitDir, "concord")
+	emptyLeaf := filepath.Join(parent, testWorkloadUUID+"-1-aaaaaa")
+	populatedLeaf := filepath.Join(parent, testWorkloadUUID+"-2-bbbbbb")
+	for _, dir := range []string{emptyLeaf, populatedLeaf} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSweepFixtureFile(t, populatedLeaf, "marker", []byte("x"))
+
+	sweepDelegatedLeavesOnce(unitDir, logs.NewNop())
+	assertLeafGone(t, emptyLeaf)
+	assertLeafPresent(t, populatedLeaf)
+
+	// Once per dir: a leaf left empty after the first delegated
+	// entry is not swept again this process, but the plain core
+	// still removes it when called directly.
+	lateLeaf := filepath.Join(parent, testWorkloadUUID+"-3-cccccc")
+	if err := os.MkdirAll(lateLeaf, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	sweepDelegatedLeavesOnce(unitDir, logs.NewNop())
+	assertLeafPresent(t, lateLeaf)
+	if removed := sweepLeavesIn(parent, logs.NewNop()); removed != 1 {
+		t.Fatalf("core sweep removed %d, want the late empty leaf", removed)
+	}
+	assertLeafGone(t, lateLeaf)
+	assertLeafPresent(t, populatedLeaf)
+}
+
 // A leaf-name collision retries with a fresh suffix up to three
 // attempts; persistent collisions fail after the third.
 func TestCreateNamedLeafRetriesOnCollision(t *testing.T) {

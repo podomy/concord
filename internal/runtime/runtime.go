@@ -30,6 +30,7 @@ import (
 	"github.com/podomy/concord/internal/reconciler"
 	"github.com/podomy/concord/internal/registry"
 	"github.com/podomy/concord/internal/transport"
+	"github.com/podomy/concord/internal/workload"
 )
 
 // Run performs application startup, blocks for the process
@@ -369,13 +370,40 @@ func waitBackground(logger *logs.Logger, bg *sync.WaitGroup) {
 }
 
 // syncerIface is the blob sync surface runtime manages: the run loop,
-// miss nudges (via reconciler.BlobEnsurer), and cursor persistence. A
+// miss nudges (via reconciler.BlobEnsurer), cursor persistence, and
+// the live workloads view used to prune the wanted set per tick. A
 // narrow interface, not *peersync.BlobSyncer, so tests stub the syncer
 // without a mesh.
 type syncerIface interface {
 	reconciler.BlobEnsurer
 	Run(context.Context)
 	AttachCursorStore(*kvstore.KVStore)
+	SetLiveView(func() []workload.Spec)
+}
+
+// applyLiveView wires the workloads view built by setupViews (the
+// same instance the reconciler reads) into the blob syncer, so each
+// tick prunes wanted digests whose spec is tombstoned or gone
+// instead of growing the wanted set forever. Call before the
+// syncer's Run starts, passing the daemon-lifetime context the
+// snapshot Lists run under. A nil syncer is a no-op; a nil view
+// disables pruning (nil live func). A List failure yields no specs for that
+// snapshot; Ensure re-registers wanted digests on the next miss.
+func applyLiveView(ctx context.Context, syncer syncerIface, workloads *journalview.Workloads) {
+	if syncer == nil {
+		return
+	}
+	if workloads == nil {
+		syncer.SetLiveView(nil)
+		return
+	}
+	syncer.SetLiveView(func() []workload.Spec {
+		specs, err := workloads.List(ctx)
+		if err != nil {
+			return nil
+		}
+		return specs
+	})
 }
 
 // newBlobSyncer builds the production blob syncer. A var so the startup
@@ -439,6 +467,7 @@ func startWorkloadInfrastructure(
 		if st != nil {
 			syncer.AttachCursorStore(st.kv)
 		}
+		applyLiveView(ctx, syncer, workloads)
 		reconciler.SetBlobEnsurer(syncer)
 		goBackground(bg, func() { syncer.Run(syncCtx) })
 		logger.Info("blob sync started")

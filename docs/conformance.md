@@ -239,8 +239,8 @@ The backend consults these suite checks in non-test code:
 | Secure handshake (two backends, plain ingress gates, pre-auth announcement first-ports-win, driver drop-remote, participant eviction and evict-rejoin, late writer, bad-reply reset, authenticate-peer-failure reset, simultaneous-open yield, tick flush of pending volatile) | `internal/dataplane/dds` (`secure_handshake_test.go`, `secure_handshake_fix_test.go`) | 10 tests across `secure_handshake_test.go` (6) and `secure_handshake_fix_test.go` (4) matching `TestSecureHandshake` |
 | SRTPS dispatch and egress (roundtrip, double protection, wrap exemptions, key eviction, SPDP route copies) | `internal/dataplane/dds` (`backend_srtps_test.go`) | 6 top-level tests |
 | SPDP secure findings (announce tokens, honest mask, tolerance byte-identical, unnegotiated fail-closed) | `internal/dataplane/dds/conformance/spdp` | 3 top-level tests, counted in the SPDP total in Section 1 |
-| Auth Manager and handshake crypto | `internal/dataplane/dds/security/auth` | 39 top-level tests |
-| Key exchange and transforms | `internal/dataplane/dds/security/crypto` | 27 top-level tests |
+| Auth Manager and handshake crypto | `internal/dataplane/dds/security/auth` | 41 top-level tests |
+| Key exchange and transforms | `internal/dataplane/dds/security/crypto` | 28 top-level tests |
 
 TLA+ models `internal/dataplane/dds/proof/sec_handshake.tla`
 and `internal/dataplane/dds/proof/crypto_rekey.tla` model the
@@ -339,14 +339,14 @@ handshake and key-revision paths against the Go code in
 | Suite | Package | Top-level tests |
 | --- | --- | --- |
 | Codec goldens | `internal/dataplane/mqtt/conformance/codec` | 35 |
-| Session (CONNACK limits, disconnect latch, SUBACK recording) | `internal/dataplane/mqtt/conformance/session` | 21 |
+| Session (CONNACK limits, disconnect latch, SUBACK recording) | `internal/dataplane/mqtt/conformance/session` | 26 |
 | QoS flows | `internal/dataplane/mqtt/conformance/qos` | 4 |
-| v5 properties (foreign PUBLISH tolerance) | `internal/dataplane/mqtt/conformance/v5props` | 12 |
+| v5 properties (foreign PUBLISH tolerance) | `internal/dataplane/mqtt/conformance/v5props` | 19 |
 | Subscribe / unsubscribe | `internal/dataplane/mqtt/conformance/subscribe` | 6 |
 | Will and credentials | `internal/dataplane/mqtt/conformance/willauth` | 4 |
 | Retained | `internal/dataplane/mqtt/conformance/retained` | 4 |
-| Negative (malformed broker stream) | `internal/dataplane/mqtt/conformance/negative` | 6 |
-| TLS / mTLS dial | `internal/dataplane/mqtt/conformance/tls` | 4 |
+| Negative (malformed broker stream) | `internal/dataplane/mqtt/conformance/negative` | 8 |
+| TLS / mTLS dial | `internal/dataplane/mqtt/conformance/tls` | 6 |
 | Reconnect (resubscribe, replay, CleanStart) | `internal/dataplane/mqtt/conformance/reconnect` | 5 |
 | Concord backend mapping (CUSTOM) | `internal/dataplane/mqtt/conformance/backend` | 5 |
 

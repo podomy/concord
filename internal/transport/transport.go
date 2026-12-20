@@ -307,10 +307,51 @@ func (c *deferredNoiseConn) Read(p []byte) (int, error) {
 
 	n, err := c.conn.Read(p)
 	if err != nil {
+		// Preserve timeout classification at the top level: the
+		// wrapped noiseConn error does not itself satisfy net.Error,
+		// and net/http's background read asserts the read error
+		// directly to recognize its own abortPendingRead deadline
+		// expiry. Without this, that expected timeout is treated as
+		// a fatal read error, the connection context is canceled,
+		// and every later request on the conn is born canceled
+		// (its journal read then fails 503 and the client retries
+		// on a fresh dial).
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return n, &timeoutError{err: err}
+		}
 		return n, err
 	}
 
 	return n, nil
+}
+
+// timeoutError re-exposes a wrapped net.Error timeout as a top-level
+// net.Error with Timeout reporting true. Errors.As still reaches the
+// wrapped cause chain.
+type timeoutError struct {
+	err error
+}
+
+// Error reports the wrapped read failure.
+func (e *timeoutError) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap preserves the cause chain for errors.Is and errors.As.
+func (e *timeoutError) Unwrap() error {
+	return e.err
+}
+
+// Timeout reports true: this wrapper only exists for timeouts.
+func (e *timeoutError) Timeout() bool {
+	return true
+}
+
+// Temporary reports true, matching the underlying timeout's
+// retryable nature. The method is part of the net.Error interface.
+func (e *timeoutError) Temporary() bool {
+	return true
 }
 
 // Write handshakes on first use, then sends encrypted stream bytes.

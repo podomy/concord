@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Route maps a topic prefix to a named backend.
@@ -451,7 +452,10 @@ func (r *Router) spawnDrainAfterRace(results <-chan routerTakeResult, remaining 
 	}
 
 	done := r.beginDrain()
-	go r.drainRaceResults(results, remaining, done)
+	// Capture the drain timeout on the spawning goroutine: the
+	// drain goroutine must never read the package var itself, or a
+	// test shrinking/restoring it would race the detached read.
+	go r.drainRaceResults(results, remaining, done, routerDrainTimeout)
 }
 
 // beginDrain registers a new drain generation and returns its done
@@ -468,11 +472,12 @@ func (r *Router) beginDrain() chan struct{} {
 }
 
 // waitForDrain blocks until the prior race generation's drain
-// finishes buffering its late successes, or ctx ends. Takes run
-// serially on the take semaphore and each waits here before racing
-// again, so generations never overlap and a delayed simultaneous
-// winner from the prior race is delivered ahead of anything a
-// fresh race produces.
+// finishes buffering its late successes (or is abandoned after
+// routerDrainTimeout, closing its done channel), or ctx ends. Takes
+// run serially on the take semaphore and each waits here before
+// racing again, so generations never overlap and a delayed
+// simultaneous winner from the prior race is delivered ahead of
+// anything a fresh race produces.
 func (r *Router) waitForDrain(ctx context.Context) error {
 	r.mu.Lock()
 	done := r.drainDone
@@ -492,27 +497,52 @@ func (r *Router) waitForDrain(ctx context.Context) error {
 	}
 }
 
+// routerDrainTimeout bounds how long a late-result drain may wedge
+// the next take. Backends honor ctx by contract, so a drain that
+// outlives the race cancellation by this long means a backend is
+// ignoring its context; 30 s is a generous bound for a drain that
+// normally completes almost instantly once the race context ends.
+// Tests shrink it to prove the abandon path.
+var routerDrainTimeout = 30 * time.Second
+
 // drainRaceResults buffers late simultaneous successes after the
 // winner returns. Errors are ignored: the winning take already
-// succeeded. It terminates after count receives; every sender
-// terminates because the race context is cancelled on return. On
-// completion it clears the registered drain generation and closes
-// done so the waiting next take proceeds.
-func (r *Router) drainRaceResults(results <-chan routerTakeResult, count int, done chan struct{}) {
+// succeeded. It terminates after count receives or when
+// routerDrainTimeout elapses, whichever comes first: on timeout the
+// drain is abandoned (done closes so the waiting next take proceeds
+// instead of hanging on a context-ignoring backend) and the drain
+// goroutine exits. Late results then land in the race results
+// channel, which is buffered to len(order), so senders never block
+// after the abandon; late successes arriving after the timeout are
+// dropped with the channel. On completion or abandon it clears the
+// registered drain generation and closes done so the waiting next
+// take proceeds. The timeout is captured by the spawner, never
+// read here, so shrinking the package var in tests cannot race
+// this goroutine.
+func (r *Router) drainRaceResults(results <-chan routerTakeResult, count int, done chan struct{}, timeout time.Duration) {
+	defer func() {
+		r.mu.Lock()
+		if r.drainDone == done {
+			r.drainDone = nil
+		}
+		r.mu.Unlock()
+
+		close(done)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	for range count {
-		res := <-results
-		if res.err == nil {
-			r.bufferPending([]IncomingMessage{res.msg})
+		select {
+		case res := <-results:
+			if res.err == nil {
+				r.bufferPending([]IncomingMessage{res.msg})
+			}
+		case <-timer.C:
+			return
 		}
 	}
-
-	r.mu.Lock()
-	if r.drainDone == done {
-		r.drainDone = nil
-	}
-	r.mu.Unlock()
-
-	close(done)
 }
 
 // TakeBytes races backends concurrently and returns the first message.

@@ -120,6 +120,26 @@ func (h *osExecHandle) Exited() <-chan ExitStatus {
 	return h.exited
 }
 
+// buildOsEnv builds the environment for one OsLauncher start: the
+// daemon environment with cfg.Env appended. When cfg.ID is set, the
+// shared identityEnv helper strips CONCORD_WORKLOAD_ID and
+// CONCORD_ASSIGNMENT_EPOCH from both the inherited daemon env and
+// cfg.Env, then appends the authoritative launcher values last, so a
+// spoofed identity entry in either source never reaches the payload
+// (the same contract as the sandbox launcher). Filtering covers the
+// identity keys only: other daemon variables (CONCORD_CLOCK_OFFSET and
+// the rest) still inherit, and broader env scrubbing is out of scope.
+// A nil ID carries no identity, mirroring the sandbox launcher's
+// nil-ID contract: the environment stays untouched, spoofed keys in
+// cfg.Env included (that is the spec author's own env).
+func buildOsEnv(cfg StartConfig) []string {
+	env := append(os.Environ(), cfg.Env...)
+	if cfg.ID == uuid.Nil {
+		return env
+	}
+	return identityEnv(env, cfg.ID.String(), cfg.Epoch)
+}
+
 // OsLauncher starts real host processes with os/exec.
 type OsLauncher struct{}
 
@@ -140,7 +160,7 @@ func (OsLauncher) Start(ctx context.Context, cfg StartConfig) (Handle, error) {
 	cmd := exec.Command(cfg.BinPath, cfg.Args...) //nolint:gosec,noctx // BinPath is the staged workload binary from a content-addressed digest, argv from the workload spec; ctx must not kill it (see above)
 	cmd.SysProcAttr = hostProcAttr()
 	cmd.Dir = cfg.Dir
-	cmd.Env = append(os.Environ(), cfg.Env...)
+	cmd.Env = buildOsEnv(cfg)
 	if cfg.Stdout != nil {
 		cmd.Stdout = cfg.Stdout
 	}

@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -542,6 +543,53 @@ func TestBlobVerifiedCacheSweepsExpiredOnInsertPastCap(t *testing.T) {
 	}
 	if !rootKept || !root2Kept {
 		t.Fatal("fresh verified entries swept past cap")
+	}
+}
+
+// Inserting past the verified-cache cap evicts oldest-verified
+// live entries (not just expired ones) until the cache is back at
+// the cap, and the just-inserted newest entry is retained.
+func TestBlobVerifiedCacheCapEvictsOldestLive(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := testBlobStore(t)
+	root := publishChunked(t, store, testBlobData(1024))
+	syncer := New(store, nil, nil)
+
+	base := time.Now().Add(-time.Minute)
+	syncer.mu.Lock()
+	for i := range maxVerifiedEntries {
+		key := fmt.Sprintf("sha256:bogus-%d", i)
+		syncer.verified[key] = verifiedEntry{at: base.Add(time.Duration(i) * 10 * time.Millisecond)}
+	}
+	syncer.mu.Unlock()
+
+	complete, err := syncer.isComplete(ctx, root)
+	if err != nil {
+		t.Fatalf("isComplete: %v", err)
+	}
+	if !complete {
+		t.Fatal("isComplete false for complete root")
+	}
+
+	syncer.mu.Lock()
+	size := len(syncer.verified)
+	_, oldestKept := syncer.verified["sha256:bogus-0"]
+	_, newestSeedKept := syncer.verified[fmt.Sprintf("sha256:bogus-%d", maxVerifiedEntries-1)]
+	_, insertedKept := syncer.verified[root]
+	syncer.mu.Unlock()
+	if size != maxVerifiedEntries {
+		t.Fatalf("verified size = %d, want cap %d after insert past cap", size, maxVerifiedEntries)
+	}
+	if oldestKept {
+		t.Fatal("oldest live verified entry kept past cap")
+	}
+	if !newestSeedKept {
+		t.Fatal("newest seeded verified entry evicted past cap")
+	}
+	if !insertedKept {
+		t.Fatal("just-inserted verified entry evicted past cap")
 	}
 }
 
@@ -1210,6 +1258,41 @@ func awaitManifestStart(t *testing.T, registry *coalesceRegistry) {
 	}
 }
 
+// countGoroutinesInFrame returns how many goroutines have frame in
+// their stack. It backs the parked-waiter waits below: ensure
+// waiters have no registry-visible signal, so a parked waiter is
+// observable only as a goroutine blocked in waitEnsureResult.
+func countGoroutinesInFrame(frame string) int {
+	size := 64 << 10
+	for {
+		buf := make([]byte, size)
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), frame)
+		}
+		size *= 2
+	}
+}
+
+// awaitEnsuresParked polls goroutine stacks until at least want
+// goroutines are blocked waiting on an in-flight ensure call. While
+// the manifest gate is closed a waiter in waitEnsureResult cannot
+// leave that frame, so reaching want proves every waiter claimed
+// the leader's call before the gate opens - no sleep-establishment.
+// The stack count is process-global, so callers must not run with
+// t.Parallel: a concurrent coalesce test's waiters would inflate it.
+func awaitEnsuresParked(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := countGoroutinesInFrame("waitEnsureResult"); got >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("ensure waiters parked in waitEnsureResult = %d, want at least %d", countGoroutinesInFrame("waitEnsureResult"), want)
+}
+
 // waitManifestHits polls until the manifest count reaches want or the
 // deadline passes. The gate holds every manifest answer, so counts
 // only move when a dispatch actually starts.
@@ -1274,8 +1357,6 @@ func awaitEnsure(t *testing.T, out <-chan ensureOutcome, what string) ensureOutc
 // leader fetches manifest plus chunks once and every waiter reports
 // the root complete from that one fetch.
 func TestBlobEnsureCoalescesConcurrentSameRoot(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	storeA := testBlobStore(t)
 	storeB := testBlobStore(t)
@@ -1291,9 +1372,9 @@ func TestBlobEnsureCoalescesConcurrentSameRoot(t *testing.T) {
 	for range 3 {
 		waiters = append(waiters, ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer}))
 	}
-	// Give the waiters time to park on the in-flight call before the
-	// gate opens; the handler blocks either way.
-	time.Sleep(250 * time.Millisecond)
+	// Wait until every waiter is parked on the in-flight call
+	// before the gate opens; the handler blocks either way.
+	awaitEnsuresParked(t, 3)
 	close(gate)
 
 	first := awaitEnsure(t, leader, "leader")
@@ -1319,8 +1400,6 @@ func TestBlobEnsureCoalescesConcurrentSameRoot(t *testing.T) {
 // in-flight registry clears, and the next call retries as a fresh
 // dispatch instead of replaying the cached failure.
 func TestBlobEnsureLeaderFailureSharedAndRetry(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	storeA := testBlobStore(t)
 	storeB := testBlobStore(t)
@@ -1336,7 +1415,7 @@ func TestBlobEnsureLeaderFailureSharedAndRetry(t *testing.T) {
 	for range 3 {
 		waiters = append(waiters, ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer}))
 	}
-	time.Sleep(250 * time.Millisecond)
+	awaitEnsuresParked(t, 3)
 	close(gate)
 
 	first := awaitEnsure(t, leader, "leader")
@@ -1375,8 +1454,6 @@ func TestBlobEnsureLeaderFailureSharedAndRetry(t *testing.T) {
 // A waiter whose context ends returns its own context error while
 // the leader keeps fetching for the remaining callers.
 func TestBlobEnsureWaiterCtxCancel(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	storeA := testBlobStore(t)
 	storeB := testBlobStore(t)
@@ -1390,7 +1467,7 @@ func TestBlobEnsureWaiterCtxCancel(t *testing.T) {
 
 	waiterCtx, cancel := context.WithCancel(ctx)
 	waiter := ensureAsync(syncer, waiterCtx, []string{root}, []blobPeer{peer})
-	time.Sleep(250 * time.Millisecond)
+	awaitEnsuresParked(t, 1)
 	cancel()
 
 	gotWaiter := awaitEnsure(t, waiter, "cancelled waiter")
@@ -1410,6 +1487,86 @@ func TestBlobEnsureWaiterCtxCancel(t *testing.T) {
 	}
 	if got := registry.manifestHits.Load(); got != 1 {
 		t.Fatalf("manifest hits = %d, want 1 shared dispatch", got)
+	}
+	assertBlobComplete(t, syncer, ctx, root)
+}
+
+// A leader dying with its own context must not fail a still-live
+// waiter: the waiter loops back, becomes the leader, and its
+// dispatch succeeds. The leader sees its own context error.
+func TestBlobEnsureLeaderCtxCancelWaiterReleads(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	root := publishChunked(t, storeA, testBlobData(600*1024+123))
+	gate := make(chan struct{})
+	peer, registry := coalescePeer(t, storeA, gate)
+	syncer := New(storeB, nil, nil)
+
+	leaderCtx, cancel := context.WithCancel(ctx)
+	leader := ensureAsync(syncer, leaderCtx, []string{root}, []blobPeer{peer})
+	awaitManifestStart(t, registry)
+	waiter := ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer})
+	awaitEnsuresParked(t, 1)
+	cancel()
+	close(gate)
+
+	first := awaitEnsure(t, leader, "cancelled leader")
+	leaderErr := sharedRootErr(t, first, root, "leader")
+	if !errors.Is(leaderErr, context.Canceled) {
+		t.Fatalf("leader err = %v, want context.Canceled", leaderErr)
+	}
+
+	gotWaiter := awaitEnsure(t, waiter, "waiter")
+	if gotWaiter.err != nil || len(gotWaiter.failed) != 0 {
+		t.Fatalf("waiter = %+v, want success by re-leading after leader ctx failure", gotWaiter)
+	}
+	if got := registry.manifestHits.Load(); got != 2 {
+		t.Fatalf("manifest hits = %d, want 2 (leader attempt plus waiter-led retry)", got)
+	}
+	assertBlobComplete(t, syncer, ctx, root)
+}
+
+// A blob tick overlapping an in-flight Ensure for the same root
+// coalesces onto the single dispatch instead of fetching twice:
+// one manifest hit serves both callers.
+func TestBlobTickCoalescesWithEnsureSameRoot(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeA := testBlobStore(t)
+	storeB := testBlobStore(t)
+	root := publishChunked(t, storeA, testBlobData(600*1024+123))
+	gate := make(chan struct{})
+	peer, registry := coalescePeer(t, storeA, gate)
+	syncer := New(storeB, nil, nil)
+	syncer.rememberWanted([]string{root})
+
+	ensure := ensureAsync(syncer, ctx, []string{root}, []blobPeer{peer})
+	awaitManifestStart(t, registry)
+
+	tickDone := make(chan struct{})
+	go func() {
+		syncer.tickBlobsPeers(ctx, []blobPeer{peer})
+		close(tickDone)
+	}()
+	// Let the tick discover tags and park on the in-flight root.
+	awaitEnsuresParked(t, 1)
+	close(gate)
+
+	gotEnsure := awaitEnsure(t, ensure, "ensure")
+	if gotEnsure.err != nil || len(gotEnsure.failed) != 0 {
+		t.Fatalf("ensure = %+v, want success", gotEnsure)
+	}
+	select {
+	case <-tickDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("tick did not return after the shared dispatch completed")
+	}
+	if got := registry.manifestHits.Load(); got != 1 {
+		t.Fatalf("manifest hits = %d, want 1 shared dispatch for tick plus Ensure", got)
 	}
 	assertBlobComplete(t, syncer, ctx, root)
 }
@@ -1439,9 +1596,11 @@ func TestBlobEnsureRepoDigestsCoalescesOverlap(t *testing.T) {
 	}()
 	// One manifest hit for the single-root leader, one for the repo
 	// pass leading the second root. The shared root must not appear
-	// twice.
+	// twice. Reaching two hits proves the repo pass already claimed
+	// the shared root as a wait (the claim precedes its dispatch of
+	// the second root), so opening the gate cannot turn the shared
+	// root into a second dispatch for that root.
 	waitManifestHits(t, registry, 2)
-	time.Sleep(250 * time.Millisecond)
 	close(gate)
 
 	first := awaitEnsure(t, single, "single root ensure")

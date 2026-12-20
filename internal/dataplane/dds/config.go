@@ -181,7 +181,8 @@ func cleanPeerAddresses(addrs []string, primary string) []string {
 		if trimmed == "" {
 			continue
 		}
-		if _, dup := seen[trimmed]; dup {
+		_, dup := seen[trimmed]
+		if dup {
 			continue
 		}
 		seen[trimmed] = struct{}{}

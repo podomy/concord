@@ -36,6 +36,11 @@ type endpointRecord struct {
 	// duplicate. Missing (zero) means a legacy writer without
 	// generations; zero only wins an empty slot.
 	Generation uint64 `json:"generation,omitempty"`
+	// clampCeiling is the receiver-local anchored clamp watermark
+	// for this record (see clampGenerationAnchored). It is set only
+	// on clamped installs, never serialized on the wire, and zero
+	// means this record carries no anchor.
+	clampCeiling uint64 `json:"-"`
 }
 
 // endpointKey names one announced endpoint.
@@ -60,38 +65,78 @@ const maxDiscoveryRecords = 4096
 // discovery generation may plausibly sit. Generations are seeded from
 // UnixNano (see nextDiscoveryGenerationLocked), so a record claiming a
 // generation far beyond now plus this skew is absurd. Such records are
-// clamped to now plus this skew on install (see clampGeneration)
-// instead of rejected outright: rejecting them forever would lock out
-// a synced writer whenever the receiver clock lags more than the skew
-// behind the writer clock, because the gap never closes while both
-// clocks advance in step. Clamping accepting the clamped watermark
-// lets later legitimately greater writer generations install
-// progressively as receiver time advances, and bounds even a
-// MaxUint64 poison generation to the same watermark plus skew of
-// receiver time instead of infinity.
+// clamped on install (see clampGenerationAnchored) instead of
+// rejected outright: rejecting them forever would lock out a synced
+// writer whenever the receiver clock lags more than the skew behind
+// the writer clock, because the gap never closes while both clocks
+// advance in step. Clamping accepts the clamped watermark and bounds
+// even a MaxUint64 poison generation to anchor plus skew instead of
+// infinity.
+//
+// The clamp ceiling is anchored per record at the first clamp:
+// republishing poison (or a legitimately skewed writer) later cannot
+// extend the lockout beyond the first anchor plus skew, because
+// subsequent clamps reuse min(anchor ceiling, now plus skew). The
+// tradeoff is that legitimately skewed writer updates are also
+// capped at the anchor: while the anchor is live they clamp to the
+// stored generation and are stale-rejected instead of installing
+// progressively. Once the anchor ages past the skew (receiver time
+// passes the stored ceiling), the next record re-anchors to its own
+// now plus skew, so a still-skewed legit writer installs again from
+// there, one anchor window at a time.
 const maxGenerationFutureSkewNanos = uint64(24 * time.Hour)
 
-// clampGeneration bounds one generation to now plus the future skew.
-//
-// The second result reports whether clamping happened. Zero is a
-// legacy writer without generations and passes through unchanged, as
-// does any generation at or below the watermark, including small
-// pre-seed generations far in the past.
-func clampGeneration(gen, nowNanos uint64) (uint64, bool) {
-	if gen == 0 {
-		return gen, false
-	}
-
+// clampLimit returns now plus the future skew, saturating at MaxUint64.
+func clampLimit(nowNanos uint64) uint64 {
 	limit := nowNanos + maxGenerationFutureSkewNanos
 	if limit < nowNanos {
-		limit = ^uint64(0)
+		return ^uint64(0)
 	}
 
+	return limit
+}
+
+// clampGenerationAnchored bounds one generation for install against
+// the stored record, returning the effective generation, whether
+// clamping happened, and the clamp ceiling to store with the record
+// when it installs.
+//
+// With no live anchor the bound is now plus the future skew and a
+// clamped install anchors its ceiling at that bound. With a live
+// anchor (stored clampCeiling not yet past, i.e. receiver now has not
+// passed it) the bound reuses min(anchor ceiling, now plus skew), so
+// republication cannot extend the ceiling; a generation at or below
+// that bound passes unclamped and keeps the anchor. An anchor whose
+// ceiling receiver time has passed is expired: the record re-anchors
+// fresh at now plus skew. Zero is a legacy writer without generations
+// and passes through unchanged with no anchor, as does any generation
+// at or below the bound, including small pre-seed generations far in
+// the past.
+func clampGenerationAnchored(gen, nowNanos uint64, stored endpointRecord, hasStored bool) (uint64, bool, uint64) {
+	if gen == 0 {
+		return gen, false, 0
+	}
+
+	if hasStored && stored.clampCeiling != 0 && nowNanos <= stored.clampCeiling {
+		limit := stored.clampCeiling
+		fresh := clampLimit(nowNanos)
+		if fresh < limit {
+			limit = fresh
+		}
+
+		if gen > limit {
+			return limit, true, limit
+		}
+
+		return gen, false, stored.clampCeiling
+	}
+
+	limit := clampLimit(nowNanos)
 	if gen <= limit {
-		return gen, false
+		return gen, false, 0
 	}
 
-	return limit, true
+	return limit, true, limit
 }
 
 // endpointCache stores the newest record per endpoint.
@@ -106,10 +151,12 @@ type endpointCache struct {
 	// stale or duplicate records do not tick it.
 	installs uint64
 	// clamped counts records whose generation was clamped to the
-	// future-skew watermark on install.
+	// future-skew watermark and actually installed. Stale clamped
+	// records that lose to the stored generation do not tick it.
 	clamped uint64
-	// dropped counts clamped generations, bounded-cache evictions,
-	// and incoming keys dropped against a full cache of live records.
+	// dropped counts clamped installs, bounded-cache evictions,
+	// and incoming keys dropped against a full cache of live
+	// records.
 	dropped uint64
 	// now supplies receiver wall time in nanos for clamping. Tests
 	// substitute a skewed fake clock; nil means the wall clock.
@@ -139,15 +186,16 @@ func (c *endpointCache) receiverNowNanos() uint64 {
 // or stale retract carries an older or equal generation and is
 // dropped, so it can never hide a newer announce. This is the
 // greater-wins rule proven in proof/liveliness.tla
-// (Announce/Retract). Generations beyond now plus the future skew
-// are clamped to that watermark (see clampGeneration) and counted in
-// clamped and dropped, so a skewed receiver still accepts a synced
-// writer progressively and a MaxUint64 poison stays bounded instead
-// of locking the slot forever. Replacing a key moves it to the tail
-// of the eviction order (least-recently-replaced last). The cache
-// is bounded: installing a new key past maxDiscoveryRecords evicts
-// a tombstone first, counted in dropped; when every record is live
-// the incoming key is dropped instead of evicting a live record.
+// (Announce/Retract). Generations beyond the anchored future-skew
+// watermark are clamped to it (see clampGenerationAnchored) and
+// counted in clamped and dropped only when the clamped record
+// actually installs (its clamped generation beats the stored one),
+// so a stale future-generation flood cannot inflate either counter.
+// Replacing a key moves it to the tail of the eviction order
+// (least-recently-replaced last). The cache is bounded: installing a
+// new key past maxDiscoveryRecords evicts a tombstone first, counted
+// in dropped; when every record is live the incoming key is dropped
+// instead of evicting a live record.
 //
 // The results report whether the effective record is present after
 // the call (newly stored, or an identical duplicate already stored,
@@ -159,37 +207,39 @@ func (c *endpointCache) install(key endpointKey, record endpointRecord) (bool, b
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	stored, ok := c.records[key]
+
+	now := c.receiverNowNanos()
+
 	var wasClamped bool
 
-	record.Generation, wasClamped = clampGeneration(record.Generation, c.receiverNowNanos())
-	if wasClamped {
-		c.clamped++
-		c.dropped++
-	}
+	record.Generation, wasClamped, record.clampCeiling = clampGenerationAnchored(record.Generation, now, stored, ok)
 
-	stored, ok := c.records[key]
 	if ok {
 		present, replaced := c.considerExistingLocked(key, record, stored)
 		if !replaced {
 			return present, wasClamped
 		}
-	} else if !c.admitNewKeyLocked(key, wasClamped) {
+	} else if !c.admitNewKeyLocked(key) {
 		return false, wasClamped
 	}
 
 	c.records[key] = record
 	c.installs++
 
+	if wasClamped {
+		c.clamped++
+		c.dropped++
+	}
+
 	return true, wasClamped
 }
 
 // admitNewKeyLocked makes room for a new key, counting the drop
 // when the cache is full of live records. The caller holds mu.
-func (c *endpointCache) admitNewKeyLocked(key endpointKey, wasClamped bool) bool {
+func (c *endpointCache) admitNewKeyLocked(key endpointKey) bool {
 	if !c.evictForRoomLocked() {
-		if !wasClamped {
-			c.dropped++
-		}
+		c.dropped++
 
 		return false
 	}
@@ -271,7 +321,7 @@ func (c *endpointCache) oldestTombstoneLocked() *endpointKey {
 	return nil
 }
 
-// clampedCount returns clamped generation attempts.
+// clampedCount returns clamped generations that actually installed.
 func (c *endpointCache) clampedCount() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -279,7 +329,7 @@ func (c *endpointCache) clampedCount() uint64 {
 	return c.clamped
 }
 
-// droppedCount returns clamped generations plus bounded evictions
+// droppedCount returns clamped installs plus bounded evictions
 // and incoming keys dropped against a full cache of live records.
 func (c *endpointCache) droppedCount() uint64 {
 	c.mu.Lock()

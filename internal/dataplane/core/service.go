@@ -401,19 +401,12 @@ func (c *ServiceClient) BeginCall(ctx context.Context, service string, client [8
 	}
 	nowFn := c.now
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
-	c.mu.Lock()
-	_, dup := c.pending[key]
-	if dup {
-		c.mu.Unlock()
-		return fmt.Errorf("core: begin service call on %q seq %d: %w", service, seq, ErrServiceDuplicate)
-	}
-	c.mu.Unlock()
 	start := nowFn()
 	deadline := computeServiceDeadline(start, timeout)
 	c.mu.Lock()
 	c.purgeExpiredPendingLocked(start)
 
-	_, dup = c.pending[key]
+	_, dup := c.pending[key]
 	if dup {
 		c.mu.Unlock()
 		return fmt.Errorf("core: begin service call on %q seq %d: %w", service, seq, ErrServiceDuplicate)
@@ -496,7 +489,10 @@ func (c *ServiceClient) CompleteCall(service string, client [8]byte, seq uint64)
 // FailServerGone errors exactly one pending call for a gone server.
 //
 // The key must match exactly. The entry is removed and the returned error
-// wraps ErrServiceServerGone with service name plus sequence.
+// wraps ErrServiceServerGone with service name plus sequence. Expired
+// pending calls purge first using the stored clock, so a call already
+// past its deadline counts as a timeout (and reports no pending)
+// instead of attributing the removal to the gone server.
 func (c *ServiceClient) FailServerGone(service string, client [8]byte, seq uint64) error {
 	if c == nil {
 		return errors.New("core: fail service server gone: nil client") //nolint:wrapcheck // new error, nothing to wrap
@@ -505,7 +501,11 @@ func (c *ServiceClient) FailServerGone(service string, client [8]byte, seq uint6
 		return errors.New("core: fail service server gone: service name is empty") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
+	nowFn := normalizeServiceNow(c.now)
+	now := nowFn()
 	c.mu.Lock()
+	c.purgeExpiredPendingLocked(now)
+
 	_, ok := c.pending[key]
 	if !ok {
 		c.mu.Unlock()
@@ -520,13 +520,19 @@ func (c *ServiceClient) FailServerGone(service string, client [8]byte, seq uint6
 // FailAllServerGone errors every pending call for one gone server.
 //
 // Each call errors once with its own key. The return is the number of calls
-// failed. An empty service name fails nothing and returns zero.
+// failed. An empty service name fails nothing and returns zero. Expired
+// pending calls purge first using the stored clock, so they count as
+// timeouts instead of gone and stay out of the return.
 func (c *ServiceClient) FailAllServerGone(service string) int {
 	if c == nil || service == "" {
 		return 0
 	}
+	nowFn := normalizeServiceNow(c.now)
+	now := nowFn()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.purgeExpiredPendingLocked(now)
+
 	count := 0
 	for key := range c.pending {
 		if key.Service != service {
@@ -762,24 +768,12 @@ func (s *ServiceServer) EnqueueRequest(ctx context.Context, service string, clie
 	}
 	nowFn := s.now
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
-	s.mu.Lock()
-	_, dup := s.queuedIndex[key]
-	if dup {
-		s.mu.Unlock()
-		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
-	}
-	_, dup = s.active[key]
-	if dup {
-		s.mu.Unlock()
-		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
-	}
-	s.mu.Unlock()
 	start := nowFn()
 	deadline := computeServiceDeadline(start, timeout)
 	s.mu.Lock()
 	s.purgeExpiredLocked(start)
 
-	_, dup = s.queuedIndex[key]
+	_, dup := s.queuedIndex[key]
 	if dup {
 		s.mu.Unlock()
 		return fmt.Errorf("core: enqueue service request on %q seq %d: %w", service, seq, ErrServiceDuplicate)
@@ -932,7 +926,10 @@ func (s *ServiceServer) Reply(service string, client [8]byte, seq uint64) error 
 //
 // The entry is removed from whichever set holds it and the returned error
 // wraps ErrServiceClientGone with service name plus sequence. A missing key
-// returns a no request error and changes nothing.
+// returns a no request error and changes nothing. Expired queued and
+// active requests purge first using the stored clock, so a request
+// already past its deadline counts as a timeout (and reports no
+// request) instead of attributing the removal to the gone client.
 func (s *ServiceServer) FailClientGone(service string, client [8]byte, seq uint64) error {
 	if s == nil {
 		return errors.New("core: fail service client gone: nil server") //nolint:wrapcheck // new error, nothing to wrap
@@ -941,7 +938,11 @@ func (s *ServiceServer) FailClientGone(service string, client [8]byte, seq uint6
 		return errors.New("core: fail service client gone: service name is empty") //nolint:wrapcheck // new error, nothing to wrap
 	}
 	key := ServiceCallKey{Service: service, Client: client, Sequence: seq}
+	nowFn := normalizeServiceNow(s.now)
+	now := nowFn()
 	s.mu.Lock()
+	s.purgeExpiredLocked(now)
+
 	_, ok := s.active[key]
 	if ok {
 		delete(s.active, key)

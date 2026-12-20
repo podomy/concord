@@ -75,9 +75,14 @@ func seedSchedulerSpec(t *testing.T, view *journalview.Workloads, spec workload.
 
 // runScheduler runs scheduleWorkloads once and returns the recorded events.
 // advanceTick is true: test ticks drive the eviction pacing clock the
-// way ticker runs do in RunLoop (wakeup runs pass false).
+// way ticker runs do in RunLoop (wakeup runs pass false). Each call
+// also expires the global eviction wall stamp: a ticker tick is one
+// wall second after the previous one in production, and the tests
+// run in milliseconds, so without expiring, the wall limiter would
+// block evictions the tick clock already cleared.
 func runScheduler(t *testing.T, view *journalview.Workloads, rec *recordingJournal, members []peerdiscovery.Node) {
 	t.Helper()
+	expireEvictionWall(t)
 	scheduleWorkloads(t.Context(), logs.NewTest(t), rec, view, fakeMemberSource{members: members}, uuid.New(), []journalview.View{view}, true)
 }
 

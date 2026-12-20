@@ -50,7 +50,8 @@ func AnchorHosts(anchors []nodepackage.AnchorEntry) []string {
 			continue
 		}
 		host := ip.String()
-		if _, dup := seen[host]; dup {
+		_, dup := seen[host]
+		if dup {
 			continue
 		}
 		seen[host] = struct{}{}
