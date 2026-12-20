@@ -179,17 +179,45 @@ func (q *peerQuarantine) allow(id uuid.UUID) (uint64, bool) {
 
 // probeGenCurrentLocked reports whether a generation-tagged record
 // may proceed. Generation 0 is the legacy token (direct syncOne
-// callers that never claimed a probe) and always records. A nonzero
-// generation records only while it still owns the probing slot: a
-// mismatched generation is a stale lingerer from a reclaimed probe,
-// and an absent probing entry means the slot was already recorded
-// or cleared, so both are no-ops. The caller must hold q.mu.
+// callers that never claimed a probe): it records only while no
+// probe owns the slot, so a stale gen0 sync landing during another
+// claim's half-open probe cannot clear or release a slot it does
+// not own. A nonzero generation records only while it still owns
+// the probing slot: a mismatched generation is a stale lingerer
+// from a reclaimed probe, and an absent probing entry means the
+// slot was already recorded or cleared, so both are no-ops. The
+// caller must hold q.mu.
 func (q *peerQuarantine) probeGenCurrentLocked(id uuid.UUID, gen uint64) bool {
 	if gen == 0 {
-		return true
+		_, probing := q.probing[id]
+		return !probing
 	}
 	claim, ok := q.probing[id]
 	return ok && claim.gen == gen
+}
+
+// sweepExpired deletes quarantine windows that have expired and are
+// not currently being probed. A probing entry is retained even when
+// its window expired: allow owns reclaiming an aged probe claim, and
+// deleting the window underneath a live probe would lose the
+// generation record the probe outcome is checked against. Called
+// once per tick so expired windows do not accumulate forever.
+func (q *peerQuarantine) sweepExpired(now time.Time) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for id, until := range q.until {
+		if now.Before(until) {
+			continue
+		}
+		_, probing := q.probing[id]
+		if probing {
+			continue
+		}
+		delete(q.until, id)
+	}
 }
 
 // recordTimeout arms peer's quarantine window from now and releases
@@ -199,22 +227,28 @@ func (q *peerQuarantine) recordTimeout(id uuid.UUID) {
 }
 
 // recordTimeoutGen is recordTimeout for the probe generation gen
-// (0 for legacy unconditional records): a stale generation neither
-// arms the window nor releases the current probe's slot.
+// (0 for legacy records): a stale nonzero generation neither arms
+// the window nor releases the current probe's slot. Generation 0
+// always arms the window, but it never releases a probing slot
+// owned by a nonzero claim (gen0 matches no claim), so a stale
+// direct sync timing out during a half-open probe leaves that
+// probe's slot intact for its owner to record.
 func (q *peerQuarantine) recordTimeoutGen(id uuid.UUID, gen uint64) {
 	if q == nil {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if !q.probeGenCurrentLocked(id, gen) {
+	if gen != 0 && !q.probeGenCurrentLocked(id, gen) {
 		return
 	}
 	if q.until == nil {
 		q.until = map[uuid.UUID]time.Time{}
 	}
 	q.until[id] = time.Now().Add(peerQuarantineWindow)
-	delete(q.probing, id)
+	if gen != 0 {
+		delete(q.probing, id)
+	}
 }
 
 // recordSuccess clears peer's quarantine: a completed sync proves
@@ -224,8 +258,9 @@ func (q *peerQuarantine) recordSuccess(id uuid.UUID) {
 }
 
 // recordSuccessGen is recordSuccess for the probe generation gen
-// (0 for legacy unconditional records): a stale generation neither
-// clears the window nor releases the current probe's slot.
+// (0 for legacy records, which no-op while any probe owns the
+// slot): a stale generation neither clears the window nor releases
+// the current probe's slot.
 func (q *peerQuarantine) recordSuccessGen(id uuid.UUID, gen uint64) {
 	if q == nil {
 		return
@@ -246,8 +281,8 @@ func (q *peerQuarantine) probeDone(id uuid.UUID) {
 }
 
 // probeDoneGen is probeDone for the probe generation gen (0 for
-// legacy unconditional records): a stale generation does not release
-// the current probe's slot.
+// legacy records, which no-op while any probe owns the slot): a
+// stale generation does not release the current probe's slot.
 func (q *peerQuarantine) probeDoneGen(id uuid.UUID, gen uint64) {
 	if q == nil {
 		return
@@ -390,6 +425,7 @@ func runPullLoop(
 		cursors:     cursors,
 		cursorStore: cursorStore,
 		quarantine:  newPeerQuarantine(),
+		peerLocks:   newPeerLockSet(),
 	}
 
 	for {
@@ -467,11 +503,54 @@ func handleHint(
 				)
 				break
 			}
-			syncOneWithClaim(ctx, logger, state, member, gen)
+			// Bound the hint pull like a tick: handleHint runs
+			// synchronously in the pull-loop goroutine, so an
+			// unbounded hint sync would wedge the loop (and every
+			// later hint and tick) behind one stalled peer. The
+			// apply semaphore acquire is already context-aware.
+			hintCtx, cancel := context.WithTimeout(ctx, pullTickBudget)
+			syncOneWithClaim(hintCtx, logger, state, member, gen)
+			cancel()
 			break
 		}
 	}
 	return previous
+}
+
+// peerLockSet holds one mutex per peer serializing syncOne runs for
+// that peer. Overlapping runs for the same peer (a lingering tick
+// goroutine versus a later tick or hint) could otherwise regress the
+// cursor: both read the same starting cursor, and whichever applied
+// second would overwrite the first's advance with its own page.
+// syncOneWithClaim tries the peer lock and skips without recording
+// when another run already holds it. The set is a pointer so the
+// by-value pullState copies sharing one loop share one set. A nil
+// set (older pullState literals in tests) disables serialization,
+// matching the nil-quarantine behavior.
+type peerLockSet struct {
+	mu    sync.Mutex
+	locks map[uuid.UUID]*sync.Mutex
+}
+
+// newPeerLockSet creates an empty per-peer lock set.
+func newPeerLockSet() *peerLockSet {
+	return &peerLockSet{locks: map[uuid.UUID]*sync.Mutex{}}
+}
+
+// lockFor returns the mutex for id, creating it lazily under the set
+// lock. The caller tries or holds the returned mutex itself.
+func (s *peerLockSet) lockFor(id uuid.UUID) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		s.locks = map[uuid.UUID]*sync.Mutex{}
+	}
+	lock, ok := s.locks[id]
+	if !ok {
+		lock = &sync.Mutex{}
+		s.locks[id] = lock
+	}
+	return lock
 }
 
 // pullState is the per-loop dependencies shared by meet/periodic/syncOne.
@@ -484,6 +563,7 @@ type pullState struct {
 	cursors     cursorSet
 	cursorStore CursorStore
 	quarantine  *peerQuarantine
+	peerLocks   *peerLockSet
 }
 
 // pullTick runs one reconciliation pass: list members, meet pulls, periodic pulls.
@@ -502,6 +582,7 @@ func pullTick(
 		logger.Error("list members", logs.Error(err))
 		return previous
 	}
+	state.quarantine.sweepExpired(time.Now())
 
 	current := membersExceptSelf(selfID, list)
 	// One budget context covers the whole tick: meet pulls first,
@@ -728,9 +809,10 @@ func runTickSyncs(
 // timeout-class sync failure arms the window, a completed sync
 // clears it, and any other failure just releases the half-open
 // probe slot. Direct callers record with generation 0 (legacy
-// unconditional records into whatever slot is current); callers
-// that gated on quarantine.allow use syncOneWithClaim with the
-// claimed generation instead.
+// records, which no-op while a probe owns the slot); callers that
+// gated on quarantine.allow use syncOneWithClaim with the claimed
+// generation instead. Runs for one peer are serialized by the
+// per-peer lock (see syncOneWithClaim).
 func syncOne(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -745,6 +827,15 @@ func syncOne(
 // never claimed). A stale generation records as a no-op, so a
 // lingering goroutine from a reclaimed probe cannot clobber the
 // current probe's outcome.
+//
+// Per-peer serialization: the run first tries the peer's lock. When
+// another run for the same peer already holds it (a lingering tick
+// goroutine overlapping a later tick or hint), this run returns
+// false immediately without recording any outcome: the holder owns
+// the probe slot this run may have claimed and records the result,
+// while this run must not regress the cursor by applying a page
+// fetched from the same starting cursor after the holder advanced
+// it. A nil peer lock set (older test literals) skips the try-lock.
 func syncOneWithClaim(
 	ctx context.Context,
 	logger *logs.Logger,
@@ -752,6 +843,13 @@ func syncOneWithClaim(
 	member peerdiscovery.Node,
 	gen uint64,
 ) bool {
+	if state.peerLocks != nil {
+		lock := state.peerLocks.lockFor(member.ID)
+		if !lock.TryLock() {
+			return false
+		}
+		defer lock.Unlock()
+	}
 	synced, timeoutFailed := syncOnePages(ctx, logger, state, member)
 	switch {
 	case timeoutFailed:

@@ -674,13 +674,17 @@ func TestBusDiscoveryConcurrentAccess(t *testing.T) {
 }
 
 // TestBusDiscoveryRejectsFutureGeneration pins the poisoning
-// bound: a MaxUint64 (or otherwise absurdly future) generation
-// never enters the table, so it cannot pin a victim ID against
-// every honest announcement. A plausible now-generation lands.
+// bound on the unkeyed path: with no auth key there is no MAC to
+// verify, so a MaxUint64 (or otherwise absurdly future) generation
+// never enters the table and cannot pin a victim ID against every
+// honest announcement. A plausible now-generation lands. Signed
+// far-future generations on a keyed receiver clamp instead (see
+// TestBusDiscoverySignedFutureGenerationClamped).
 func TestBusDiscoveryRejectsFutureGeneration(t *testing.T) {
 	t.Parallel()
 
 	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.authKey = nil
 	peer := uuid.New()
 	announcePeer(t, bd, peer, "10.1.2.3:7946", math.MaxUint64)
 	farFuture := uint64(time.Now().Add(2 * time.Hour).UnixNano())
@@ -709,6 +713,92 @@ func TestBusDiscoveryRejectsFutureGeneration(t *testing.T) {
 	}
 	if len(addrs) != 1 || addrs[0] != netip.MustParseAddrPort("10.4.5.6:7947") {
 		t.Fatalf("addrs = %v, want the honest peer", addrs)
+	}
+}
+
+// TestBusDiscoverySignedFutureGenerationClamped: on a keyed
+// receiver a validly signed far-future generation (now+24h, and
+// MaxUint64) is accepted but stored clamped to now plus the skew,
+// so it cannot pin the ID forever. An unsigned far-future
+// announcement against the keyed receiver still drops, and an
+// honest now-generation stays blocked behind the clamped
+// watermark until the entry and its tombstone expire (documented
+// residual in announcementTrusted).
+func TestBusDiscoverySignedFutureGenerationClamped(t *testing.T) {
+	t.Parallel()
+
+	token := deriveBusDiscoveryToken([]byte("0123456789abcdef0123456789abcdef"))
+	bd := NewBusDiscovery(newTestHub().join(), uuid.New(), netip.MustParseAddrPort("127.0.0.1:7946"), logs.NewNop())
+	bd.authKey = token
+
+	// Signed now+24h: accepted, stored clamped to about now+1h.
+	skewed := uuid.New()
+	skewedAddr := netip.MustParseAddrPort("10.1.2.3:7946")
+	before := time.Now()
+	futureGen := uint64(before.Add(24 * time.Hour).UnixNano())
+	mac := hex.EncodeToString(busAnnouncementMAC(token, skewed, skewedAddr, futureGen))
+	wire, err := json.Marshal(busAnnouncement{NodeID: skewed.String(), Addr: skewedAddr.String(), Generation: futureGen, Mac: mac}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd.record(DiscoveryTopic, wire)
+	after := time.Now()
+	bd.mu.Lock()
+	stored, present := bd.peers[skewed]
+	bd.mu.Unlock()
+	if !present {
+		t.Fatal("signed future announcement dropped, want accepted clamped")
+	}
+	lo := uint64(before.Add(busGenerationMaxFutureSkew).UnixNano())
+	hi := uint64(after.Add(busGenerationMaxFutureSkew).UnixNano())
+	if stored.generation < lo || stored.generation > hi {
+		t.Fatalf("stored generation = %d, want clamped to [%d, %d]", stored.generation, lo, hi)
+	}
+	if stored.generation == futureGen {
+		t.Fatal("stored generation kept the far-future value, want clamped")
+	}
+
+	// Signed MaxUint64 on a second peer: clamped, not pinned forever.
+	poisoned := uuid.New()
+	before = time.Now()
+	announcePeer(t, bd, poisoned, "10.4.5.6:7947", math.MaxUint64)
+	after = time.Now()
+	bd.mu.Lock()
+	stored, present = bd.peers[poisoned]
+	bd.mu.Unlock()
+	if !present {
+		t.Fatal("signed MaxUint64 announcement dropped, want accepted clamped")
+	}
+	lo = uint64(before.Add(busGenerationMaxFutureSkew).UnixNano())
+	hi = uint64(after.Add(busGenerationMaxFutureSkew).UnixNano())
+	if stored.generation < lo || stored.generation > hi {
+		t.Fatalf("MaxUint64 stored generation = %d, want clamped to [%d, %d]", stored.generation, lo, hi)
+	}
+
+	// Unsigned far-future against the keyed receiver: dropped.
+	unsigned := uuid.New()
+	unsignedGen := uint64(time.Now().Add(24 * time.Hour).UnixNano())
+	unsignedWire, err := json.Marshal(busAnnouncement{NodeID: unsigned.String(), Addr: "10.9.9.9:7946", Generation: unsignedGen}) //nolint:errchkjson // fixed wire shape, encoding cannot fail
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd.record(DiscoveryTopic, unsignedWire)
+	bd.mu.Lock()
+	_, present = bd.peers[unsigned]
+	bd.mu.Unlock()
+	if present {
+		t.Fatal("unsigned future announcement accepted by keyed receiver")
+	}
+
+	// Documented residual: an honest now-generation signed for the
+	// MaxUint64-clamped peer is at or below the watermark, so the
+	// stored address does not move yet.
+	announcePeer(t, bd, poisoned, "10.8.8.8:7946", uint64(time.Now().UnixNano()))
+	bd.mu.Lock()
+	stored = bd.peers[poisoned]
+	bd.mu.Unlock()
+	if stored.addr != netip.MustParseAddrPort("10.4.5.6:7947") {
+		t.Fatalf("addr = %v, want clamped peer address (honest gen blocked by watermark)", stored.addr)
 	}
 }
 

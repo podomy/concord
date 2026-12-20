@@ -203,8 +203,10 @@ type verifiedEntry struct {
 }
 
 // maxVerifiedEntries bounds the verified cache. Past it, an insert
-// sweeps expired entries; live entries past the cap stay until
-// their TTL (the wanted set bounds them in practice).
+// first sweeps expired entries, then evicts oldest-verified live
+// entries until the cache is back at the cap, so a long-lived
+// process verifying many distinct roots cannot grow it without
+// bound inside the TTL window.
 const maxVerifiedEntries = 1024
 
 // blobRawDelay returns the wait before the next raw attempt after
@@ -567,9 +569,14 @@ func (b *BlobSyncer) EnsureRepoDigests(ctx context.Context, peers []blobPeer) ma
 // and rawCaps govern the shared dispatch; a waiter whose own context
 // ends while waiting returns that context error (and per-root
 // context errors in the failed map), while the leader keeps running
-// for the remaining waiters. A leader failure is shared verbatim
-// with every waiter; nothing is cached in the registry, so the next
-// call retries as a fresh leader. A waiter that hears success
+// for the remaining waiters. A non-context leader failure is shared
+// verbatim with every waiter. A leader failure caused by the
+// leader's own context ending (Canceled or DeadlineExceeded) is not
+// shared with a waiter whose context is still alive: that waiter
+// loops back through registration to re-lead or re-wait, since the
+// failure says nothing about the root. Nothing is cached in the
+// registry, so the next call retries as a fresh leader. A waiter
+// that hears success
 // re-checks local completeness before trusting it (mirroring the
 // transport session singleflight): a root deleted in between loops
 // back through registration instead of being reported present. A
@@ -697,9 +704,13 @@ func (b *BlobSyncer) dispatchEnsureLed(ctx context.Context, pending []string, le
 // waitEnsureCalls waits for every waited root in pending order,
 // recording shared leader failures in failed, proven successes in
 // proven, and roots whose success did not survive the completeness
-// re-check in the returned retry list. A context end while waiting
-// stops the waits and returns the context error; the caller marks
-// the still-unproven roots cancelled.
+// re-check in the returned retry list. A leader failure caused by
+// the leader's own context ending also lands in the retry list when
+// this caller's context is still alive, so the caller loops back to
+// re-lead or re-wait instead of inheriting a foreign cancellation.
+// A context end while waiting stops the waits and returns the
+// context error; the caller marks the still-unproven roots
+// cancelled.
 func (b *BlobSyncer) waitEnsureCalls(ctx context.Context, pending []string, wait map[string]*ensureCall, failed map[string]error, proven map[string]struct{}) ([]string, error) {
 	var retry []string
 	for _, root := range pending {
@@ -712,6 +723,17 @@ func (b *BlobSyncer) waitEnsureCalls(ctx context.Context, pending []string, wait
 			return retry, ctxErr
 		}
 		if rootErr != nil {
+			// A leader-context failure (the leader's ctx ended
+			// mid-dispatch) must not fail a still-live waiter:
+			// loop back through registration so this caller can
+			// re-lead or wait on the next leader. Non-context
+			// leader failures stay shared verbatim.
+			err := ctx.Err()
+			if err == nil && isContextError(rootErr) {
+				delete(failed, root)
+				retry = append(retry, root)
+				continue
+			}
 			failed[root] = rootErr
 			continue
 		}
@@ -729,9 +751,10 @@ func (b *BlobSyncer) waitEnsureCalls(ctx context.Context, pending []string, wait
 // It returns the post-success completeness verdict, the leader's
 // shared per-root error, or a context error when the caller's own
 // context ends first (the leader keeps running for other waiters).
-// The leader error is reported verbatim, so every waiter sees the
-// same failure. Success does not itself prove the root is still
-// present, hence the isComplete re-check on the caller's context.
+// The leader error is reported verbatim for the caller to share or,
+// for a leader-context error, to retry on (see waitEnsureCalls).
+// Success does not itself prove the root is still present, hence
+// the isComplete re-check on the caller's context.
 func (b *BlobSyncer) waitEnsureResult(ctx context.Context, root string, call *ensureCall) (bool, error, error) {
 	err := ctx.Err()
 	if err != nil {
@@ -1159,13 +1182,25 @@ func (b *BlobSyncer) tickBlobsPeers(ctx context.Context, peers []blobPeer) {
 	for _, root := range discoveredWork {
 		rawCaps[root] = maxDiscoveredRawBytes
 	}
-	failed := b.fetchWantedRootsMode(tickCtx, work, peers, rawCaps)
-	if len(failed) > 0 {
-		b.logger.Warn("blob tick incomplete",
+	// Dispatch through ensureCoalesced so a tick root already in
+	// flight under an Ensure caller (or vice versa) shares one
+	// fetch instead of duplicating it. The tick context governs a
+	// tick-led dispatch; a still-live Ensure waiter loops to
+	// re-lead when the tick-led dispatch dies with its context, and
+	// a tick waiting on an Ensure-led root reports its own context
+	// error when the tick budget ends. The dead-peer set is per
+	// dispatch, so a coalesced dispatch shares the leader's set.
+	failed, waitErr := b.ensureCoalesced(tickCtx, work, peers, rawCaps)
+	if len(failed) > 0 || waitErr != nil {
+		fields := []logs.Attr{
 			logs.Int("missing", len(failed)),
 			logs.Int("wanted", len(work)),
 			logs.String("sample", missingSummary(failed)),
-		)
+		}
+		if waitErr != nil {
+			fields = append(fields, logs.Error(waitErr))
+		}
+		b.logger.Warn("blob tick incomplete", fields...)
 		return
 	}
 	b.logger.Info("blob tick ok", logs.Int("roots", len(work)))
@@ -1505,7 +1540,10 @@ func awaitWorkerStagger(ctx context.Context, worker int) error {
 // markCancelledMissing records every wanted root that no worker proved
 // complete before cancellation. Without it a cancelled dispatch returns
 // success for roots that never arrived, and the caller starts workloads
-// missing blobs.
+// missing blobs. The context error overwrites any generic missing
+// error a worker recorded after its fetch was cut short, so coalesced
+// waiters can tell a leader-context failure (retryable for a still-live
+// waiter) from a genuine per-root failure.
 func markCancelledMissing(ctx context.Context, mu *sync.Mutex, failed map[string]error, done map[string]struct{}, wanted []string) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -1514,10 +1552,7 @@ func markCancelledMissing(ctx context.Context, mu *sync.Mutex, failed map[string
 		if ok {
 			continue
 		}
-		_, ok = failed[root]
-		if !ok {
-			failed[root] = fmt.Errorf("blob %s: %w", root, ctx.Err())
-		}
+		failed[root] = fmt.Errorf("blob %s: %w", root, ctx.Err())
 	}
 }
 
@@ -1675,6 +1710,14 @@ func (b *BlobSyncer) fetchRootFromPeerMode(ctx context.Context, peer blobPeer, r
 		b.noteRawFailure(peer, root)
 	}
 	return fmt.Errorf("fetch root %s: %w", root, errors.Join(manifestErr, err))
+}
+
+// isContextError reports whether err carries a context cancellation
+// or deadline expiry. ensureCoalesced uses it to tell a leader who
+// died with its own context apart from a genuine per-root failure:
+// the former must not be shared with still-live waiters.
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // isTimeoutError reports whether err is a deadline expiry or a
@@ -2338,6 +2381,7 @@ func (b *BlobSyncer) isComplete(ctx context.Context, digest string) (bool, error
 			b.sweepVerifiedLocked(time.Now())
 		}
 		b.verified[digest] = verifiedEntry{at: time.Now(), chunks: chunks, dm: dm}
+		b.enforceVerifiedCapLocked(digest)
 	} else {
 		delete(b.verified, digest)
 	}
@@ -2352,6 +2396,38 @@ func (b *BlobSyncer) sweepVerifiedLocked(now time.Time) {
 		if now.Sub(entry.at) >= verifiedRootTTL {
 			delete(b.verified, digest)
 		}
+	}
+}
+
+// enforceVerifiedCapLocked evicts oldest-verified entries until the
+// cache is back at maxVerifiedEntries. The just-inserted entry
+// (keep) is never evicted, even when timestamps tie. The caller
+// must hold b.mu.
+func (b *BlobSyncer) enforceVerifiedCapLocked(keep string) {
+	excess := len(b.verified) - maxVerifiedEntries
+	if excess <= 0 {
+		return
+	}
+	keys := make([]string, 0, len(b.verified))
+	for digest := range b.verified {
+		keys = append(keys, digest)
+	}
+	slices.SortFunc(keys, func(a, c string) int {
+		cmp := b.verified[a].at.Compare(b.verified[c].at)
+		if cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a, c)
+	})
+	for _, digest := range keys {
+		if excess <= 0 {
+			break
+		}
+		if digest == keep {
+			continue
+		}
+		delete(b.verified, digest)
+		excess--
 	}
 }
 
