@@ -399,7 +399,7 @@ func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (
 		return sdk.FileRef{}, fmt.Errorf("file %q is not a regular file", local)
 	}
 	if info.Size() > registry.MaxBlobBytes {
-		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, info.Size(), registry.MaxBlobBytes)
+		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, info.Size(), int64(registry.MaxBlobBytes))
 	}
 	// O_NONBLOCK keeps a FIFO swapped in after the stat from blocking
 	// the open; the handle stat below still rejects anything that is
@@ -419,14 +419,14 @@ func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (
 		return sdk.FileRef{}, fmt.Errorf("file %q is not a regular file", local)
 	}
 	if info.Size() > registry.MaxBlobBytes {
-		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, info.Size(), registry.MaxBlobBytes)
+		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, info.Size(), int64(registry.MaxBlobBytes))
 	}
 	content, err := io.ReadAll(io.LimitReader(f, registry.MaxBlobBytes+1))
 	if err != nil {
 		return sdk.FileRef{}, fmt.Errorf("read file %q: %w", local, err)
 	}
 	if int64(len(content)) > registry.MaxBlobBytes {
-		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, len(content), registry.MaxBlobBytes)
+		return sdk.FileRef{}, fmt.Errorf("file %q is %d bytes, over the %d-byte registry blob cap", local, len(content), int64(registry.MaxBlobBytes))
 	}
 	digest, err := artifacts.Push(ctx, content)
 	if err != nil {
