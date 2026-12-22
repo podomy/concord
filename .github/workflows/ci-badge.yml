@@ -36,8 +36,12 @@ jobs:
 
       - name: Commit icon on change
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Commit as the maintainer identity: GitHub builds the
+          # Contributors list from raw author emails and ignores
+          # .mailmap, so bot-authored badge commits would keep
+          # adding github-actions[bot] as a contributor.
+          git config user.name "Neil Talap"
+          git config user.email "contact@neiltalap.com"
           if git diff --quiet -- assets/ci-status.svg; then
             exit 0
           fi
