@@ -1,0 +1,8 @@
+.git
+dist
+.temp
+.history
+coverage.out
+*.prof
+*.test
+/concord
