@@ -1,0 +1,7 @@
+# Blacksmith runner labels used across the workflows. Declared here so
+# actionlint accepts them instead of reporting unknown-label errors.
+self-hosted-runner:
+  labels:
+    - blacksmith-2vcpu-ubuntu-2604
+    - blacksmith-4vcpu-ubuntu-2604
+    - blacksmith-16vcpu-ubuntu-2604
