@@ -1,0 +1,7 @@
+# Canonical author mapping (gitmailmap(5)). GitHub honors this file
+# in the Contributors graph, blame, and PR commit lists, so bot
+# commits land on the maintainer identity instead of showing up as
+# separate contributors. Format: Canonical <canonical@email> <old@email>
+Neil Talap <contact@neiltalap.com> <41898282+github-actions[bot]@users.noreply.github.com>
+Neil Talap <contact@neiltalap.com> <157653362+blacksmith-sh[bot]@users.noreply.github.com>
+Neil Talap <contact@neiltalap.com> <khair_talap@outlook.com>
