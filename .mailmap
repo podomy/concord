@@ -1,9 +1,0 @@
-# Canonical author mapping (gitmailmap(5)) for local git tooling
-# (log/shortlog/blame) only. GitHub does NOT honor .mailmap anywhere
-# (contributor lists included; see github/community discussion
-# #212676), so this file cannot hide bot authors on GitHub: the
-# badge workflow commits as the maintainer identity instead.
-# Format: Canonical <canonical@email> <old@email>
-Neil Talap <contact@neiltalap.com> <41898282+github-actions[bot]@users.noreply.github.com>
-Neil Talap <contact@neiltalap.com> <157653362+blacksmith-sh[bot]@users.noreply.github.com>
-Neil Talap <contact@neiltalap.com> <khair_talap@outlook.com>
