@@ -2411,10 +2411,16 @@ func TestSubscribeOnRecordsDowngradedGrant(t *testing.T) {
 	t.Parallel()
 
 	client, server := net.Pipe()
+	// peerDone joins the peer goroutine in the server-close defer
+	// (runs last) so it cannot log via t after the test returns.
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := server.Close(); err != nil {
 			t.Logf("server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 	defer func() {
 		if err := client.Close(); err != nil {
@@ -2424,7 +2430,10 @@ func TestSubscribeOnRecordsDowngradedGrant(t *testing.T) {
 
 	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 2})
 
-	go serveGrantOnce(t, server, 0x01)
+	go func() {
+		defer close(peerDone)
+		serveGrantOnce(t, server, 0x01)
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2454,10 +2463,16 @@ func TestSubscribeOnGrantAboveRequestedDropsFilter(t *testing.T) {
 	t.Parallel()
 
 	client, server := net.Pipe()
+	// peerDone joins the peer goroutine in the server-close defer
+	// (runs last) so it cannot log via t after the test returns.
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := server.Close(); err != nil {
 			t.Logf("server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 	defer func() {
 		if err := client.Close(); err != nil {
@@ -2467,7 +2482,10 @@ func TestSubscribeOnGrantAboveRequestedDropsFilter(t *testing.T) {
 
 	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 1})
 
-	go serveGrantOnce(t, server, 0x02)
+	go func() {
+		defer close(peerDone)
+		serveGrantOnce(t, server, 0x02)
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2495,10 +2513,16 @@ func TestResubscribeAllRecordsGrantInSnapshot(t *testing.T) {
 	t.Parallel()
 
 	client, server := net.Pipe()
+	// peerDone joins the peer goroutine in the server-close defer
+	// (runs last) so it cannot log via t after the test returns.
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := server.Close(); err != nil {
 			t.Logf("server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 	defer func() {
 		if err := client.Close(); err != nil {
@@ -2508,7 +2532,10 @@ func TestResubscribeAllRecordsGrantInSnapshot(t *testing.T) {
 
 	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 2})
 
-	go serveGrantOnce(t, server, 0x01)
+	go func() {
+		defer close(peerDone)
+		serveGrantOnce(t, server, 0x01)
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2532,10 +2559,16 @@ func TestResubscribeAllGrantAboveRequestedContinues(t *testing.T) {
 	t.Parallel()
 
 	client, server := net.Pipe()
+	// peerDone joins the peer goroutine in the server-close defer
+	// (runs last) so it cannot log via t after the test returns.
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := server.Close(); err != nil {
 			t.Logf("server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 	defer func() {
 		if err := client.Close(); err != nil {
@@ -2545,7 +2578,10 @@ func TestResubscribeAllGrantAboveRequestedContinues(t *testing.T) {
 
 	conn := newSubscribeOnConn(map[string]byte{"concord/0/rt/#": 1})
 
-	go serveGrantOnce(t, server, 0x02)
+	go func() {
+		defer close(peerDone)
+		serveGrantOnce(t, server, 0x02)
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2589,7 +2625,10 @@ func newPipeResumeConn(oldClient net.Conn) *netConn {
 }
 
 // serveResumeSubscribePeer reads one SUBSCRIBE on server, runs
-// the given mid-wait writes, then acks the subscribe.
+// the given mid-wait writes, then acks the subscribe. Callers must
+// join the goroutine before returning (close the conn, then wait):
+// a blocked pipe op only unblocks at close, and logging via t
+// after the test returns races tRunner cleanup.
 func serveResumeSubscribePeer(t *testing.T, server net.Conn, midWrites [][]byte) {
 	t.Helper()
 
@@ -2623,6 +2662,13 @@ func TestResumeFatalDisconnectMidSubscribe(t *testing.T) {
 	oldClient, oldServer := net.Pipe()
 	newClient, newServer := net.Pipe()
 
+	// peerDone joins the peer goroutine in the defer below: its
+	// SUBACK write stays blocked on the pipe (resume aborts on the
+	// fatal DISCONNECT and never reads it), so it only unblocks when
+	// the deferred closes run, and logging via t after the test
+	// returns races tRunner cleanup.
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := oldServer.Close(); err != nil {
 			t.Logf("old server close: %v", err)
@@ -2631,13 +2677,18 @@ func TestResumeFatalDisconnectMidSubscribe(t *testing.T) {
 		if err := newServer.Close(); err != nil {
 			t.Logf("new server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 
 	conn := newPipeResumeConn(oldClient)
 
 	fatal := []byte{packetDisconnect << 4, 0x02, 0x87, 0x00}
 
-	go serveResumeSubscribePeer(t, newServer, [][]byte{fatal})
+	go func() {
+		defer close(peerDone)
+		serveResumeSubscribePeer(t, newServer, [][]byte{fatal})
+	}()
 
 	err := conn.resume(context.Background(), newClient)
 	if !errors.Is(err, errBrokerDisconnect) {
@@ -2676,6 +2727,11 @@ func TestResumeNonFatalDisconnectMidSubscribeIgnored(t *testing.T) {
 	oldClient, oldServer := net.Pipe()
 	newClient, newServer := net.Pipe()
 
+	// peerDone joins the peer goroutine in the defer below so it
+	// cannot log via t after the test returns (see the fatal
+	// variant for the blocked-write shape).
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := oldServer.Close(); err != nil {
 			t.Logf("old server close: %v", err)
@@ -2684,13 +2740,18 @@ func TestResumeNonFatalDisconnectMidSubscribeIgnored(t *testing.T) {
 		if err := newServer.Close(); err != nil {
 			t.Logf("new server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 
 	conn := newPipeResumeConn(oldClient)
 
 	normal := []byte{packetDisconnect << 4, 0x02, 0x00, 0x00}
 
-	go serveResumeSubscribePeer(t, newServer, [][]byte{normal})
+	go func() {
+		defer close(peerDone)
+		serveResumeSubscribePeer(t, newServer, [][]byte{normal})
+	}()
 
 	if err := conn.resume(context.Background(), newClient); err != nil {
 		t.Fatalf("resume after non-fatal mid-wait DISCONNECT: %v", err)
@@ -2785,6 +2846,11 @@ func TestResumeFatalAtSwapDiscardsBufferedPublish(t *testing.T) {
 	oldClient, oldServer := net.Pipe()
 	newClient, newServer := net.Pipe()
 
+	// peerDone joins the peer goroutine in the defer below so it
+	// cannot log via t after the test returns (its final replay
+	// read only unblocks at conn close).
+	peerDone := make(chan struct{})
+
 	defer func() {
 		if err := oldServer.Close(); err != nil {
 			t.Logf("old server close: %v", err)
@@ -2793,6 +2859,8 @@ func TestResumeFatalAtSwapDiscardsBufferedPublish(t *testing.T) {
 		if err := newServer.Close(); err != nil {
 			t.Logf("new server close: %v", err)
 		}
+
+		<-peerDone
 	}()
 
 	conn := newPipeResumeConn(oldClient)
@@ -2816,7 +2884,10 @@ func TestResumeFatalAtSwapDiscardsBufferedPublish(t *testing.T) {
 	subAckSent := make(chan struct{})
 	replayGate := make(chan struct{})
 
-	go serveSwapFatalPeer(t, newServer, heldPublish, subAckSent, replayGate)
+	go func() {
+		defer close(peerDone)
+		serveSwapFatalPeer(t, newServer, heldPublish, subAckSent, replayGate)
+	}()
 
 	resumeErr := make(chan error, 1)
 
