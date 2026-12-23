@@ -58,17 +58,16 @@ Measured head to head against k8s and Nomad on the same host and kernel, 40 cold
 <p align="center"><img src="assets/benchmarks/headline-latencies.svg" alt="Bar chart: cold submit-to-exec p50 in milliseconds on the left, kill last-resume time on a log scale on the right. Concord leads on cold start; kill bars are comparable for Concord and Nomad while k8s hit the 180 second window cap." width="640"></p>
 <p align="center"><em>Headline latencies. Single runs on the same host and kernel, 40 cold units each. See <a href="https://podomy.com/">podomy.com</a>.</em></p>
 
-<p align="center"><img src="assets/benchmarks/control-plane-cost.svg" alt="Bar chart: control-plane RSS in megabytes on the left and CPU-seconds per cold unit on the right. Concord is smallest on RSS; Nomad is smallest on CPU per cold unit; k8s is largest by an order of magnitude on RSS." width="640"></p>
-<p align="center"><em>Control-plane cost: footprint RSS (left) and CPU-seconds per cold unit (right). Methods differ per system. Single runs on the same host and kernel, 40 cold units each (<a href="https://podomy.com/">see podomy.com</a>).</em></p>
+<p align="center"><img src="assets/benchmarks/control-plane-cost.svg" alt="Bar chart: CPU-seconds per cold unit for the control plane. Nomad is smallest; Concord is next; k8s is largest." width="640"></p>
+<p align="center"><em>Control-plane cost: CPU-seconds per cold unit. Methods differ per system. Single runs on the same host and kernel, 40 cold units each (<a href="https://podomy.com/">see podomy.com</a>).</em></p>
 
 | Metric | Concord | k8s | Nomad |
 | :---: | :---: | :---: | :---: |
 | Cold exec p50 | 298 ms | 1,293 ms | 1,873 ms |
 | Kill last resume | 2,721 ms | 180,000 ms (window cap) | 1,961 ms |
-| Control-plane RSS | 124 MB | 2,071.8 MB | 404 MB |
 | CPU per cold unit | 0.129 s | 0.542 s | 0.1 s |
 
-Caveats, plainly: **single runs vary**, so medians over repetitions are the showable form. **Kill numbers mean different things per system:** Nomad's reschedule had already happened during the preceding blackout, so its headline measures **continuity**, and **k8s did not reconverge in this run**. **Memory and CPU are not measured the same way:** Concord has no separate control-plane processes to add, since each node's daemon is its control plane and workload deployer, so **daemon RSS is the whole stack per node**; Nomad is server plus agents, and k8s is the controller tree including pods. (124 MB is during the 40-unit cold run; the idle daemon alone measures around 24 MB.) See [podomy.com](https://podomy.com/).
+Caveats, plainly: **single runs vary**, so medians over repetitions are the showable form. **Kill numbers mean different things per system:** Nomad's reschedule had already happened during the preceding blackout, so its headline measures **continuity**, and **k8s did not reconverge in this run**. **CPU is not measured the same way per system:** Concord has no separate control-plane processes to add, since each node's daemon is its control plane and workload deployer; Nomad is server plus agents, and k8s is the controller tree including pods. See [podomy.com](https://podomy.com/).
 
 ## Docs and SDK
 
