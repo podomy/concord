@@ -174,8 +174,8 @@ func recordLostPeers(
 // its journal line dedups; views still re-apply on that retry, and
 // the observer is a passive history cache, not an audit log.
 func deterministicPeerEventID(localNodeID uuid.UUID, eventType string, peer Node) uuid.UUID {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%s",
-		localNodeID.String(), eventType, peer.ID.String(), peer.Address.String(), string(peer.State))))
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s|%s|%s|%s|%s",
+		localNodeID.String(), eventType, peer.ID.String(), peer.Address.String(), string(peer.State)))
 	id := uuid.UUID(sum[:16])
 	// Stamp version/variant bits so the ID reads as a name-based
 	// UUID rather than an arbitrary truncation.

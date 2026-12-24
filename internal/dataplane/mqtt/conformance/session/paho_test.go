@@ -153,7 +153,7 @@ func scriptFlowControlNoReceiveMaximum(bc *brokerConn, propsLens chan<- uint32, 
 	}
 
 	for _, id := range []uint16{11, 12, 13} {
-		frame := publishPacket("conf/rt/flow", id, 1, []byte(fmt.Sprintf("flow-%d", id)))
+		frame := publishPacket("conf/rt/flow", id, 1, fmt.Appendf(nil, "flow-%d", id))
 
 		if err := bc.writePacket(frame); err != nil {
 			return err
