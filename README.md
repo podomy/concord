@@ -14,6 +14,8 @@
 
 <p align="center"><strong>Kubernetes and Nomad, but much lighter, resilient, and without a separate control plane.</strong></p>
 
+<p align="center">(Free: non-production use, plus production up to 10 nodes)</p>
+
 ## How it differs
 
 Concord is a **distributed workload orchestrator** built around one idea: **no control plane**.
