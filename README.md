@@ -80,7 +80,7 @@ The SDK lives in [podomy/concord-sdk](https://github.com/podomy/concord-sdk), li
 
 ## Contributing
 
-Concord takes no pull requests or GitHub Issues. Propose first, patch second, both by email to [contact@podomy.com](mailto:contact@podomy.com): an RFC describing the problem, then a `git format-patch` series.
+Concord welcomes pull requests and GitHub Issues. Open an issue to report a bug or propose work, and a pull request to propose a patch. For larger changes, discuss the approach in an issue first. See [CONTRIBUTING](/CONTRIBUTING) for build, verify, and review expectations.
 
 ## License
 
