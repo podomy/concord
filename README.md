@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/condor-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/condor-light.png">
-    <img src="assets/condor-light.png" alt="Concord" width="20%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/condor-dark-5bf81ff8.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/condor-light-9f697c05.png">
+    <img src="assets/condor-light-9f697c05.png" alt="Concord" width="20%">
   </picture>
 </p>
 
