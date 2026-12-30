@@ -19,6 +19,23 @@ Debug is verbose by design: every process start and every destroy
 logs its initiation. Run it when
 diagnosing, never in production.
 
+Config Directory
+  # Start with an explicit config root (certs, gossip secret, socket, state)
+  concord --config-dir /etc/concord
+
+Resolution order: --config-dir flag (daemon only; an explicit
+empty value forces the default and ignores the sources below),
+then the CONCORD_CONFIG_DIR environment variable, then a
+CONCORD_CONFIG_DIR entry in a `.env` file in the working
+directory (loaded by both daemon and CLI; under root the .env
+must be root-owned and not group/world-writable), then the
+default user config dir (~/.config/concord, honoring
+XDG_CONFIG_HOME). An empty CONCORD_CONFIG_DIR counts as unset
+and falls through to .env/default. Client commands take no
+--config-dir flag;
+they find the socket through the same env/.env/default
+resolution, so run daemon and CLI with the same resolution.
+
 Serve as a Rendezvous Anchor
   # Mark this node as an anchor in config.json, then start
   concord --anchor

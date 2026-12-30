@@ -65,13 +65,18 @@ func validateCommand(arg []string) error {
 }
 
 // command builds the exec.Cmd for arg and fails fast on an empty arg.
+// The environment pins CONCORD_CONFIG_DIR empty so a developer's
+// ambient demo export cannot redirect config paths inside tests
+// that set XDG_CONFIG_HOME (empty counts as unset in configdir).
 func command(ctx context.Context, name string, arg ...string) *exec.Cmd {
 	err := validateCommand(arg)
 	if err != nil {
 		log.Fatalf("%s: %v", name, err)
 	}
 	// #nosec G204 - check runs fixed commands from the repo, not user input.
-	return exec.CommandContext(ctx, arg[0], arg[1:]...)
+	cmd := exec.CommandContext(ctx, arg[0], arg[1:]...)
+	cmd.Env = append(os.Environ(), "CONCORD_CONFIG_DIR=")
+	return cmd
 }
 
 // run executes arg with stdout and stderr attached, failing the gate on error.

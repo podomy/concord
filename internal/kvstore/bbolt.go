@@ -11,6 +11,8 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/podomy/concord/internal/configdir"
 )
 
 // openTimeout bounds how long bolt.Open waits for the file lock before
@@ -37,12 +39,12 @@ type KVStore struct {
 
 // openDB opens or creates the bbolt database at the auto-determined path.
 func openDB() (*bolt.DB, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return nil, fmt.Errorf("get user config directory: %w", err)
 	}
 
-	appDir := filepath.Join(dir, "concord")
+	appDir := root
 	err = os.MkdirAll(appDir, 0o700)
 	if err != nil {
 		return nil, fmt.Errorf("create config directory: %w", err)

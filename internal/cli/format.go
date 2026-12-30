@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	sdk "github.com/podomy/concord-sdk"
+	"github.com/podomy/concord/internal/configdir"
 )
 
 var (
@@ -34,7 +35,11 @@ var (
 // dialIPCClient connects to the Concord daemon IPC socket via the SDK.
 // It returns an initialized sdk.Client and a cleanup function that callers should defer.
 func dialIPCClient() (sdk.Client, func(), error) {
-	client, err := sdk.Dial()
+	socketPath, err := configdir.SocketPath()
+	if err != nil {
+		return nil, nil, fmt.Errorf("get concord config dir: %w", err)
+	}
+	client, err := sdk.Dial(socketPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect to concord daemon: %w", err)
 	}

@@ -10,7 +10,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/clock"
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/geo"
 )
 
@@ -454,12 +454,12 @@ func readMeminfo() (meminfoValues, error) {
 // the concord config directory as 0-100. That disk holds the journal,
 // bbolt, registry, and images, so it is the one that must never fill.
 func readDiskPercent() (uint8, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return 0, fmt.Errorf("get user config directory: %w", err)
 	}
 	var stat syscall.Statfs_t
-	serr := syscall.Statfs(filepath.Join(dir, "concord"), &stat)
+	serr := syscall.Statfs(root, &stat)
 	if serr != nil {
 		return 0, fmt.Errorf("statfs: %w", serr)
 	}

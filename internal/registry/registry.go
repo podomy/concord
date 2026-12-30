@@ -6,7 +6,7 @@
 // Each Concord node serves file artifacts
 // from localhost so workloads pull without external network access.
 // Content is content addressed by sha256 digest in a blob store under
-// ~/.config/concord/zot/blobs (historic name kept for data compat).
+// the config root zot/blobs (historic name kept for data compat).
 // Peer sync lives in peersync; this package only serves the local HTTP
 // surface.
 // Wire stays monolithic OCI for compat: HEAD and GET blobs, POST
@@ -46,6 +46,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/blob"
@@ -152,11 +153,11 @@ type Registry struct {
 
 // rootDirPath returns the on-disk storage directory for the local registry.
 func rootDirPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
-	return filepath.Join(dir, "concord", "zot"), nil
+	return filepath.Join(root, "zot"), nil
 }
 
 // New creates a new Registry backed by a blob store under the shared

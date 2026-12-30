@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/journal"
 )
 
@@ -50,12 +51,12 @@ func newJournalReader(file *os.File) *bufio.Reader {
 
 // getJournalPath returns the auto-determined path for the local journal file.
 func getJournalPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
 
-	appDir := filepath.Join(dir, "concord")
+	appDir := root
 	err = os.MkdirAll(appDir, 0o700)
 	if err != nil {
 		return "", fmt.Errorf("create config directory: %w", err)

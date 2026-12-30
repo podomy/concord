@@ -26,6 +26,7 @@ import (
 	"github.com/hashicorp/memberlist"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/geo"
@@ -458,12 +459,12 @@ func sampleCapacity() (float64, uint64, error) {
 // mode 0600 or stricter: fail closed on group or other access, matching
 // ca.key handling in certs.
 func loadGossipKey() ([]byte, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return nil, fmt.Errorf("user config dir: %w", err)
 	}
 
-	keyPath := filepath.Join(dir, "concord", "memberservice", "secret.key")
+	keyPath := filepath.Join(root, "memberservice", "secret.key")
 	info, err := os.Stat(keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat gossip key %s: %w", keyPath, err)

@@ -17,6 +17,11 @@ type daemonFlags struct {
 	anchor bool
 	// logLevel selects the daemon log verbosity.
 	logLevel string
+	// configDir overrides the config root directory resolution
+	// (see internal/configdir). Explicit empty forces the default root, ignoring env and .env.
+	configDir string
+	// configDirSet marks --config-dir explicitly given.
+	configDirSet bool
 	// mqttBroker provisions the MQTT broker URL for dataplane
 	// discovery in node config. Empty leaves the MQTT source off.
 	mqttBroker string
@@ -61,6 +66,7 @@ func parseDaemonFlags(args []string) (daemonFlags, error) {
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&flags.anchor, "anchor", false, "Serve as a rendezvous anchor")
 	fs.StringVar(&flags.logLevel, "log-level", "info", "Log verbosity: debug, info, warn, or error")
+	fs.StringVar(&flags.configDir, "config-dir", "", "Config root directory (certs, gossip secret, socket, state); overrides CONCORD_CONFIG_DIR, cwd .env, and the default user config dir; explicit empty forces the default")
 	fs.StringVar(&flags.mqttBroker, "mqtt-broker", "", "MQTT broker URL for dataplane discovery (empty leaves the MQTT source off)")
 	fs.StringVar(&flags.ddsSecurity.CertPath, "dds-security-cert", "", "Secure DDS discovery-plane identity certificate path (provision all --dds-security-* paths together)")
 	fs.StringVar(&flags.ddsSecurity.KeyPath, "dds-security-key", "", "Secure DDS discovery-plane identity private key path")
@@ -93,6 +99,8 @@ func parseDaemonFlags(args []string) (daemonFlags, error) {
 // absent flag (leave the stored field alone).
 func markDaemonFlagVisited(flags *daemonFlags, name string) {
 	switch name {
+	case "config-dir":
+		flags.configDirSet = true
 	case "mqtt-broker":
 		flags.mqttBrokerSet = true
 	case "dds-security-cert":

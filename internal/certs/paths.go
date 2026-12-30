@@ -3,12 +3,12 @@
 
 // Package certs manages on-disk CA material for Concord nodes.
 //
-// Same UserConfigDir/concord layout as node config, under concord/certs/:
+// Same configdir layout as node config, under <config-root>/certs/:
 //
 // ca.crt  - fleet trust anchor (operator-provided; required before start).
 // ca.key  - CA private key (operator-provided; used only to sign node parcels).
 //
-// Node identity lives in the Noise static key under concord/noise/, not here.
+// Node identity lives in the Noise static key under <config-root>/noise/, not here.
 // Normal bootstrap never creates a CA. The operator supplies ca.crt and ca.key
 // (factory, flash drive, etc.). Ensure only checks their presence. WriteCA is
 // for provisioning tools, not the running node.
@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/podomy/concord/internal/configdir"
 )
 
 const (
@@ -37,14 +39,14 @@ type Paths struct {
 }
 
 // Dir returns the auto-determined directory for Concord TLS material
-// (~/.config/concord/certs). The directory is created if missing (mode 0700).
+// (see internal/configdir). The directory is created if missing (mode 0700).
 func Dir() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
 
-	certsDir := filepath.Join(dir, "concord", "certs")
+	certsDir := filepath.Join(root, "certs")
 	err = os.MkdirAll(certsDir, 0o700)
 	if err != nil {
 		return "", fmt.Errorf("create certs directory: %w", err)

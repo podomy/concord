@@ -16,6 +16,8 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
+
+	"github.com/podomy/concord/internal/configdir"
 )
 
 // JSONL is an append-only journal file with one JSON event per line.
@@ -396,12 +398,12 @@ func openJSONLAt(path string) (*JSONL, error) {
 
 // getJournalPath returns the auto-determined path for the local journal file.
 func getJournalPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
 
-	appDir := filepath.Join(dir, "concord")
+	appDir := root
 	err = os.MkdirAll(appDir, 0o700)
 	if err != nil {
 		return "", fmt.Errorf("create node config directory: %w", err)
@@ -412,12 +414,12 @@ func getJournalPath() (string, error) {
 
 // TestGetJournalPath returns the auto-determined path for the local journal file.
 func TestGetJournalPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
 
-	appDir := filepath.Join(dir, "concord")
+	appDir := root
 	err = os.MkdirAll(appDir, 0o700)
 	if err != nil {
 		return "", fmt.Errorf("create node config directory: %w", err)

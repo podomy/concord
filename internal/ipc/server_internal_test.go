@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/podomy/concord/internal/configdir"
 )
 
 // timeoutProbeError is a net timeout error that is neither a context
@@ -85,6 +87,28 @@ func TestCheckStaleSocketCancelledPreservesLive(t *testing.T) {
 		t.Fatalf("live socket no longer connectable after cancelled check: %v", err)
 	}
 	_ = conn.Close() //nolint:errcheck // probe connection, nothing sent
+}
+
+// The default socket path follows the configdir override tier
+// (CONCORD_CONFIG_DIR), matching configdir.SocketPath exactly:
+// daemon and CLI share that helper, so they cannot disagree.
+func TestResolveSocketPathUsesConfigDirOverride(t *testing.T) {
+	configdir.Clear()
+	t.Cleanup(configdir.Clear)
+	root := t.TempDir()
+	t.Setenv(configdir.EnvVar, root)
+
+	want, err := configdir.SocketPath()
+	if err != nil {
+		t.Fatalf("SocketPath: %v", err)
+	}
+	got, err := resolveSocketPath("")
+	if err != nil {
+		t.Fatalf("resolveSocketPath: %v", err)
+	}
+	if got != want {
+		t.Fatalf("resolveSocketPath(\"\") = %q, want SocketPath %q", got, want)
+	}
 }
 
 // A socket file left by a dead listener is refused, classified stale,

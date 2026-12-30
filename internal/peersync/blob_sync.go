@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/blob"
@@ -2161,7 +2162,7 @@ func (b *BlobSyncer) SetStageDir(dir string) {
 // on a different volume than the store). Resolution order: an
 // explicit SetStageDir, then a store exposing Dir() string, then
 // the production registry store path
-// (UserConfigDir/concord/zot/blobs, mirroring registry.New; the
+// (configdir/zot/blobs, mirroring registry.New; the
 // blob.Store type exposes no dir accessor, so peersync mirrors
 // the known production layout). Empty means the OS temp dir.
 func (b *BlobSyncer) stageRoot() string {
@@ -2178,11 +2179,11 @@ func (b *BlobSyncer) stageRoot() string {
 			return dir
 		}
 	}
-	dir, err := os.UserConfigDir()
-	if err != nil || dir == "" {
+	root, err := configdir.Dir()
+	if err != nil || root == "" {
 		return ""
 	}
-	return filepath.Join(dir, "concord", "zot", "blobs")
+	return filepath.Join(root, "zot", "blobs")
 }
 
 // sweepStaleStageDirs removes concord-blob-stage-* directories

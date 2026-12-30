@@ -22,6 +22,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord/internal/peerdiscovery"
@@ -67,19 +68,19 @@ func isConcordWGName(name string) bool {
 	return true
 }
 
-// EnsureWGKeys reads or generates persistent WireGuard keys under ~/.config/concord/wireguard/wg.key.
+// EnsureWGKeys reads or generates persistent WireGuard keys under the config root wireguard/wg.key.
 //
 // A present key file must be mode 0600 or stricter: fail closed on group or
 // other access, matching gossip key and ca.key handling. A corrupt file
 // fails closed and is left in place, never regenerated: overwriting would
 // silently break pins and the WG mesh. Only a missing file generates a key.
 func EnsureWGKeys() (Key, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return Key{}, fmt.Errorf("get user config dir: %w", err)
 	}
 
-	wgDir := filepath.Join(dir, "concord", "wireguard")
+	wgDir := filepath.Join(root, "wireguard")
 	err = os.MkdirAll(wgDir, 0o700)
 	if err != nil {
 		return Key{}, fmt.Errorf("create wireguard dir: %w", err)

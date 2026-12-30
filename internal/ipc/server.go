@@ -19,7 +19,7 @@ import (
 
 	"github.com/podomy/concord/internal/logs"
 
-	sdk "github.com/podomy/concord-sdk"
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/journal"
 	"github.com/podomy/concord/internal/journalview"
 	"github.com/podomy/concord/internal/node"
@@ -162,11 +162,11 @@ func isStaleSocketProbeError(err error) bool {
 // sun_path length so overlong XDG homes fail here, not in listen.
 func resolveSocketPath(socketPath string) (string, error) {
 	if socketPath == "" {
-		defaultPath, err := sdk.DefaultSocketPath()
+		var err error
+		socketPath, err = configdir.SocketPath()
 		if err != nil {
 			return "", fmt.Errorf("resolve default socket path: %w", err)
 		}
-		socketPath = defaultPath
 	}
 	if len(socketPath) >= 108 {
 		return "", fmt.Errorf("socket path too long (%d bytes): unix limit is 107: %s", len(socketPath), socketPath)
@@ -175,7 +175,7 @@ func resolveSocketPath(socketPath string) (string, error) {
 }
 
 // Start opens the Unix domain socket at socketPath and begins serving incoming IPC requests:
-// 1. Resolves default socket path (~/.config/concord/concord.sock) if none provided.
+// 1. Resolves default socket path (configdir/concord.sock) if none provided.
 // 2. Creates parent directories with 0700 permissions.
 // 3. Cleans up any stale socket files from prior process runs.
 // 4. Binds listener and restricts socket permissions to owner-only (0600).

@@ -87,6 +87,30 @@ func TestParseDaemonFlagsForms(t *testing.T) {
 	}
 }
 
+// --config-dir (space and equals forms) records its value and the
+// set bit; absent leaves both unset, explicit empty is set-but-empty
+// (force the default root, ignoring env/.env at startup).
+func TestParseDaemonFlagsConfigDir(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		args    []string
+		want    string
+		wantSet bool
+	}{
+		{nil, "", false},
+		{[]string{"--config-dir", "/demo/concord"}, "/demo/concord", true},
+		{[]string{"--config-dir=/demo/concord"}, "/demo/concord", true},
+		{[]string{"--config-dir", ""}, "", true},
+		{[]string{"--config-dir="}, "", true},
+	} {
+		got := mustParseDaemonFlags(t, tc.args)
+		if got.configDir != tc.want || got.configDirSet != tc.wantSet {
+			t.Fatalf("args %v = dir %q set %v, want dir %q set %v", tc.args, got.configDir, got.configDirSet, tc.want, tc.wantSet)
+		}
+	}
+}
+
 // --mqtt-broker provisions the MQTT broker URL and defaults to empty,
 // which leaves the MQTT discovery source off. Explicitly given (even
 // empty) is tracked separately so --mqtt-broker "" can clear a

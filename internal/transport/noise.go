@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/podomy/concord/internal/configdir"
 )
 
 // noiseDirName is the config subdirectory holding Noise identity material.
@@ -46,7 +48,7 @@ type StaticKey struct {
 }
 
 // EnsureStaticKey loads or generates the Noise static key under
-// <config>/concord/noise/secret.key.
+// <config-root>/noise/secret.key.
 //
 // The file holds 32 raw bytes (mode 0600). A present file must be mode 0600
 // or stricter: fail closed on group or other access, matching gossip key
@@ -132,12 +134,12 @@ func ensureNoiseDir() error {
 
 // noiseDir returns the on-disk directory for Noise identity material.
 func noiseDir() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config dir: %w", err)
 	}
 
-	return filepath.Join(dir, "concord", noiseDirName), nil
+	return filepath.Join(root, noiseDirName), nil
 }
 
 // noiseKeyPath returns the on-disk location of the Noise static key.

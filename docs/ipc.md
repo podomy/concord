@@ -9,8 +9,10 @@ contract.
 
 Connecting
 
-Socket: ~/.config/concord/concord.sock ($XDG_CONFIG_HOME overrides
-the base dir), owner-only (0600), local machine only.
+Socket: `<config-root>/concord.sock` (default
+~/.config/concord/concord.sock; --config-dir /
+CONCORD_CONFIG_DIR / cwd .env resolution as in
+docs/deployment.md), owner-only (0600), local machine only.
 
 Authorization
 
@@ -25,7 +27,7 @@ filesystem permissions, exactly one mechanism, enforced by the kernel.
 On multi-user hosts, whoever shares the owner's groups shares the
 fleet. Plan access accordingly.
 
-  SOCK="$HOME/.config/concord/concord.sock"
+  SOCK="${XDG_CONFIG_HOME:-$HOME/.config}/concord/concord.sock"  # default tier; see config-dir resolution above
 
   # List workloads
   curl -s --unix-socket "$SOCK" http://localhost/v1/workloads | jq .
@@ -39,7 +41,7 @@ Python (standard library only):
 
   import json, os, socket
 
-  SOCK = f"{os.environ['HOME']}/.config/concord/concord.sock"
+  SOCK = f"{os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')}/concord/concord.sock"  # default tier
 
   def ipc(method, path, body=None):
       s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

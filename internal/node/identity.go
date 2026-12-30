@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/geo"
 )
 
@@ -191,12 +192,12 @@ var nodeConfigMu sync.Mutex
 
 // getNodeConfigPath returns the auto-determined path for the local node config.
 func getNodeConfigPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
 
-	appDir := filepath.Join(dir, "concord")
+	appDir := root
 	err = os.MkdirAll(appDir, 0o700)
 	if err != nil {
 		return "", fmt.Errorf("create node config directory: %w", err)

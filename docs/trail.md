@@ -57,7 +57,7 @@ so the file always holds everything the ring does and more.
   minimum step 720 points cover 7.2km of roam; at real roam steps (100m+)
   they cover far more. Time span is unbounded; memory is flat forever.
   Ephemeral: rebuilt fresh on every boot.
-* File (~/.config/concord/track.jsonl, internal/node/track.go): one
+* File (<config-root>/track.jsonl, internal/node/track.go): one
   JSON line per gated point ({"At":"...","Lat":47.6,"Lon":8.9}),
   fsynced per append, never truncated or rotated by the daemon.
   Rotation and archival are operator-owned, same as journal.jsonl.

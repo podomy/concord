@@ -2,7 +2,7 @@
 
 Staged-binary workloads (every Image that is not a manifest digest) run as
 host processes from staged files. The reconciler stages spec file artifacts
-under $XDG_CONFIG_HOME/concord/stages/<workload-id> via proc.StageFiles and
+under <config-root>/stages/<workload-id> via proc.StageFiles and
 runs the selected binary as a host process via internal/proc. For those
 workloads there is no container bundle, no device-node provisioning, and no
 nodev placement rule: the binary runs with the daemon's UID, on host ports,

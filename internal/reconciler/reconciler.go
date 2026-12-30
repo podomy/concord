@@ -31,6 +31,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/podomy/concord/internal/blob"
+	"github.com/podomy/concord/internal/configdir"
 	"github.com/podomy/concord/internal/logs"
 
 	"github.com/podomy/concord-sdk/fileart"
@@ -2233,12 +2234,12 @@ func recordInstanceEvent(
 
 // stageDirPath returns the staging directory path for a given spec ID.
 func stageDirPath(specID uuid.UUID) (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config dir: %w", err)
 	}
 
-	return filepath.Join(dir, "concord", "stages", specID.String()), nil
+	return filepath.Join(root, "stages", specID.String()), nil
 }
 
 // backOff computes an exponential backoff duration based on restart

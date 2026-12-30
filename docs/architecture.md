@@ -14,7 +14,7 @@ Data Flow Diagrams
        │     (JSON Workload Spec)
        ▼
   Unix IPC Server
-  (~/.config/concord/concord.sock)
+  (<config-root>/concord.sock)
        │
        │ (2) Record "workload.spec"
        │     Event
@@ -415,7 +415,7 @@ A new kind splits out only when it has an independent lifecycle and different me
 
 The journal
 
-The journal is one file, journal.jsonl under XDG_CONFIG_HOME/concord,
+The journal is one file, journal.jsonl under the config root,
 created with owner-only permissions. Every event is one JSON line:
 marshal, append the line plus its newline in a single write, fsync before
 return. Appends serialize on a mutex and open with O_APPEND, so

@@ -50,13 +50,13 @@ Cluster Trust & Certificate Authority (CA) Provisioning
 
 All nodes in a Concord cluster authenticate each other over Noise on :8443. Every single node in the cluster must be provisioned with the exact same Root Certificate Authority (ca.crt and ca.key). There is exactly one CA, self-signed, with no intermediate or secondary CAs. The CA keypair serves exactly one purpose: the private key in ca.key signs node parcels, and the public key in ca.crt checks those signatures. Nothing else in the system uses either half. The certificate format is storage only: the Noise handshake checks only the CA signature over the peer's key and never consults validity windows, so skew never breaks authentication. Startup is stricter: provisioning refuses an expired CA or a mismatched key before transport ever runs, so a dead anchor fails loudly at boot instead of joining sick. Each signature covers one node's ID, key generation, and static public key, and that signature is the node's membership credential.
 
-Before starting any Concord node for the first time, upload your cluster's shared CA files to its config directory (defaults to ~/.config/concord/certs):
+Before starting any Concord node for the first time, upload your cluster's shared CA files to its config directory (defaults to ~/.config/concord/certs; under a config-dir override -- the resolved config root, written <config-root> below -- use <config-root>/certs instead):
 
   # Must be executed on EVERY node in the cluster:
-  mkdir -p ~/.config/concord/certs
-  cp /path/to/shared/ca.crt ~/.config/concord/certs/ca.crt
-  cp /path/to/shared/ca.key ~/.config/concord/certs/ca.key
-  chmod 600 ~/.config/concord/certs/ca.key
+  mkdir -p <config-root>/certs
+  cp /path/to/shared/ca.crt <config-root>/certs/ca.crt
+  cp /path/to/shared/ca.key <config-root>/certs/ca.key
+  chmod 600 <config-root>/certs/ca.key
 
 The CA certificate must have this shape, or startup refuses it: IsCA true with valid basic constraints (critical), keyCertSign key usage, an RSA key of at least 2048 bits, and a validity window covering now. The matching ca.key must be the private half of ca.crt.
 
@@ -67,13 +67,13 @@ Mint a compliant CA once, offline, then copy ca.crt and ca.key to every node:
 
 Migration: pre-existing CAs minted without critical basic constraints, without keyCertSign, or with an RSA key under 2048 bits are rejected at startup. Reprovisioning is mandatory for those fleets: mint a fresh CA with the recipe above, place the new ca.crt and ca.key on every node, restart the fleet, and rotate each node key so the new CA signs the binding (see CA Expiry and Rotation below).
 
-  Custom Config Directory: Concord adheres to the XDG Base Directory specification. You can override the base configuration directory by setting the XDG_CONFIG_HOME environment variable (e.g. export XDG_CONFIG_HOME=/etc will store certificates in /etc/concord/certs).
+  Custom Config Directory: the config root (certs, gossip secret, socket, state) resolves by precedence: the daemon `--config-dir` flag (explicit empty forces the default), then the `CONCORD_CONFIG_DIR` environment variable (empty counts as unset), then a `CONCORD_CONFIG_DIR` entry in a `.env` file in the working directory (under root the .env must be root-owned and not group/world-writable), then the XDG default (`$XDG_CONFIG_HOME/concord`, e.g. `XDG_CONFIG_HOME=/etc` stores certificates in `/etc/concord/certs`). Client commands resolve the socket through the same env/.env/default chain.
 
-  Workload stages unpack under config/concord/stages; keep XDG_CONFIG_HOME on the system volume.
+  Workload stages unpack under <config-root>/stages; keep the config root on the system volume.
 
 When Concord starts:
 1. It verifies that the shared ca.crt and ca.key exist.
-2. It generates a long-term X25519 static keypair (~/.config/concord/noise/secret.key, created once and reused) and signs the binding of node ID, key generation, and public key with the shared CA.
+2. It generates a long-term X25519 static keypair (<config-root>/noise/secret.key, created once and reused) and signs the binding of node ID, key generation, and public key with the shared CA.
 3. It gossips the public key and generation; the CA signature travels inside each Noise session.
 
 Because every binding is signed by the same Root CA, all nodes can mutually verify each other's identity across the mesh. Verification in the handshake is by CA signature only and ignores dates; boot validateCA still enforces the CA validity window (warns 30 days before expiry, fails closed outside it), so node clocks must sit inside the CA window.
@@ -92,9 +92,9 @@ Memberlist gossip is AES-GCM encrypted with a cluster-wide pre-shared key. Every
 
   # Generate ONCE per cluster, then copy the same file to EVERY node:
   openssl rand 32 > gossip.key
-  mkdir -p ~/.config/concord/memberservice
-  cp /path/to/shared/gossip.key ~/.config/concord/memberservice/secret.key
-  chmod 600 ~/.config/concord/memberservice/secret.key
+  mkdir -p <config-root>/memberservice
+  cp /path/to/shared/gossip.key <config-root>/memberservice/secret.key
+  chmod 600 <config-root>/memberservice/secret.key
 
 The file must hold 16, 24, or 32 raw bytes (AES-128/192/256); Concord refuses to start otherwise. A mismatched key is indistinguishable from a network partition at the gossip layer, so on split-brain symptoms compare the sha256 fingerprint each node logs at startup (gossip key loaded).
 
@@ -117,7 +117,7 @@ domain with hints, overridable per process with CONCORD_DOMAIN_ID
 Discovery in docs/architecture.md for the doctrine.
 
 When a node starts:
-1. It initializes its Noise identity from ~/.config/concord/noise/ and ~/.config/concord/certs/.
+1. It initializes its Noise identity from <config-root>/noise/ and <config-root>/certs/.
 2. It gathers join candidates every round from mDNS, from its
    configured anchors nearest-first, and from DDS plus MQTT
    announcements on /concord/discovery; each source fails
@@ -158,7 +158,7 @@ like freight, not like signal:
 
 Rendezvous Anchors
 
-Anchors live in ~/.config/concord/config.json next to the node id:
+Anchors live in <config-root>/config.json next to the node id:
 
   {
     "position": {"lat": 47.6, "lon": 8.9},

@@ -2,6 +2,15 @@ Changelog
 
 Unreleased
 
+- Config dir resolution: the config root (certs, secrets, socket,
+  state) resolves by precedence from the daemon --config-dir flag
+  (explicit empty forces the default and skips .env), then
+  CONCORD_CONFIG_DIR, then a cwd .env entry (loaded privately;
+  under root the .env must be root-owned and not
+  group/world-writable), then the XDG default. Daemon and CLI
+  share it, so a demo folder can carry its own root in .env.
+  Pinned by tests.
+
 - YAML workload specs: `concord workload run <spec.yaml>` ingests a
   YAML workload spec (fields mirror the SDK workload spec;
   explicitly-set flags override YAML values, env merges per key,

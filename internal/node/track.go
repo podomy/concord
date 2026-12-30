@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/podomy/concord/internal/configdir"
 )
 
 // trackLine is one persisted trail point. Keys stay Go-case like every
@@ -35,12 +37,12 @@ type TrackLog struct {
 // trackLogPath returns the auto-determined path for the local track log,
 // next to the node config and the journal.
 func trackLogPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	root, err := configdir.Dir()
 	if err != nil {
 		return "", fmt.Errorf("get user config directory: %w", err)
 	}
 
-	appDir := filepath.Join(dir, "concord")
+	appDir := root
 	err = os.MkdirAll(appDir, 0o700)
 	if err != nil {
 		return "", fmt.Errorf("create track log directory: %w", err)

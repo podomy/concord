@@ -22,6 +22,10 @@ import (
 var testGossipKeyValue = []byte("0123456789abcdef0123456789abcdef")
 
 func TestMain(m *testing.M) {
+	// Ambient CONCORD_CONFIG_DIR must not override the XDG temp home below.
+	if err := os.Unsetenv("CONCORD_CONFIG_DIR"); err != nil {
+		panic(err)
+	}
 	dir, err := os.MkdirTemp("", "concord-test")
 	if err != nil {
 		panic(err)
