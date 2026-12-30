@@ -72,6 +72,52 @@ Workload Commands
 
 Run a Workload
   concord workload run [flags] [image] [command...]
+  concord workload run [flags] <spec.yaml>
+
+A first positional argument ending in .yaml or .yml (any case)
+is read as a workload spec file instead of an image label
+(prefix it with -- to keep the image-label meaning). Spec
+fields mirror the SDK
+workload spec (image, command, env, resources.cpu_shares,
+resources.memory_mb, restart, host_port, container_port,
+stop_timeout_seconds, health_action, health_path, health_probe,
+health_command as an exact argv list, depends_on, qos,
+files[].path/source/digest/mode; unknown keys are rejected, and
+types are strict: no nulls anywhere, integer fields take plain
+integers (YAML integer literals including hex/octal forms),
+string fields must be quoted when YAML would resolve the text
+as a non-string type (number, true/false bool, or valid
+timestamp; e.g. env PORT: "8080"), merge keys (<<) are
+rejected, and aliases are resolved and checked like literals).
+Scalar flags override YAML values; env merges per key with the
+flag winning, and --depends-on/--file append (duplicate
+dependencies drop after resolution; a later staged path wins on
+duplicates). Zero values in YAML mean unset (builder defaults),
+while an explicitly-set flag can still set zero (e.g. --cpu 0);
+host_port and container_port are paired, so setting only one is
+an error.
+Overriding health-probe alone does not clear health_command,
+and overriding health-cmd alone does not imply exec. YAML file
+entries push like --file in file order: source (resolved
+relative to the spec file's directory when not absolute --
+`..` is allowed -- defaulting to the staged path) pushes its
+bytes, while a digest-pinned entry (digest set, source unset)
+submits without a push; setting both source and digest on one
+entry is an error. File modes are octal (0755, not decimal 755)
+up to 0777. No [image] or [command...] positional args may
+follow the spec file (flags may appear before or after it); set image and
+command in the YAML. With no image, the spec must still resolve
+to a staged binary (command names a staged path, or exactly one
+executable file), as in flag mode. Example:
+
+  image: /benchbase-workload
+  restart: always
+  host_port: 8080
+  container_port: 8080
+  health_path: /health
+  files:
+    - path: /benchbase-workload
+      mode: 0755
 
 Flags:
   --port, -p (default ""): port mapping host:container (e.g. 8080:80)
@@ -83,9 +129,9 @@ Flags:
   --health-action (default restart): action on failure restart or signal
   --health-probe (default http): check type http, tcp, or exec
   --health-cmd (default ""): exec probe command, split on whitespace
-  --depends-on (default []): wait for this workload ID or prefix on the same node (repeatable)
+  --depends-on (default []): wait for this workload ID or prefix on the same node (repeatable; duplicate dependencies dropped after resolution)
   --qos (default besteffort): compute class besteffort, burstable, or guaranteed
-  --file (default []): stage a file: --file /staged/path=/local/path[:mode] (repeatable; local path must not contain ':')
+  --file (default []): stage a file: --file /staged/path=/local/path[:mode] (repeatable; local path must not contain ':'; duplicate staged paths: last wins)
 
 Files push to the registry before submit: the spec carries digests
 only, and a failed push fails the run instead of submitting a workload
@@ -104,6 +150,9 @@ Examples:
 
   # Run with custom entrypoint command
   concord workload run alpine:latest /bin/sh -c "while true; do echo hello; sleep 5; done"
+
+  # Run from a YAML workload spec (flags override YAML values)
+  concord workload run workload.yaml
 
 Omitting the command runs the staged binary bare. The image
 positional is an optional label only; the runtime starts host

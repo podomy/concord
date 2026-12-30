@@ -152,9 +152,9 @@ func newWorkloadRunFlagSet(rf *runFlags, env, depends, files *stringArray) (*fla
 	fs.StringVar(&rf.healthAction, "health-action", "restart", "Action on health check failure: 'restart' or 'signal'")
 	fs.StringVar(&rf.healthProbe, "health-probe", "http", "Health check type: 'http', 'tcp', or 'exec'")
 	fs.StringVar(&rf.healthCmd, "health-cmd", "", "Exec probe command, split on whitespace")
-	fs.Var(depends, "depends-on", "Wait for this workload ID or prefix on the same node (repeatable)")
+	fs.Var(depends, "depends-on", "Wait for this workload ID or prefix on the same node (repeatable; duplicate dependencies dropped)")
 	fs.StringVar(&rf.qos, "qos", "besteffort", "Compute class: 'besteffort', 'burstable', or 'guaranteed'")
-	fs.Var(files, "file", "Stage a file: --file /dest/path=/local/path[:mode] (repeatable; the binary is a staged file)")
+	fs.Var(files, "file", "Stage a file: --file /dest/path=/local/path[:mode] (repeatable; local path must not contain ':'; duplicate staged paths: last wins)")
 	docs := []flagDoc{
 		{long: "port", short: "p", kind: "string", def: `""`, usage: "Port binding (host:container, e.g. 8080:80; host port is bound directly)"},
 		{long: "env", short: "e", kind: "stringArray", def: "[]", usage: "Environment variable in KEY=VALUE format (repeatable)"},
@@ -165,9 +165,9 @@ func newWorkloadRunFlagSet(rf *runFlags, env, depends, files *stringArray) (*fla
 		{long: "health-action", kind: "string", def: `"restart"`, usage: "Action on health check failure: 'restart' or 'signal'"},
 		{long: "health-probe", kind: "string", def: `"http"`, usage: "Health check type: 'http', 'tcp', or 'exec'"},
 		{long: "health-cmd", kind: "string", def: `""`, usage: "Exec probe command, split on whitespace"},
-		{long: "depends-on", kind: "stringArray", def: "[]", usage: "Wait for this workload ID or prefix on the same node (repeatable)"},
+		{long: "depends-on", kind: "stringArray", def: "[]", usage: "Wait for this workload ID or prefix on the same node (repeatable; duplicate dependencies dropped)"},
 		{long: "qos", kind: "string", def: `"besteffort"`, usage: "Compute class: 'besteffort', 'burstable', or 'guaranteed'"},
-		{long: "file", kind: "stringArray", def: "[]", usage: "Stage a file: --file /dest/path=/local/path[:mode] (repeatable; local path must not contain ':'; the binary is a staged file)"},
+		{long: "file", kind: "stringArray", def: "[]", usage: "Stage a file: --file /dest/path=/local/path[:mode] (repeatable; local path must not contain ':'; duplicate staged paths: last wins)"},
 	}
 	return fs, docs
 }
@@ -178,13 +178,15 @@ func printWorkloadRunHelp(w io.Writer) {
 	var rf runFlags
 	var env, depends, files stringArray
 	_, docs := newWorkloadRunFlagSet(&rf, &env, &depends, &files)
-	_, _ = fmt.Fprintln(w, "Deploy and run a new host workload from staged files")         //nolint:errcheck // CLI output
-	_, _ = fmt.Fprintln(w, "")                                                             //nolint:errcheck // CLI output
-	_, _ = fmt.Fprintln(w, "Usage:")                                                       //nolint:errcheck // CLI output
-	_, _ = fmt.Fprintln(w, "  concord workload run [flags] [image] [command...]")          //nolint:errcheck // CLI output
-	_, _ = fmt.Fprintln(w, "")                                                             //nolint:errcheck // CLI output
-	_, _ = fmt.Fprintln(w, "Command after -- is passed verbatim and not parsed as flags.") //nolint:errcheck // CLI output
-	_, _ = fmt.Fprintln(w, "")                                                             //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "Deploy and run a new host workload from staged files")                                                                                                                                                                                                                                                                                                             //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "")                                                                                                                                                                                                                                                                                                                                                                 //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "Usage:")                                                                                                                                                                                                                                                                                                                                                           //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "  concord workload run [flags] [image] [command...]")                                                                                                                                                                                                                                                                                                              //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "  concord workload run [flags] <spec.yaml>")                                                                                                                                                                                                                                                                                                                       //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "")                                                                                                                                                                                                                                                                                                                                                                 //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "A first positional argument ending in .yaml or .yml is read as a workload spec file (prefix it with -- to treat it as an image label); scalar flags override YAML values, env merges per key, and --depends-on/--file append. YAML zero values mean unset (explicit flags can still set zero, e.g. --cpu 0), and flags may appear before or after the spec file.") //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "Command after -- is passed verbatim and not parsed as flags.")                                                                                                                                                                                                                                                                                                     //nolint:errcheck // CLI output
+	_, _ = fmt.Fprintln(w, "")                                                                                                                                                                                                                                                                                                                                                                 //nolint:errcheck // CLI output
 	printFlagDocs(w, docs)
 }
 
@@ -206,6 +208,16 @@ func runWorkloadRun(ctx context.Context, stdout, stderr io.Writer, args []string
 	rf.envFlags = []string(env)
 	rf.dependsOn = []string(depends)
 	rf.fileFlags = []string(files)
+	// A .yaml/.yml first positional is a spec file, not an image:
+	// ingest it, with explicitly-set flags overriding YAML values.
+	if len(positional) > 0 && isYAMLWorkloadArg(positional[0]) && !firstPositionalAfterDashDash(args, workloadRunTakesValue) {
+		if len(positional) > 1 {
+			return fmt.Errorf("workload run %s takes no arguments after the spec file; set image and command in the YAML", positional[0])
+		}
+		explicit := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+		return handleWorkloadRunYAML(ctx, stdout, &rf, explicit, positional[0])
+	}
 	image := ""
 	var command []string
 	if len(positional) > 0 {
@@ -213,6 +225,9 @@ func runWorkloadRun(ctx context.Context, stdout, stderr io.Writer, args []string
 		command = positional[1:]
 	}
 	if strings.TrimSpace(image) == "" && !likelyHasStagedBinary(rf.fileFlags, command) {
+		if len(rf.fileFlags) > 0 {
+			return fmt.Errorf("workload run requires an image or exactly one staged binary: pass [image], name a staged path as the command, or stage exactly one binary") //nolint:perfsprint // plain error, no wrap target
+		}
 		return fmt.Errorf("workload run requires an image or a staged binary: pass [image] or stage a binary with --file") //nolint:perfsprint // plain error, no wrap target
 	}
 	return handleWorkloadRun(ctx, stdout, &rf, image, command)
@@ -220,71 +235,94 @@ func runWorkloadRun(ctx context.Context, stdout, stderr io.Writer, args []string
 
 // likelyHasStagedBinary reports whether --file flags plus command resolve
 // to a binary the runtime can start. It mirrors proc.BinaryPath without
-// needing digests: a command naming a staged path wins, otherwise any
-// executable file counts as a candidate. Unparseable flags count as
+// needing digests: a command naming a staged path wins; a command
+// naming nothing staged fails (BinaryPath has no exec fallback); with
+// no command, exactly one executable staged file must remain after
+// last-wins dedupe by staged path. Unparseable flags count as
 // resolvable because only the later push knows the real parse error;
 // the name says likely because a true answer needs the server side.
 func likelyHasStagedBinary(fileFlags, command []string) bool {
-	if len(fileFlags) == 0 {
-		return false
-	}
-	type staged struct {
-		path string
-		exec bool
-	}
-	stagedFiles := make([]staged, 0, len(fileFlags))
+	entries := make([]stagedBinaryEntry, 0, len(fileFlags))
 	for _, flag := range fileFlags {
 		stagedPath, _, mode, err := parseFileFlag(flag)
 		if err != nil {
 			return true
 		}
-		stagedFiles = append(stagedFiles, staged{path: stagedPath, exec: mode&0o111 != 0})
+		entries = append(entries, stagedBinaryEntry{path: stagedPath, exec: mode&0o111 != 0})
+	}
+	return stagedBinaryLikely(entries, command)
+}
+
+type stagedBinaryEntry struct {
+	path string
+	exec bool
+}
+
+// stagedBinaryLikely applies BinaryPath's resolution rule to
+// deduped (last-wins per staged path) entries.
+func stagedBinaryLikely(entries []stagedBinaryEntry, command []string) bool {
+	byPath := make(map[string]stagedBinaryEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.path] = e
 	}
 	if len(command) > 0 {
-		for _, f := range stagedFiles {
-			if f.path == command[0] {
-				return true
-			}
+		_, ok := byPath[command[0]]
+		return ok
+	}
+	execCount := 0
+	for _, e := range byPath {
+		if e.exec {
+			execCount++
 		}
 	}
-	for _, f := range stagedFiles {
-		if f.exec {
-			return true
-		}
-	}
-	return false
+	return execCount == 1
 }
 
 // parseHealthFlags validates the health flag trio into a probe, an action,
 // and the exec argv. Exec without a command fails here, at the edge,
 // instead of restart-looping a misconfigured workload later.
 func parseHealthFlags(rf *runFlags) (sdk.HealthProbe, sdk.HealthAction, []string, error) {
-	var action sdk.HealthAction
-	switch strings.ToLower(strings.TrimSpace(rf.healthAction)) {
+	action, err := parseHealthActionValue(rf.healthAction)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	argv := strings.Fields(rf.healthCmd)
+	probe, err := parseHealthProbeValue(rf.healthProbe, argv)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	return probe, action, argv, nil
+}
+
+// parseHealthActionValue maps a health-action string to its SDK
+// action. Empty defaults to restart, matching the flag default.
+func parseHealthActionValue(s string) (sdk.HealthAction, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "restart", "":
-		action = sdk.HealthActionRestart
+		return sdk.HealthActionRestart, nil
 	case "signal":
-		action = sdk.HealthActionSignal
+		return sdk.HealthActionSignal, nil
 	default:
-		return "", 0, nil, fmt.Errorf("invalid health action %q; must be 'restart' or 'signal'", rf.healthAction)
+		return 0, fmt.Errorf("invalid health action %q; must be 'restart' or 'signal'", s)
 	}
+}
 
-	var probe sdk.HealthProbe
-	switch strings.ToLower(strings.TrimSpace(rf.healthProbe)) {
+// parseHealthProbeValue maps a health-probe string to its SDK
+// probe. Empty defaults to HTTP. Exec requires a non-empty argv.
+func parseHealthProbeValue(s string, argv []string) (sdk.HealthProbe, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "http", "":
-		probe = sdk.HealthProbeHTTP
+		return sdk.HealthProbeHTTP, nil
 	case "tcp":
-		probe = sdk.HealthProbeTCP
+		return sdk.HealthProbeTCP, nil
 	case "exec":
-		probe = sdk.HealthProbeExec
+		if len(argv) == 0 {
+			return "", ErrHealthCommandRequired
+		}
+		return sdk.HealthProbeExec, nil
 	default:
-		return "", 0, nil, fmt.Errorf("invalid health probe %q; must be 'http', 'tcp', or 'exec'", rf.healthProbe)
+		return "", fmt.Errorf("invalid health probe %q; must be 'http', 'tcp', or 'exec'", s)
 	}
-	if probe == sdk.HealthProbeExec && len(strings.Fields(rf.healthCmd)) == 0 {
-		return "", 0, nil, ErrHealthCommandRequired
-	}
-
-	return probe, action, strings.Fields(rf.healthCmd), nil
 }
 
 // parseQoSFlag maps the --qos flag to its SDK class, defaulting empty
@@ -390,6 +428,13 @@ func pushFileFlag(ctx context.Context, artifacts *fileart.Client, flag string) (
 	if err != nil {
 		return sdk.FileRef{}, err
 	}
+	return pushStagedFile(ctx, artifacts, staged, local, mode)
+}
+
+// pushStagedFile pushes one local file's bytes as an artifact
+// and returns the spec ref for it, with pushFileFlag's stat,
+// cap, and regular-file safeguards.
+func pushStagedFile(ctx context.Context, artifacts *fileart.Client, staged, local string, mode uint32) (sdk.FileRef, error) {
 	cleanLocal := filepath.Clean(local)
 	info, err := os.Stat(cleanLocal)
 	if err != nil {
@@ -442,38 +487,182 @@ func handleWorkloadRun(ctx context.Context, stdout io.Writer, rf *runFlags, imag
 	if err != nil {
 		return fmt.Errorf("build workload spec: %w", err)
 	}
+	items := make([]filePushItem, 0, len(rf.fileFlags))
+	for _, flag := range rf.fileFlags {
+		items = append(items, filePushItem{isFlag: true, flag: flag})
+	}
+	return submitWorkloadSpec(ctx, stdout, workload, items, rf.dependsOn)
+}
 
+// handleWorkloadRunYAML ingests a YAML spec file: scalar CLI
+// flags override YAML values, env merges per key, YAML
+// depends_on entries resolve like --depends-on (appended with
+// flag entries, duplicates dropped after resolution), YAML file
+// entries push like --file in file order (digest-pinned entries
+// submit as-is), and --file flags append after YAML files (a
+// later staged path wins on duplicates).
+func handleWorkloadRunYAML(ctx context.Context, stdout io.Writer, rf *runFlags, explicit map[string]bool, specPath string) error {
+	spec, err := loadWorkloadYAML(specPath)
+	if err != nil {
+		return fmt.Errorf("load workload spec: %w", err)
+	}
+	workload, err := spec.workload(rf, explicit)
+	if err != nil {
+		return err
+	}
+	items, err := yamlFileItems(spec, filepath.Dir(specPath))
+	if err != nil {
+		return err
+	}
+	// Validate --file shapes pre-dial (parseFileFlag is pure) so a
+	// malformed flag fails here instead of after dependency
+	// resolution and earlier pushes.
+	for _, flag := range rf.fileFlags {
+		_, _, _, err := parseFileFlag(flag)
+		if err != nil {
+			return err
+		}
+		items = append(items, filePushItem{isFlag: true, flag: flag})
+	}
+	if strings.TrimSpace(workload.Image) == "" && !yamlHasStagedBinary(workload, items) {
+		if len(items) > 0 {
+			return fmt.Errorf("workload run requires an image or exactly one staged binary: set image in the spec, name a staged path as command, or stage exactly one binary") //nolint:perfsprint // plain error, no wrap target
+		}
+		return fmt.Errorf("workload run requires an image or a staged binary: set image in the spec or stage a binary with files/--file") //nolint:perfsprint // plain error, no wrap target
+	}
+	dependsOn := make([]string, 0, len(spec.DependsOn)+len(rf.dependsOn))
+	dependsOn = append(dependsOn, spec.DependsOn...)
+	dependsOn = append(dependsOn, rf.dependsOn...)
+	for _, dep := range dependsOn {
+		if strings.TrimSpace(dep) == "" {
+			return fmt.Errorf("depends_on entry is empty") //nolint:perfsprint // plain error, no wrap target
+		}
+		if yamlHasControl(dep) {
+			return fmt.Errorf("depends_on entry carries control bytes: %q", dep)
+		}
+	}
+	return submitWorkloadSpec(ctx, stdout, workload, items, dependsOn)
+}
+
+// yamlHasStagedBinary mirrors likelyHasStagedBinary for the YAML
+// path: with no image, the deduped staged files must still
+// resolve to a binary the runtime can start (command naming a
+// staged path, or exactly one executable entry). An unparseable
+// --file counts as resolvable here because pushFileFlag reports
+// the real parse error later (YAML --file flags are pre-validated
+// by the caller, so this is belt-and-braces).
+func yamlHasStagedBinary(workload sdk.Workload, items []filePushItem) bool {
+	entries := make([]stagedBinaryEntry, 0, len(items))
+	for _, item := range items {
+		switch {
+		case item.preset != nil:
+			entries = append(entries, stagedBinaryEntry{path: item.preset.Path, exec: item.preset.Mode&0o111 != 0})
+		case item.isFlag:
+			staged, _, mode, err := parseFileFlag(item.flag)
+			if err != nil {
+				return true
+			}
+			entries = append(entries, stagedBinaryEntry{path: staged, exec: mode&0o111 != 0})
+		default:
+			entries = append(entries, stagedBinaryEntry{path: item.stagedPath, exec: item.mode&0o111 != 0})
+		}
+	}
+	return stagedBinaryLikely(entries, workload.Command)
+}
+
+// filePushItem is one ordered staged-file step: a --file flag
+// string (parsed by pushFileFlag at push time), a YAML staged
+// file (path/local/mode pushed directly), or a preset ref
+// (digest-pinned, submitted without a push).
+type filePushItem struct {
+	// isFlag marks a --file flag item (flag holds the raw flag
+	// string, parsed by pushFileFlag at push time). Without it,
+	// stagedPath/localPath/mode describe a YAML file entry.
+	// preset marks a digest-pinned ref submitted without a push.
+	// The explicit kind avoids an empty --file "" falling through
+	// to the staged-file branch by sentinel accident.
+	isFlag     bool
+	flag       string
+	stagedPath string
+	localPath  string
+	mode       uint32
+	preset     *sdk.FileRef
+}
+
+// push resolves one item to its spec ref: preset wins first,
+// then --file parsing, then the direct staged-file push.
+func (item filePushItem) push(ctx context.Context, artifacts *fileart.Client) (sdk.FileRef, error) {
+	if item.preset != nil {
+		return *item.preset, nil
+	}
+	if item.isFlag {
+		return pushFileFlag(ctx, artifacts, item.flag)
+	}
+	return pushStagedFile(ctx, artifacts, item.stagedPath, item.localPath, item.mode)
+}
+
+// dedupePushItems drops superseded items before any push: when
+// a staged path repeats, only the last item survives (flag items
+// appended after YAML items win), so superseded blobs are never
+// uploaded as orphans. Unparseable --file items cannot be keyed
+// and are kept in place for pushFileFlag to reject.
+func dedupePushItems(items []filePushItem) []filePushItem {
+	type key struct {
+		path  string
+		index int // unique key for unparseable flag items
+	}
+	last := make(map[key]int, len(items))
+	keys := make([]key, len(items))
+	for i, item := range items {
+		k := key{index: i}
+		switch {
+		case item.preset != nil:
+			k = key{path: item.preset.Path}
+		case item.isFlag:
+			staged, _, _, perr := parseFileFlag(item.flag)
+			if perr == nil {
+				k = key{path: staged}
+			}
+		default:
+			k = key{path: item.stagedPath}
+		}
+		keys[i] = k
+		last[k] = i
+	}
+	out := make([]filePushItem, 0, len(items))
+	for i, item := range items {
+		if last[keys[i]] == i {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// submitWorkloadSpec resolves dependencies, pushes staged files
+// in item order, submits the workload over IPC, and prints its
+// ID. The last ref per staged path wins on duplicates.
+func submitWorkloadSpec(ctx context.Context, stdout io.Writer, workload sdk.Workload, items []filePushItem, dependsOn []string) error {
+	items = dedupePushItems(items)
+	if len(items) > 64 {
+		return fmt.Errorf("files exceed 64 entries: %d", len(items))
+	}
 	client, closeFn, err := dialIPCClient()
 	if err != nil {
 		return err
 	}
 	defer closeFn()
 
-	if len(rf.dependsOn) > 0 {
-		for _, dep := range rf.dependsOn {
-			depID, err := resolveWorkloadID(ctx, client, dep)
-			if err != nil {
-				return fmt.Errorf("resolve dependency %q: %w", dep, err)
-			}
-			workload.DependsOn = append(workload.DependsOn, depID)
-		}
+	resolved, err := resolveDependsIDs(ctx, client, dependsOn)
+	if err != nil {
+		return err
 	}
+	workload.DependsOn = append(workload.DependsOn, resolved...)
 
-	// Files push to the local registry before submit: the spec carries
-	// digests only, and a failed push fails the run instead of
-	// submitting a workload that can never start. Blobs pushed before
-	// a submit that then fails stay in the store as orphans; blob
-	// cleanup is operator-owned, see docs/files.md.
-	if len(rf.fileFlags) > 0 {
-		artifacts := fileart.NewClient("127.0.0.1:" + strconv.Itoa(registry.Port))
-		for _, flag := range rf.fileFlags {
-			ref, err := pushFileFlag(ctx, artifacts, flag)
-			if err != nil {
-				return err
-			}
-			workload.Files = append(workload.Files, ref)
-		}
+	refs, err := pushFileItems(ctx, items)
+	if err != nil {
+		return err
 	}
+	workload.Files = append(workload.Files, dedupeFileRefs(refs)...)
 
 	id, err := client.Submit(ctx, workload)
 	if err != nil {
@@ -483,6 +672,56 @@ func handleWorkloadRun(ctx context.Context, stdout io.Writer, rf *runFlags, imag
 
 	_, _ = fmt.Fprintf(stdout, "Submitted workload %s\n", id) //nolint:errcheck // CLI output
 	return nil
+}
+
+// resolveDependsIDs resolves dependency strings (full UUIDs
+// parse locally; prefixes List via the client), drops duplicate
+// resolved ids, and enforces the 32-dependency cap mirroring
+// the server, before any file push.
+func resolveDependsIDs(ctx context.Context, client sdk.Client, dependsOn []string) ([]uuid.UUID, error) {
+	if len(dependsOn) == 0 {
+		return nil, nil
+	}
+	resolved := make([]uuid.UUID, 0, len(dependsOn))
+	for _, dep := range dependsOn {
+		depID, err := resolveWorkloadID(ctx, client, dep)
+		if err != nil {
+			return nil, fmt.Errorf("resolve dependency %q: %w", dep, err)
+		}
+		resolved = append(resolved, depID)
+	}
+	deduped := dedupeUUIDs(resolved)
+	if len(deduped) > 32 {
+		return nil, fmt.Errorf("depends_on exceeds 32 entries: %d", len(deduped))
+	}
+	return deduped, nil
+}
+
+// pushFileItems pushes each non-preset item's bytes to the local
+// registry in order and returns the spec refs. Files push
+// before submit: the spec carries digests only, and a failed
+// push fails the run instead of submitting a workload that can
+// never start. Blobs pushed before a submit that then fails
+// stay in the store as orphans; blob cleanup is operator-owned,
+// see docs/files.md.
+func pushFileItems(ctx context.Context, items []filePushItem) ([]sdk.FileRef, error) {
+	refs := make([]sdk.FileRef, 0, len(items))
+	var artifacts *fileart.Client
+	for _, item := range items {
+		if item.preset != nil {
+			refs = append(refs, *item.preset)
+			continue
+		}
+		if artifacts == nil {
+			artifacts = fileart.NewClient("127.0.0.1:" + strconv.Itoa(registry.Port))
+		}
+		ref, err := item.push(ctx, artifacts)
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
 }
 
 // printWorkloadListHelp writes list usage to w.

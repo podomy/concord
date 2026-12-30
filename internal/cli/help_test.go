@@ -54,6 +54,11 @@ func TestCLIHelpGolden(t *testing.T) {
 	run := stdout.String()
 	for _, want := range []string{
 		"run [flags] [image]",
+		"run [flags] <spec.yaml>",
+		".yaml or .yml is read as a workload spec file",
+		"duplicate dependencies dropped",
+		"duplicate staged paths: last wins",
+		"--cpu 0",
 		"--port",
 		"-p",
 		"--env",

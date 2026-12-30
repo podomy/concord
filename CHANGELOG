@@ -2,6 +2,12 @@ Changelog
 
 Unreleased
 
+- YAML workload specs: `concord workload run <spec.yaml>` ingests a
+  YAML workload spec (fields mirror the SDK workload spec;
+  explicitly-set flags override YAML values, env merges per key,
+  and files entries push like --file). Unknown keys, nulls, and
+  coerced scalar types are rejected at ingest. Pinned by tests.
+
 - Dataplane peer discovery: DDS and MQTT join the discovery sources
   alongside mDNS and anchors. Nodes announce their memberlist
   endpoint on /concord/discovery and join what they hear; one failing
