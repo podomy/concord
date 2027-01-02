@@ -56,11 +56,13 @@ this precedence:
 Client commands take no `--config-dir` flag (that flag is
 daemon-only); they resolve the socket through steps 2-4 only
 (env/`.env`/default), so run the daemon and CLI with the same
-env/`.env` resolution. The unit's `CONCORD_CONFIG_DIR=/etc/concord`
-applies only inside the service: export the same variable in your
-shell before running CLI commands that must find that daemon (for
-example `concord node list`, which talks to the daemon over IPC
-(talking to the daemon over its unix socket)).
+env/`.env` resolution.
+
+The unit's `CONCORD_CONFIG_DIR=/etc/concord` applies only inside
+the service: export the same variable in your shell before running
+CLI commands that must find that daemon (for example `concord node
+list`, which talks to the daemon over IPC (talking to the daemon
+over its unix socket)).
 
 `concord node rotate-key` is the exception for config resolution:
 see Key rotation below.
@@ -381,15 +383,16 @@ Secure DDS below.
 See Discovery in docs/architecture.md for the design.
 
 Each round, a node gathers join candidates from mDNS, from
-configured anchors nearest-first, and from DDS plus
-MQTT announcements on /concord/discovery. Each source fails
+configured anchors nearest-first, and from DDS plus MQTT
+announcements on /concord/discovery. Each source fails
 independently, all available sources are queried every round, and
 the merged set dedupes before Join; the Noise identity itself comes
 from `<config-root>/noise/` and `<config-root>/certs/` (see When
-Concord starts above). Once a single member is reached, nodes
-establish an encrypted WireGuard mesh (WireGuard: the encrypted
-tunnel protocol that forms the node-to-node network) and sync
-journal events over Noise.
+Concord starts above).
+
+Once a single member is reached, nodes establish an encrypted
+WireGuard mesh (WireGuard: the encrypted tunnel protocol that forms
+the node-to-node network) and sync journal events over Noise.
 
 ## Rendezvous Anchors
 
@@ -541,15 +544,15 @@ how-to-stage mechanics, see docs/files.md.
 
 ## Plan Density
 
-Recommended operating range: keep mutually reachable clusters in
-the tens. Hard ceiling: one flat segment holds to about 200 nodes;
-do not park hundreds of nodes in one broadcast domain and expect
-the protocol to absorb it. Spread machines past radio range wherever operations
-allow it: distance turns one big mesh into natural partitions, and
-partitions are Concord's normal operating mode (each keeps placing
-and executing, journals converge on reunion). That capacity
-planning belongs to the site, same as WiFi AP placement; the numbers
-and the reasoning live in docs/scaling.md.
+Recommended operating range: keep mutually reachable clusters in the tens. Hard
+ceiling: one flat segment holds to about 200 nodes; do not park hundreds of
+nodes in one broadcast domain and expect the protocol to absorb it.
+
+Spread machines past radio range wherever operations allow it: distance turns
+one big mesh into natural partitions, and partitions are Concord's normal
+operating mode (each keeps placing and executing, journals converge on
+reunion). That capacity planning belongs to the site, same as WiFi AP
+placement; the numbers and the reasoning live in docs/scaling.md.
 
 ## Start the service
 

@@ -64,7 +64,9 @@ claim interoperability that is listed as not claimed.
 
 ### Evidence
 
-Evidence: run the Section 4 commands; suites are `internal/dataplane/dds/conformance/spdp`, `internal/dataplane/dds/conformance/sedp`, `internal/dataplane/dds/conformance/datapath`, `internal/dataplane/dds/conformance/ports`, and `internal/dataplane/dds/conformance/negative`, plus the wider unit tests in `internal/dataplane/dds` and `internal/dataplane/dds/rtps`; TLA+ models in `internal/dataplane/dds/proof` (`discovery.tla`, `reliability.tla`, `qos_match.tla`, `xtypes_consistency.tla`) model SPDP/SEDP sequence discipline, reliable repair, QoS requested-versus-offered matching, and type consistency against the Go implementation (see `internal/dataplane/dds/proof/README.md` for how to run them with TLC).
+Evidence: run the Section 4 commands; suites are `internal/dataplane/dds/conformance/spdp`, `internal/dataplane/dds/conformance/sedp`, `internal/dataplane/dds/conformance/datapath`, `internal/dataplane/dds/conformance/ports`, and `internal/dataplane/dds/conformance/negative`, plus the wider unit tests in `internal/dataplane/dds` and `internal/dataplane/dds/rtps`;
+
+TLA+ models in `internal/dataplane/dds/proof` (`discovery.tla`, `reliability.tla`, `qos_match.tla`, `xtypes_consistency.tla`) model SPDP/SEDP sequence discipline, reliable repair, QoS requested-versus-offered matching, and type consistency against the Go implementation (see `internal/dataplane/dds/proof/README.md` for how to run them with TLC).
 
 
 ## 2. DDS Security profile (OMG DDS Security-aligned, Concord-to-Concord)
@@ -159,7 +161,9 @@ See Secure DDS provisioning in `docs/cli.md` and the Secure DDS paragraph in `do
 
 ### Evidence
 
-Evidence: run the Section 4 commands; suites are `internal/dataplane/dds` (`secure_e2e_test.go`, `secure_handshake_test.go`, `secure_handshake_fix_test.go`, `backend_srtps_test.go`) and `internal/dataplane/dds/conformance/spdp`, plus `internal/dataplane/dds/security/auth` and `internal/dataplane/dds/security/crypto`; TLA+ models `internal/dataplane/dds/proof/sec_handshake.tla` and `internal/dataplane/dds/proof/crypto_rekey.tla` model the handshake and key-revision paths against the Go code in `security/`.
+Evidence: run the Section 4 commands; suites are `internal/dataplane/dds` (`secure_e2e_test.go`, `secure_handshake_test.go`, `secure_handshake_fix_test.go`, `backend_srtps_test.go`) and `internal/dataplane/dds/conformance/spdp`, plus `internal/dataplane/dds/security/auth` and `internal/dataplane/dds/security/crypto`;
+
+TLA+ models `internal/dataplane/dds/proof/sec_handshake.tla` and `internal/dataplane/dds/proof/crypto_rekey.tla` model the handshake and key-revision paths against the Go code in `security/`.
 
 
 ## 3. MQTT client profile (MQTT 3.1.1 and v5)
@@ -330,12 +334,11 @@ go test -count=1 -timeout 10m ./testbed/live/mqtt/
 ## 5. Maintenance rule
 
 
-When a golden value, a pinned behavior, or a deviation changes
-intentionally, update this document and the pinned test values in the
-same commit. A claim must not stay in this document after the evidence
-behind it is removed, and new evidence must not silently widen a
-claim: if a suite starts pinning new behavior, add or amend the
-matching claim here in the same change. For example, adding a live Cyclone test requires amending Section 1 Not claimed (live peer interoperability) in the same change.
+When a golden value, a pinned behavior, or a deviation changes intentionally, update this document and the pinned test values in the same commit. A claim must not stay
+in this document after the evidence behind it is removed, and new evidence must not silently widen a claim: if a suite starts pinning new behavior, add or amend the
+matching claim here in the same change.
+
+For example, adding a live Cyclone test requires amending Section 1 Not claimed (live peer interoperability) in the same change.
 
 
 ## Appendix: Secure DDS suite-check function names

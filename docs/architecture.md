@@ -3,6 +3,7 @@
 
 You submit a workload spec (the declarative record of what to run), the node that receives it writes that spec
 to its local journal, and a reconciler on the assigned node runs it as a host process from that local record.
+
 Peers then sync their journals with each other over an encrypted mesh, so every node converges on the same
 projected views (local queryable state built from journal events) and can run or stop workloads without asking
 a central server.
@@ -239,10 +240,24 @@ A plane is a channel with one role, such as discovery or hints. Secure DDS uses 
 
 While Secure DDS is active, the plain MQTT source does not open even with a broker provisioned. The reason is a secured-only discovery policy in that mode. Falling back to plain MQTT would silently degrade secured discovery to insecure discovery.
 
-An announcement names a memberlist endpoint for a node that has not joined yet. A hint names a journal tip for a peer that is already connected. Announcements are advisory presence, not membership. Every candidate still passes the self and joined-member filters. One failing source never stops the others. Hints ride the hint bus. Hints publish over DDS. Hints also publish over MQTT when a broker is provisioned and Secure DDS is not active. A relay is a forwarder that republishes what it receives. One relay per plane feeds a single merged channel. Duplicates collapse in that merged channel. Re-applying a hint changes nothing. The pull loop is the 5-second loop that fetches missing journal events. Keeping that loop safe to repeat is the point of the collapse. Publication is bounded per plane. Any failure drops quietly because the 5s ticker still converges without any hint at all.
+An announcement names a memberlist endpoint for a node that has not joined yet. A hint names a journal tip for a peer that is already connected. Announcements are advisory presence, not membership. Every candidate still passes the self and joined-member filters. One failing source never stops the others.
+
+Hints ride the hint bus. Hints publish over DDS. Hints also publish over MQTT when a broker is provisioned and Secure DDS is not active.
+
+A relay is a forwarder that republishes what it receives. One relay per plane feeds a single merged channel. Duplicates collapse in that merged channel. Re-applying a hint changes nothing. The pull loop is the 5-second loop that fetches missing journal events. Keeping that loop safe to repeat is the point of the collapse. Publication is bounded per plane. Any failure drops quietly because the 5s ticker still converges without any hint at all.
 
 
-Anchors are ordinary memberlist members. They are not dedicated infrastructure or a special protocol. Stable and reachable is the whole requirement. Each anchor entry names coordinates alongside its address. A node tries the nearest anchor first. It does not dial a far anchor that happens to sit first in a flat list. For example, a truck in the north pit dials the north depot. That avoids a dead link toward a far anchor. Without geo scoping, list order would decide for the whole planet. An anchor holds still and keeps its backhaul for as long as it anchors. It keeps the same position, address, and route in. That is a role, not hardware. A parked truck can anchor for a shift. Holding still is operationally the hard part. The moment it drives off, every address pointing at it goes stale. Newcomers then dial nothing. Prefer anchors that cannot wander, such as the depot office, the rim relay mast, and the site server host. Treat a wheeled anchor as temporary, with an expiry, not a fixture. If the depot anchor itself dies, covered members keep gossiping undisturbed. New arrivals fall through to the nearest entry after the dead one. The rim mast covers exactly the depot's gap because geography ordered the list, not luck. Robots sharing no routable path need nothing at all. They are separate fleets by definition. No discovery mechanism fixes physics.
+Anchors are ordinary memberlist members. They are not dedicated infrastructure or a special protocol. Stable and reachable is the whole requirement. Each anchor entry names coordinates alongside its address. A node tries the nearest anchor first. It does not dial a far anchor that happens to sit first in a flat list.
+
+For example, a truck in the north pit dials the north depot. That avoids a dead link toward a far anchor. Without geo scoping, list order would decide for the whole planet.
+
+An anchor holds still and keeps its backhaul for as long as it anchors. It keeps the same position, address, and route in. That is a role, not hardware.
+
+A parked truck can anchor for a shift. Holding still is operationally the hard part. The moment it drives off, every address pointing at it goes stale. Newcomers then dial nothing.
+
+Prefer anchors that cannot wander, such as the depot office, the rim relay mast, and the site server host. Treat a wheeled anchor as temporary, with an expiry, not a fixture. If the depot anchor itself dies, covered members keep gossiping undisturbed. New arrivals fall through to the nearest entry after the dead one. The rim mast covers exactly the depot's gap because geography ordered the list, not luck.
+
+Robots sharing no routable path need nothing at all. They are separate fleets by definition. No discovery mechanism fixes physics.
 
 **DNS note:** The embedded DNS server (:8053) serves names to workloads, not to discovery, so nodes find each other through the ways above, nothing queries anyone's DNS to bootstrap, and no external DNS is ever required.
 
@@ -416,9 +431,17 @@ happened to be larger.
 ## Reconciliation Rhythm
 
 
-Each tick compares the desired state in the view against what is running. Each tick then closes the gap. That comparing-and-closing is level-driven reconciliation. Peer sync pulls every 5 seconds. The reconciler compares desired against running every 1 second. An apply signal is a notice that a journal apply changed the view. The reconciler also runs on each apply signal. That notice wakes the reconciler promptly. Journal applies from local records and peer-sync pulls are the one wakeup channel. Apart from that wakeup, nothing waits to be notified. The 1s ticker stays as the fallback. The intervals are only the current tuning. That fits a system built for partitions, where event delivery is exactly what cannot be relied on. For example, if the apply signal for a newly recorded spec is missed, the next 1s pass still reads the desired state from the view and picks the work up. The same pass covers a handler crash or a partition healing mid-pass. No one has to notice. Event-driven designs react faster but drift silently when a delivery drops. Even Kubernetes pairs watches with resync periods as a backstop.
+Each tick compares the desired state in the view against what is running. Each tick then closes the gap. That comparing-and-closing is level-driven reconciliation. Peer sync pulls every 5 seconds. The reconciler compares desired against running every 1 second.
 
-A faster loop nests inside the slow tick without changing this. Health checks, watchdogs, and pressure sampling that need millisecond reactions run on a short local beat (500ms, in internal/reconciler/fastpath.go) over the same running state. The fast loop never reads the journal. It writes to the journal only when something crosses from one state to another. That write-on-crossing rule is the edge-only rule. A crossing is a workload going from healthy to sick, or a restart being decided. Raw observations stay in memory. Only those edges converge.
+An apply signal is a notice that a journal apply changed the view. The reconciler also runs on each apply signal. That notice wakes the reconciler promptly. Journal applies from local records and peer-sync pulls are the one wakeup channel. Apart from that wakeup, nothing waits to be notified. The 1s ticker stays as the fallback.
+
+The intervals are only the current tuning. That fits a system built for partitions, where event delivery is exactly what cannot be relied on. For example, if the apply signal for a newly recorded spec is missed, the next 1s pass still reads the desired state from the view and picks the work up. The same pass covers a handler crash or a partition healing mid-pass. No one has to notice.
+
+Event-driven designs react faster but drift silently when a delivery drops. Even Kubernetes pairs watches with resync periods as a backstop.
+
+A faster loop nests inside the slow tick without changing this. Health checks, watchdogs, and pressure sampling that need millisecond reactions run on a short local beat (500ms, in internal/reconciler/fastpath.go) over the same running state. The fast loop never reads the journal. It writes to the journal only when something crosses from one state to another.
+
+That write-on-crossing rule is the edge-only rule. A crossing is a workload going from healthy to sick, or a restart being decided. Raw observations stay in memory. Only those edges converge.
 
 
 ## Conflict Model
@@ -495,16 +518,21 @@ stored copy, no matter the sync arrival sequence. No wall-clock
 participates in these paths.
 
 
-Assignment rides in `workload.spec` itself rather than a separate event type, deliberately, because a separate assignment stream would not remove the conflict, only move it: opposite partitions would still write
-concurrent claims for one spec id, those claims would still need highest-epoch-wins to converge, and the separate stream would add a second stream to merge, a join across streams in the scheduler and
-reconciler, and a stop-wins question spanning two orderings instead of one three-line check. Duplicate spec copies are therefore the cheaper wart: storage is cheap, merge stays deterministic, and old journals
-need no migration.
+Assignment rides in `workload.spec` itself rather than a separate event type, deliberately, because a separate assignment stream would not remove the conflict. It would only move it: opposite partitions would still write concurrent claims for one spec id, and those claims would still need highest-epoch-wins to converge.
+
+The separate stream would also add a second stream to merge, a join across streams in the scheduler and reconciler, and a stop-wins question spanning two orderings instead of one three-line check.
+
+Duplicate spec copies are therefore the cheaper wart: storage is cheap, merge stays deterministic, and old journals need no migration.
 
 
 ## Object Model
 
 
-Fleets are single-tenant: one operator, one trust domain, every node provisioned with the same CA (certificate authority) and gossip key, cooperating rather than distrusting each other. Isolation between customers therefore happens at fleet level, with separate meshes, not inside one mesh. Tenancy within a mesh would demand per-object auth, quotas, and tenant-aware scheduling, which is the CP machinery Concord rejects. Mutually distrustful workloads sharing one mesh would be a different system, not a new object kind. The workload is the only object. There is one spec (internal/workload/workload.go:Spec), one assignment flow, and one convergence story.
+Fleets are single-tenant: one operator, one trust domain, every node provisioned with the same CA (certificate authority) and gossip key, cooperating rather than distrusting each other. Isolation between customers therefore happens at fleet level, with separate meshes, not inside one mesh.
+
+Tenancy within a mesh would demand per-object auth, quotas, and tenant-aware scheduling, which is the CP machinery Concord rejects. Mutually distrustful workloads sharing one mesh would be a different system, not a new object kind.
+
+The workload is the only object. There is one spec (internal/workload/workload.go:Spec), one assignment flow, and one convergence story.
 
 
 ### One Spec
@@ -537,7 +565,9 @@ Each additional kind would multiply the expensive surfaces. Each would need its 
 
 A stop reaps everything the workload owns, storage included. The tombstone (`Removed=true`) dominates every live copy at any epoch, and nothing attached to the workload survives it as workload-owned storage. Stage directories are reaped with the workload. Blob chunks stay in the content-addressed store until operator garbage collection (GC). Garbage collection is operator-run cleanup that deletes unreferenced chunks. See Garbage in /docs/files/.
 
-Deduplication (dedup) means storing identical bytes once and sharing them between specs. That sharing may keep those chunks alive for other specs. This follows from failover rather than simplicity, because a workload can be reassigned to another node at any time. Node-local data that outlives it therefore strands itself where nothing runs. Making such data useful would require replicated volumes, a consistency subsystem of its own, which would contradict local-first.
+Deduplication (dedup) means storing identical bytes once and sharing them between specs. That sharing may keep those chunks alive for other specs. This follows from failover rather than simplicity, because a workload can be reassigned to another node at any time.
+
+Node-local data that outlives it therefore strands itself where nothing runs. Making such data useful would require replicated volumes, a consistency subsystem of its own, which would contradict local-first.
 
 Durable needs already have homes: shared mission state belongs in the journal, where it converges, images and models belong in the registry, and logs are streamed out. What remains is scratch space, workload-scoped by nature, provisioned with the workload and deleted with it.
 
@@ -553,12 +583,26 @@ A new kind splits out only when it has an independent lifecycle and different me
 
 The journal is one file, `journal.jsonl` under the config root. It is created with owner-only permissions. Every event is one JSON line.
 
-An append marshals the event to JSON. It appends the line plus its newline in a single write. It fsyncs before returning, so the bytes are on disk before the caller is told it succeeded. A mutex is a lock that allows only one writer at a time. `O_APPEND` is an open flag that forces each write to the end of the file. Appends serialize through a mutex and `O_APPEND`. Concurrent writers therefore never interleave mid-line. Every recorded byte offset stays a line boundary for the life of the file. The serving index is the offset index that lets a server find a cursor's position in the file. See [cursors.md](cursors.md). Readers open separate read-only handles. That index seeks by offset on those handles.
+An append marshals the event to JSON. It appends the line plus its newline in a single write. It fsyncs before returning, so the bytes are on disk before the caller is told it succeeded.
 
-At open, the journal truncates any unterminated torn tail past the last newline. It fsyncs that truncation. Only then does it seed the in-memory dedup set, which holds one entry per event ID in the file. Memory use is O(events) in journal size. A probabilistic filter is a compact approximate set. It can report an absent ID as present. It therefore cannot replace exact dedup. Exact dedup needs every ID. So no probabilistic filter is used. Archiving or rotating `journal.jsonl` is operator-owned (see /docs/trail/). Rotation resets the set on the next open.
+A mutex is a lock that allows only one writer at a time. `O_APPEND` is an open flag that forces each write to the end of the file. Appends serialize through a mutex and `O_APPEND`. Concurrent writers therefore never interleave mid-line. Every recorded byte offset stays a line boundary for the life of the file.
 
-That encoding is more than enough and stays that way on purpose. Coordination events are small and infrequent, so parse cost and verbosity never matter. Grep-able text keeps failure dumps and Resonance replays readable. The one real limit is that lines cap at 10MB (`maxJournalLineBytes` in internal/journalreader/jsonl_reader.go). That is far above the 64KB scanner default. A single oversized payload therefore fails loudly instead of mysteriously.
+The serving index is the offset index that lets a server find a cursor's position in the file. See [cursors.md](cursors.md). Readers open separate read-only handles. That index seeks by offset on those handles.
+
+At open, the journal truncates any unterminated torn tail past the last newline. It fsyncs that truncation. Only then does it seed the in-memory dedup set, which holds one entry per event ID in the file. Memory use is O(events) in journal size.
+
+A probabilistic filter is a compact approximate set. It can report an absent ID as present. It therefore cannot replace exact dedup. Exact dedup needs every ID. So no probabilistic filter is used.
+
+Archiving or rotating `journal.jsonl` is operator-owned (see /docs/trail/). Rotation resets the set on the next open.
+
+That encoding is more than enough and stays that way on purpose. Coordination events are small and infrequent, so parse cost and verbosity never matter. Grep-able text keeps failure dumps and Resonance replays readable.
+
+The one real limit is that lines cap at 10MB (`maxJournalLineBytes` in internal/journalreader/jsonl_reader.go). That is far above the 64KB scanner default. A single oversized payload therefore fails loudly instead of mysteriously.
 
 High-rate telemetry never belongs here. That traffic wants last-value semantics on a data plane: each topic keeps only its latest reading. A newer arrival simply overwrites it. There is no history and no replay, so late duplicates are harmless by construction. The journal is the opposite: total history with deterministic replay. That is exactly what coordination needs, and what telemetry would drown in.
 
-That total history is only as trustworthy as who wrote each line, so the remaining question is authorship. Journal events ride connections authenticated by Noise. The events themselves carry no per-event signature. A member holding fleet credentials can therefore hand-write any `NodeID` into a line it appends or serves. The mitigation is membership-level, not per-line: pins plus generation (see Pins and pin generation under Conflict Model) keep a stolen key from forking identity silently. Hand-written lines still converge through the same view rules. Explicit revocation (deny lists beyond pinning) is future work. The assumption is the mutually trusted fleet described under Object Model.
+That total history is only as trustworthy as who wrote each line, so the remaining question is authorship. Journal events ride connections authenticated by Noise. The events themselves carry no per-event signature. A member holding fleet credentials can therefore hand-write any `NodeID` into a line it appends or serves.
+
+The mitigation is membership-level, not per-line: pins plus generation (see Pins and pin generation under Conflict Model) keep a stolen key from forking identity silently. Hand-written lines still converge through the same view rules.
+
+Explicit revocation (deny lists beyond pinning) is future work. The assumption is the mutually trusted fleet described under Object Model.

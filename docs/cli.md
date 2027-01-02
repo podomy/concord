@@ -121,9 +121,15 @@ concord --dds-security-cert /path/discovery.crt \
 | `--dds-security-permissions` | `""` | Secure DDS signed permissions document path (required) |
 | `--dds-security-crl` | `""` | Secure DDS revocation list path (optional) |
 
-Provision all seven required paths together; partial sets are rejected and nothing is stored; the CRL is the only path that clears alone, against an otherwise complete config. The seven are cert, key, hint-cert, hint-key, CA, governance, and permissions; CRL is optional. Empty means unset for every path (the `""` default above). Clearing one required path alone fails validation and stores nothing, so to clear required paths, clear every path together in one invocation, which disables Secure DDS again. Later single-field edits with a new non-empty value work against the complete stored config (for example, rotating one cert).
+Provision all seven required paths together; partial sets are rejected and nothing is stored; the CRL is the only path that clears alone, against an otherwise complete config. The seven are cert, key, hint-cert, hint-key, CA, governance, and permissions; CRL is optional.
 
-The paths persist into config.json under `dds_security`; the daemon reads the files at startup and the CLI never reads them. Each plane needs its own cert/key pair: sharing one cert across both planes collides the GUID prefix, so both pairs are required explicitly (never defaulted), and the hint cert is its own identity, distinct from the discovery cert. The CA, governance, and permissions paths are shared by both planes and are required; the CRL is optional and shared.
+Empty means unset for every path (the `""` default above). Clearing one required path alone fails validation and stores nothing, so to clear required paths, clear every path together in one invocation, which disables Secure DDS again.
+
+Later single-field edits with a new non-empty value work against the complete stored config (for example, rotating one cert).
+
+The paths persist into config.json under `dds_security`; the daemon reads the files at startup and the CLI never reads them. Each plane needs its own cert/key pair: sharing one cert across both planes collides the GUID prefix, so both pairs are required explicitly (never defaulted), and the hint cert is its own identity, distinct from the discovery cert.
+
+The CA, governance, and permissions paths are shared by both planes and are required; the CRL is optional and shared.
 
 Provisioning detail and the secure startup behavior live under Secure DDS in docs/deployment.md.
 
@@ -312,7 +318,9 @@ this node: `stats` (like `logs` below) answers only for workloads running
 on this node, so a workload assigned to another node reports not found
 here (wrong node), even though it may be running elsewhere.
 
-Sampling: workload percents are 0-100 utilization from cgroup counters (the kernel's per-workload counters; CPU is the cgroup CPU delta between beats, first sample reports 0; memory percent is cgroup memory usage over the workload memory limit, the `512 of 1024 MB` line), and the node trio is host sampling (CPU from `/proc/stat` deltas between beats, first sample reports 0; memory as used over total from `/proc/meminfo`; disk as used blocks over total on the concord data disk). Full definitions live in docs/metrics.md; see that file for what a percent means and how the scheduler uses the trio and the node’s totals together.
+Sampling: workload percents are 0-100 utilization from cgroup counters (the kernel's per-workload counters; CPU is the cgroup CPU delta between beats, first sample reports 0; memory percent is cgroup memory usage over the workload memory limit, the `512 of 1024 MB` line),
+
+and the node trio is host sampling (CPU from `/proc/stat` deltas between beats, first sample reports 0; memory as used over total from `/proc/meminfo`; disk as used blocks over total on the concord data disk). Full definitions live in docs/metrics.md; see that file for what a percent means and how the scheduler uses the trio and the node’s totals together.
 
 ### Stop a Workload
 

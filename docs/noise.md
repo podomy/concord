@@ -1,10 +1,11 @@
 # Noise Transport
 
 
-Node-to-node journal sync runs over Noise_IK_25519_ChaChaPoly_SHA256 on
-:8443. Every connection is mutually authenticated and encrypted, and is
-checked against fleet membership before a single sync byte flows. The
-suite name is decoded part by part below. Every node holds the fleet-wide `ca.key` (the private key of the fleet Certificate Authority, CA) by provisioning choice, so stealing it mints arbitrary members and CA compromise is fleet compromise under any transport.
+Node-to-node journal sync runs over Noise_IK_25519_ChaChaPoly_SHA256 on :8443. Every connection is mutually authenticated and encrypted, and is checked against fleet membership before a single sync byte flows.
+
+The suite name is decoded part by part below.
+
+Every node holds the fleet-wide `ca.key` (the private key of the fleet Certificate Authority, CA) by provisioning choice, so stealing it mints arbitrary members and CA compromise is fleet compromise under any transport.
 
 
 ## Vocabulary
@@ -101,7 +102,9 @@ shared to every node. No CA material is ever generated at runtime.
 ## The parcel
 
 
-One flow: signable message (domain `concord-noise-static-key:` + ID + generation + public key; 81 bytes) → SHA-256 + RSA with `ca.key` → CA signature → parcel (ID, generation, signature; 280 bytes with RSA-2048). Signing happens once per boot on the node itself; verification happens on every peer, every session. (Byte layouts and offsets: Appendix at the end.) The signable message itself never travels - only its signature does, alongside the ID and generation in the clear.
+One flow: signable message (domain `concord-noise-static-key:` + ID + generation + public key; 81 bytes) → SHA-256 + RSA with `ca.key` → CA signature → parcel (ID, generation, signature; 280 bytes with RSA-2048). Signing happens once per boot on the node itself; verification happens on every peer, every session.
+
+(Byte layouts and offsets: Appendix at the end.) The signable message itself never travels - only its signature does, alongside the ID and generation in the clear.
 
 In steps:
 

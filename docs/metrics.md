@@ -130,7 +130,9 @@ placement, and the number warns long before the failure.
 
 ## Per-workload stats
 
-Sampling takes, for one workload, cumulative CPU nanoseconds, memory usage bytes, and memory limit bytes as counted by the kernel per workload (cgroup, the kernel facility for grouping a workload's processes and resources). CPU percent is differenced across beats (first sample for an ID reports 0), memory percent is usage against its limit (0 when the workload has no limit), and `MemUsageMB` always reports absolute usage. The latest sample per workload sits in memory only.
+Sampling takes, for one workload, cumulative CPU nanoseconds, memory usage bytes, and memory limit bytes as counted by the kernel per workload (cgroup, the kernel facility for grouping a workload's processes and resources).
+
+CPU percent is differenced across beats (first sample for an ID reports 0), memory percent is usage against its limit (0 when the workload has no limit), and `MemUsageMB` always reports absolute usage. The latest sample per workload sits in memory only.
 
 `GET /v1/workloads/{id}/stats` returns one `WorkloadStats` value - live `CPUPercent`, `MemPercent`, `MemUsageMB`, and `MemLimitMB`, the trend averages `AvgCPUPercent`/`AvgMemPercent`, and the host trio under `Node` (404 when the workload was never sampled). The SDK client returns that same value to programmatic callers.
 

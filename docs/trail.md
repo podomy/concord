@@ -21,20 +21,23 @@ Positions do not converge: workload.spec (the desired workload
 spec), workload.instance.* (lifecycle events for one workload
 instance: one running copy of a workload on one node),
 workload.unhealthy, node.started, and peer events converge in the
-journal, but positions do not, because telemetry wants last-value
-semantics and the journal wants total history, and mixing them would
-drown replay in readings that never converge. The same rule already
-keeps pressure samples (host CPU/memory/disk pressure readings) out
-of the log.
+journal,
+
+but positions do not, because telemetry wants last-value semantics
+and the journal wants total history, and mixing them would drown
+replay in readings that never converge. The same rule already keeps
+pressure samples (host CPU/memory/disk pressure readings) out of the
+log.
 
 An edge is one change itself, e.g. a workload becoming unhealthy,
 not the state repeated on every beat while it lasts. Transition log
 entries do log: `workload.unhealthy` logs its edge once, and
-assignments (workload-to-node assignment events) log theirs. Points
-do not log per move, because a 500ms fast beat (the reconciler's
-500ms health and pressure tick) or a 5s trend beat (the 5-second
-history tick that captures trend samples) that logged every 10m step
-would spam the log it is supposed to explain.
+assignments (workload-to-node assignment events) log theirs.
+
+Points do not log per move, because a 500ms fast beat (the
+reconciler's 500ms health and pressure tick) or a 5s trend beat (the
+5-second history tick that captures trend samples) that logged every
+10m step would spam the log it is supposed to explain.
 
 Peers see only your latest gossip position (node list LAT/LON), and
 a partition heals by gossiping latest positions, never by merging

@@ -4,10 +4,11 @@ When the network splits, a node in Concord keeps working locally from its own jo
 even with no peers reachable. Concord coordinates distributed systems over unreliable,
 intermittent, or partitioned networks. Traditional systems freeze or fail when machines
 lose access, because they depend on a central truth or synchronous quorums (a quorum is
-a majority of replicas agreeing before a commit, as in etcd/Raft). Concord instead works
-from each node's local journal (its own on-disk append-only event log) and syncs when
-connections return. Syncing is deterministic, meaning the same journal produces the same
-state on every node.
+a majority of replicas agreeing before a commit, as in etcd/Raft).
+
+Concord instead works from each node's local journal (its own on-disk append-only event
+log) and syncs when connections return. Syncing is deterministic, meaning the same
+journal produces the same state on every node.
 
 ## Core Philosophy
 
