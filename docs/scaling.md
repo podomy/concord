@@ -1,164 +1,192 @@
 # Scaling: How Far One Segment Goes
 
+
 The question this answers: at what fleet size does a single memberlist
 segment break, and do we need multi-segment hierarchy?
 
-Short version:
-not at any fleet size we will run. The gossip layer stays bored into
-the thousands; the practical ceiling is a few hundred nodes and it
-comes from journal sync, not membership. Hierarchy is not needed.
+
+* **Memberlist:** the membership layer that tracks fleet members by
+  probing peers, gossiping updates, and periodically exchanging full
+  state.
+* **Backhaul:** the connection between cells that still carries
+  membership and journal sync between them; a site is backhauled when
+  its cells are connected that way.
+* **Segment:** one mutually reachable membership domain - a cluster of
+  nodes that can probe, gossip, push/pull, and journal-sync to each
+  other. Every `N` below counts nodes in one segment. A partition
+  outside that reachability is a different segment until it rejoins;
+  backhauled multi-cell sites whose cells still reach each other for
+  membership remain one segment across cells (see docs/radio.md).
+* **Journal sync:** every node pulls every alive peer on the default 5s
+  sync tick, so nodes apply each other’s journal records.
+* **Pressure / 500ms pressure beat:** the load reading sampled on the
+  local 500ms cadence and published on change (publish-on-change; see
+  docs/metrics.md).
+* **Probe / suspect / dead:** a probe is a ping to one random peer; a
+  peer that misses probes becomes suspect; after the suspicion timeout
+  it is declared dead.
+* **WireGuard:** encrypted VPN-style tunnel protocol.
+* **BW:** bandwidth, in one-way send bytes per second unless stated.
+* **AES-GCM:** AES in Galois/Counter Mode, authenticated encryption
+  used for memberlist gossip.
+
+
+## Short version
+
+
+A single segment does not break at any fleet size we will run: gossip scales to thousands, but journal sync caps a single segment at a few hundred nodes, primarily from journal sync requests, secondarily from WireGuard tunnels and membership scans - not from membership gossip. Hierarchy is not needed.
+
 
 Running example through this document: a 30-truck open-pit mine, one
 segment, default 5s sync tick, 500ms pressure beat.
 
-The three membership mechanisms
 
-Membership runs on three loops. Only one of them grows with fleet size
+## The three membership mechanisms
+
+
+Membership runs on three loops, and each loop talks to only a few
+peers: probe one peer, gossip to three, push/pull with one. Only one of them grows with fleet size
 in a way that matters:
 
-  every 600ms:   probe ONE random peer ──► ack? ──► suspect? ──► dead?
-                 (O(1) per node, always: one ping out, one ack back)
+1. every 600ms → probe ONE random peer → ack (ok) or no-ack → suspect → timeout → dead (O(1) per node, always: constant work independent of N, one ping out, one ack back)
+2. every 200ms → gossip to 3 random peers → piggyback queued updates (metas, pressure, joins, suspects; each update is sent a few times per node, then dropped - see Appendix: derivation)
+3. every 15s up to 32 nodes, scaling with N (45s at N=100, 90s at N=1000) → push/pull ONE random peer → full state both ways (the backstop: heals anything gossip lost)
 
-  every 200ms:   gossip to 3 random peers ──► piggyback queued updates
-                 (metas, pressure, joins, suspects; each update sent
-                 ~4 x ceil(log10(N+1)) times per node, then dropped)
 
-  every 15s up to 32 nodes, scaling with N (45s at N=100, 90s at N=1000):
-                 push/pull ONE random peer ──► full state both ways
-                 (the backstop: heals anything gossip lost)
+Picture 30 trucks running those three cadences (one probe each tick, gossip only when broadcasts are pending in the queue - publish-on-change, so a calm fleet sends nothing in most rounds - and one push/pull partner at this size). Nobody ever broadcasts to everybody.
 
-Picture 30 trucks. Each truck pings one random truck on each 600ms probe tick,
-gossips to three trucks every 200ms (five times a second), and swaps
-full notebooks with one truck every 15 seconds - at this size the
-push/pull interval is still 15s. Nobody ever broadcasts to everybody:
-that is the whole trick, and it is why this scales.
 
-Measured on this tree (loopback)
+## Measured on this tree (loopback)
+
 
 | What | Result |
+| --- | --- |
 | Gossip metadata per node | 292 bytes of the 512 cap (43% headroom left) |
-| Pressure update visible on a peer | ~200 ms typical, ~700 ms worst case (500 ms publish beat plus a gossip round) |
+| Pressure update visible on a peer | ~200 ms typical, ~700 ms worst case |
 | 8-node join storm | full mesh in 1.6 s |
-| 10-node join storm, no rejoin | one viewer blind to one joiner for ~25 s, then healed, zero suspects |
+| 10-node join storm, no rejoin | one peer blind to one joiner for ~25 s, then healed, zero suspects |
 | Same storm with production 5s rejoin | full mesh in 7.2 s |
 
-The 25s stall deserves one paragraph because it looks like a scaling
-wall and is not. A lost alive-message heals only at push/pull cadence,
-and the first push/pull fires after a random stagger within the
-interval, with a retry one interval later on failure. At the test's
-small size the interval is 15s (15s holds up to 32 nodes, then scales:
-45s at N=100, 90s at N=1000), so a single lost message can hide one
-node from one viewer for 15-30s. The scratch test never rejoined, so
-it sat out the full cycle. Production re-joins candidates every
-discovery round (5s), bounding the same event to ~7s as measured. No
-correctness impact either way: the scheduler places from a slightly
-stale set for a few seconds, the journal loses nothing.
 
-The math (memberlist v0.5.4, our DefaultLocalConfig)
+Note on the pressure row: "visible" means the new trio appears in
+`Members()` metadata on the peer. Timing is the 500 ms publish beat
+plus a gossip round (~200 ms typical, ~700 ms worst case); placement
+acts on the 1s slow tick, so a placement change may wait for the
+next slow tick after visibility.
 
-Per update, each node transmits it about 4 x ceil(log10(N+1)) times
-(memberlist RetransmitMult=4):
 
-| N | sends per node per update | gossip send BW at 1 update/s/node |
-| 30 | 8 | ~3.2 KB/s |
-| 100 | 12 | ~4.8 KB/s |
-| 500 | 12 | ~4.8 KB/s |
-| 1000 | 16 | ~6.4 KB/s |
+**Measured stall - result:** A single lost alive-message can hide one node from one peer for 15-30s (the peer is the viewer here, the node whose membership view missed the join). The no-rejoin test sat out the full cycle; with production rejoin (see table above), it heals sooner.
 
-Assumes ~400B compound packets (292B meta plus envelope, compression
-and AES-GCM on). Note what is missing from the table: N. Per-node
-gossip bandwidth is nearly flat with fleet size; only the log factor
-moves. Dissemination takes gossip rounds of 200ms times ~log3(N):
-about 1.3s at N=1000. Failure detection runs
-2 x log10(N) x 600ms (SuspicionMult=2, ProbeInterval=600ms) plus
-probe timeouts: a 1.2s suspicion floor at small N, declare-dead
-around 1.7s to 2.2s there, stretching to roughly 4s to 5s at
-N=1000, so orphan failover degrades gracefully, not
-suddenly. Push/pull full-state runs every 15s up to 32 nodes, then
-scales (45s at N=100, 90s at N=1000); at N=1000 each round is one
-transfer of ~400B x N per 90s, about 4.4 KB/s. Trivial.
+**Mechanism:** A lost alive-message heals only at push/pull cadence. The first push/pull fires after a random stagger within the interval, with a retry one interval later on failure; at the test's small size the interval is 15s. Production retries join candidates (discovered peer addresses not yet joined) every discovery round (5s).
 
-Where the real wall is
+**Implication:** No correctness impact either way: the scheduler places from a slightly stale set for a few seconds, and the journal loses nothing.
 
-Not gossip. Journal sync: every node pulls every alive peer every 5s
-tick, O(N^2) cluster-wide sync requests and applies per tick. The
-handshakes are not per tick in steady state: Noise sessions are
-pooled and reused per peer for up to 60s (transport/client.go
-maxSessionAge), so one handshake carries about twelve ticks of pulls
-and the per-tick cost is N-1 sync requests/applies over existing
-sessions, not N-1 new handshakes. A cold join still pays N-1
-handshakes once, when the sessions are first established:
 
-  tick (5s) on ONE node, N=100:          tick on ONE node, N=500:
-    pull peer 1 .... sync request          pull peer 1 .... sync request
-    pull peer 2 .... sync request          ...
-    ...                                     pull peer 499 .. sync request
-    pull peer 99 ... sync request         x N nodes = 250,000 sync requests
-  x N nodes = 10,000 sync requests           per 5 seconds, cluster-wide
-    per 5 seconds, cluster-wide
+## The math (memberlist v0.5.4, our DefaultLocalConfig)
 
-Per node per tick that is N-1 sync requests/applies (199 at N=200);
-steady-state handshakes amortize to roughly (N-1)/12 per tick per
-node over the 60s reuse window. The tick wall past ~200 nodes is the
-request/apply and membership-scan load in every subsystem that reads
-membership. Members() itself serves a one-second cached snapshot
-(invalidated on publish and join), so repeated reads within the
-second share one metadata unmarshal pass instead of paying per call.
+*Base note:* `log10` is the base-10 logarithm memberlist uses for retransmit and suspicion counts (decimal digits of `N`); `log3` below is base-3, used only for dissemination because gossip branching triples the informed set per round at best - different bases by a constant factor, never read one as the other.
 
-Practical single-segment ceiling: low hundreds of nodes, around 200
-with margin. Behind it, those O(N) costs: one WireGuard tunnel per
-peer per node, and membership scans in every subsystem that reads
-membership (the one-second Members() cache caps the unmarshalling
-those scans trigger, not the scans themselves).
+Conclusion rows only here (N=30, N=200); the full derivation, with all rows, is in Appendix: derivation at the end of this document. The originator-only column is just a node's own updates; the relay columns add the work of forwarding every other node's updates, because at 1 update/s/node a node relays `N` distinct updates/s, not one.
 
-Decision log
+| N | sends per node per update | originator-only send BW at 1 update/s/node | distinct relay volume per node (N updates/s x ~400B) | relay demand to retransmit limit (x sends) |
+| --- | --- | --- | --- | --- |
+| 30 | 8 | ~3.2 KB/s | ~12 KB/s | ~96 KB/s |
+| 200 | 12 | ~4.8 KB/s | ~80 KB/s | ~960 KB/s |
+
+**Wire cap:** A gossip round runs 5 times a second to 3 peers, and memberlist caps each packet at its 1400B UDP buffer minus compound and encryption overhead (~1.37KB of messages), so a saturated node sends at most ~3 x 5 x 1.37KB, about 21 KB/s (less after compression), with a similar receive rate.
+
+**Coalescing:** Demand exceeds that cap at every row above, so under continuous change the queue coalesces: a newer update for a node replaces its queued older one, intermediate values are dropped, and actual wire load stays at or below the cap while dissemination slows.
+
+
+**Dissemination:** A new update reaches the fleet in about 1.3s at N=1000: ~log3(1000) rounds (~6.3) x 200ms gossip rounds ≈ 1.3s (log3: base-3 logarithm, see the base note above).
+
+**Failure detection:** A dead peer is declared dead in ~2s at small N (around 1.7s to 2.2s, suspicion timeout floored at 1.2s for N<10, probe timeouts added), stretching to roughly 4s to 5s at N=1000 (~5s at N=1000), so orphan failover degrades gracefully, not suddenly.
+
+**Push/pull:** Full state is exchanged with one peer at the cadence above. One initiated round at N=1000 sends ~400B x N per 90s interval, about 4.4 KB/s send; counting the matching receive roughly doubles it (~8.8 KB/s send+receive for the exchange), and rounds peers initiate to this node add more on top. Even so, trivial.
+
+
+## Where the real wall is
+
+
+### Journal sync
+
+The journal-sync ceiling above is journal sync requests (and their applies).
+
+Every node pulls every alive peer every 5s tick (O(N^2): work grows with the square of N, `N` nodes each pulling `N-1` peers), so `N(N-1)` cluster-wide sync requests and applies land per tick.
+
+Per-peer work elsewhere is still one unit per peer per node, including membership scans in every subsystem that reads membership.
+
+Worked example at N=200: each node pulls every other peer once per 5s tick, so per node that is 199 pulls per tick and 199 x 200 = 39,800 sync requests per 5s tick cluster-wide [N(N-1)] (handshakes amortize over pooled 60s sessions at roughly (N-1)/12 per tick - 60s/5s = 12 ticks per session; requests do not). A cold join still pays N-1 handshakes once, when the sessions are first established.
+
+
+### Per-tick request load and membership scans
+
+For the journal-sync ceiling above, `Members()` itself serves a one-second cached snapshot (invalidated on publish and join), so repeated reads within the second share one metadata unmarshal pass instead of paying per call; the cache caps the unmarshaling those scans trigger, not the scans themselves.
+
+
+### Practical single-segment ceiling
+
+The journal-sync ceiling above: low hundreds of nodes, around 200 with margin.
+
+
+## Decision log
+
 
 * No multi-segment hierarchy. Fleets of tens sit comfortably below
-  the ~200-node practical ceiling; ambitious low-hundreds fleets
-  sit at it and should watch pull-tick saturation metrics.
+  the journal-sync ceiling above; ambitious low-hundreds fleets sit
+  at it and should watch pull-tick saturation metrics.
 * If pressure ever builds, levers in order: debounce pressure
   publishing on flapping values; stagger pulls across the tick instead
   of all-peers-every-tick; scale the pull interval with N the way
   push/pull already does.
-* Revisit trigger: sustained fleets past ~200 nodes, or pull-tick
-  saturation in metrics. The TODO's "representatives only" sketch
-  (segments sync internally, reps exchange digests across segments)
-  stays parked until then.
+* Revisit trigger: sustained fleets past the ceiling above, or
+  pull-tick saturation in metrics. A parked multi-segment sketch - segments
+  sync internally, and one representative per segment exchanges
+  digests across segments - stays parked until then.
 * Metadata headroom: ~220 bytes left under the 512 cap. Budget new
   gossip fields against it.
 
-Density, not just headcount
 
-Every ceiling above assumes N nodes in one broadcast domain. Real
-sites rarely do that: machines spread past radio range, links break,
-and the fleet becomes natural partitions, which Concord treats as
-first-class (per-partition leaders, reunion convergence). Geography
-segments for free what hierarchy would segment in protocol. Plan
-density like radio capacity: keep mutually reachable clusters in the
-tens, let distance do the rest. The full procedure, antenna catalog,
-link budgets, and worked cell sizings live in docs/radio.md.
+## Density, not just headcount
 
-If density still grows inside one connected segment, adapt cadence to
-observed N (the pull tick can scale the way push/pull already does),
-not behavior modes by anchor proximity. Proximity modes add boundary
-flapping and partition fallbacks for a site shape (dense depot plus
-sparse field, all mutually reachable) that operations should not
-build. Parked unless a real deployment forces it.
+**Decision:** Keep mutually reachable clusters in the tens and let distance do the rest. Plan density like radio capacity.
 
-The far end of this axis is the drone show: a thousand aircraft in one
-sky, choreographed to the second. That system cannot be AP. Every
-trajectory is computed centrally, time-synced, and broadcast
-one-to-many from ground control with powerful antennas; a partition
-stops the show by design (hover, then land). Total centralization for
-total coordination. Concord sits at the opposite end: no center to
-lose, coordination that survives the split, priced in headcount. Pick
-by which failure you need to survive.
+Real sites usually spread past radio range or lose links and become natural partitions, which Concord treats as first-class (per-partition leaders, reunion convergence). The full procedure, antenna catalog, link budgets, and worked cell sizings live in docs/radio.md.
 
-Where it lives
+**If density still grows:** Adapt cadence to observed N inside one connected segment (the pull tick can scale the way push/pull already does), not behavior modes by anchor proximity. Proximity modes add boundary flapping and partition fallbacks for a site shape (dense depot plus sparse field, all mutually reachable) that operations should not build, and stay parked unless a real deployment forces it.
 
-Membership (internal/peerdiscovery/memberlist.go, Start), gossip
-fields (NodeMetadata in internal/peerdiscovery/peerdiscovery.go),
-publish-on-change (Publish), the pull loop (internal/peersync/loop.go:
-pullPeriodic every 5s), tunnel manager (internal/cn), placement
-(internal/reconciler/scheduler.go:pickNode). Library parameters from
-memberlist@v0.5.4 (config.go, util.go, state.go).
+Choose by partition behavior: a centrally broadcast one-to-many design stops when partitioned, while Concord's coordination survives a split, priced in headcount.
+
+
+## Where it lives
+
+
+| Component | File |
+| --- | --- |
+| Membership | internal/peerdiscovery/memberlist.go, Start |
+| Gossip fields | NodeMetadata in internal/peerdiscovery/peerdiscovery.go |
+| Publish-on-change | Publish in internal/peerdiscovery/memberlist.go |
+| Pull loop | internal/peersync/loop.go: pullPeriodic every 5s |
+| Pooled Noise sessions | transport/client.go (`maxSessionAge`, 60s reuse) |
+| Tunnel manager | RunTunnelManager in internal/cn/wireguard.go |
+| Placement | internal/reconciler/scheduler.go:pickNode |
+| Library parameters | memberlist@v0.5.4 (config.go, util.go, state.go); RetransmitMult=4; SuspicionMult=2, ProbeInterval=600ms (suspicion timeout 2*max(1,log10(N))*600ms, floored at 1.2s for N<10) |
+
+
+## Appendix: derivation
+
+Per update, each node transmits it about 4 x ceil(log10(N+1)) times (memberlist RetransmitMult=4). BW below is one-way send bytes per second unless stated.
+
+| N | sends per node per update | originator-only send BW at 1 update/s/node | distinct relay volume per node (N updates/s x ~400B) | relay demand to retransmit limit (x sends) |
+| --- | --- | --- | --- | --- |
+| 30 | 8 | ~3.2 KB/s | ~12 KB/s | ~96 KB/s |
+| 100 | 12 | ~4.8 KB/s | ~40 KB/s | ~480 KB/s |
+| 200 | 12 | ~4.8 KB/s | ~80 KB/s | ~960 KB/s |
+| 500 | 12 | ~4.8 KB/s | ~200 KB/s | ~2.4 MB/s |
+| 1000 | 16 | ~6.4 KB/s | ~400 KB/s | ~6.4 MB/s |
+
+**Assumption:** This table is a worst-case continuously-changing load at 1 update/s/node. Publish-on-change means steady state is far less; docs/radio.md says the same.
+
+**400-byte packet assumption:** Assumes ~400B per update message in compound packets (292B meta plus envelope, compression and AES-GCM on).
+
+**Relay demand:** Relay demand above is what forwarding would cost if every queued update were sent to its retransmit limit; it grows with `N` times the log factor.
