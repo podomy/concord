@@ -16,6 +16,10 @@
 
 <p align="center">(Free > non-production use, plus production up to 10 nodes)</p>
 
+<p align="center"><a href="https://podomy.com/docs/concord-deployment/"><img src="assets/concord-deployment.webp" alt="Watch on podomy.com: deploying a workload with Concord" width="640"></a></p>
+
+<p align="center"><em>Watch on <a href="https://podomy.com/docs/concord-deployment/">podomy.com</a>: deploying a workload with Concord (1 min).</em></p>
+
 ## How it differs
 
 Concord is a **distributed workload orchestrator** built around one idea: **no control plane**.
