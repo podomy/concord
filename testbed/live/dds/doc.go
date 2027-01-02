@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Forge Universal LLC.
+// Copyright (C) 2027 Forge Universal LLC.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Package dds holds the opt-in live DDS gates: two-process self-interop
